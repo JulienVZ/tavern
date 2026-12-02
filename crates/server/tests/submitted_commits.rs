@@ -40,6 +40,17 @@ async fn twice(
     (first, member.answer(id).await)
 }
 
+/// The sequence after the group's first commit, number 1: no device needs
+/// that one (each starts after it), so the purge, which other tests run on
+/// the same database at any time, may have deleted it.
+async fn after_creation(app: &TestApp, conversation: Uuid) -> Vec<(i64, i16)> {
+    sequence(app, conversation)
+        .await
+        .into_iter()
+        .filter(|(seq, _)| *seq > 1)
+        .collect()
+}
+
 fn ack(payload: &ServerPayload) -> proto::CommitAck {
     *commit_ack(payload)
 }
@@ -91,9 +102,9 @@ async fn every_commit_sent_again_gets_its_original_acknowledgement() {
     assert_eq!(ack(&first), ack(&again));
 
     assert_eq!(
-        sequence(&app, dm.conversation).await,
+        after_creation(&app, dm.conversation).await,
         [(2, 2), (3, 2), (4, 2)],
-        "each commit once (a group's first one is not stored)"
+        "each commit once"
     );
 }
 
@@ -163,7 +174,7 @@ async fn a_resync_settles_the_removal_of_its_earlier_leaf() {
     bob1.merge();
     assert!(pending_removals(&app, dm.conversation).await.is_empty());
     assert_eq!(
-        sequence(&app, dm.conversation).await,
+        after_creation(&app, dm.conversation).await,
         [(2, 3), (3, 2)],
         "no removal asked for the new leaf"
     );
