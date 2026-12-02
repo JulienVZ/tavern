@@ -5,7 +5,17 @@
 use uuid::Uuid;
 
 use super::*;
-use crate::local::sync::{BrokenCause, CommitKind, Conversation, Report, State};
+use crate::local::sync::{AlarmCause, BrokenCause, CommitKind, Conversation, Report, State};
+
+/// An alarm raised by device 7's message.
+const ALARM: Trigger = Trigger::Alarm {
+    cause: AlarmCause::UnknownProposal,
+    device: Some(Uuid::from_u128(7)),
+};
+const RECORD: Action = Action::RecordAlarm {
+    cause: AlarmCause::UnknownProposal,
+    device: Some(Uuid::from_u128(7)),
+};
 
 const NOW_MS: u64 = 1_794_000_000_000;
 
@@ -95,8 +105,16 @@ fn global_transitions_come_first() {
             "{state:?}"
         );
         assert_eq!(
-            after(&conversation, None, Trigger::Alarm),
-            (State::Broken(BrokenCause::Alarm), vec![]),
+            after(&conversation, None, ALARM),
+            (State::Broken(BrokenCause::Alarm), vec![RECORD]),
+            "{state:?}"
+        );
+        assert_eq!(
+            after(&conversation, Some(CommitKind::Member), ALARM),
+            (
+                State::Broken(BrokenCause::Alarm),
+                vec![DropPendingCommit, RECORD]
+            ),
             "{state:?}"
         );
     }
@@ -112,8 +130,8 @@ fn global_transitions_come_first() {
     assert_eq!(step.conversation.state, State::Joined);
     assert!(step.conversation.read_only);
     assert!(step.actions.is_empty());
-    // Broken stays broken, and keeps its cause; only a Welcome takes it out
-    // (`a_welcome_is_processed_in_every_state`).
+    // Too many resyncs: not a security event. A recreation, or a Welcome
+    // (`a_welcome_is_processed_in_every_state`), takes it out; nothing else.
     let broken = in_state(State::Broken(BrokenCause::ResyncBounds));
     for trigger in [Trigger::JoinConversation, Trigger::Gap, Trigger::OutOfSync] {
         assert_eq!(
@@ -121,6 +139,56 @@ fn global_transitions_come_first() {
             (State::Broken(BrokenCause::ResyncBounds), vec![])
         );
     }
+    assert_eq!(
+        after(&broken, None, Trigger::Recreate).0,
+        State::NeedsRecreation
+    );
+
+    // Review of a19dd6d..a8b802d, 2: nothing takes a conversation out of an
+    // alarm by itself. A recreation asked for is noted for later; a Welcome
+    // is acknowledged and dropped; another alarm is recorded too.
+    let alarmed = in_state(State::Broken(BrokenCause::Alarm));
+    let mut needs = listed(Some((0, 4)), true);
+    needs.needs_recreation = true;
+    for trigger in [
+        Trigger::Recreate,
+        Trigger::Listed(needs),
+        refused(Refusal::GroupRecreationRequired),
+    ] {
+        let step = step_of(&alarmed, None, trigger);
+        assert_eq!(
+            step.conversation.state,
+            State::Broken(BrokenCause::Alarm),
+            "{trigger:?}"
+        );
+        assert!(step.conversation.recreation_requested, "{trigger:?}");
+        assert!(step.actions.is_empty(), "{trigger:?}");
+    }
+    for trigger in [
+        Trigger::JoinConversation,
+        Trigger::Listed(listed(Some((5, 1)), true)),
+        Trigger::Listed(listed(Some((5, 1)), false)),
+        Trigger::Gap,
+        Trigger::WelcomeJoined {
+            joined_seq: 40,
+            generation: 3,
+        },
+        Trigger::RemovalReached,
+    ] {
+        assert_eq!(
+            after(&alarmed, None, trigger),
+            (State::Broken(BrokenCause::Alarm), vec![]),
+            "{trigger:?}"
+        );
+    }
+    assert_eq!(
+        after(&alarmed, None, Trigger::Welcome),
+        (State::Broken(BrokenCause::Alarm), vec![DropWelcomes])
+    );
+    assert_eq!(
+        after(&alarmed, None, ALARM),
+        (State::Broken(BrokenCause::Alarm), vec![RECORD])
+    );
 }
 
 #[test]
@@ -384,10 +452,76 @@ fn joined_and_reading() {
             vec![PauseOutbox, Read]
         )
     );
+    // Review of a19dd6d..a8b802d, 1: told it is not a member, it reads what
+    // the instance allows, then sees whether its state holds its removal;
+    // told to join, it reads, then joins.
     assert_eq!(
         after(&conversation, None, Trigger::NotAMember),
-        (State::Joined, vec![PauseOutbox, Read])
+        (State::Joined, vec![PauseOutbox, Read, CheckRemoval])
     );
+    assert_eq!(
+        after(
+            &conversation,
+            None,
+            Trigger::Listed(listed(Some((0, 3)), false))
+        ),
+        (State::Joined, vec![PauseOutbox, Read, CheckRemoval])
+    );
+    assert_eq!(
+        after(
+            &conversation,
+            None,
+            Trigger::Listed(listed(Some((0, 3)), true))
+        ),
+        (State::Joined, vec![])
+    );
+    assert_eq!(
+        after(&conversation, None, Trigger::JoinConversation),
+        (
+            State::Joined,
+            vec![PauseOutbox, Read, Then(Trigger::RemovalReached)]
+        )
+    );
+    assert_eq!(
+        after(&conversation, None, Trigger::RemovalReached),
+        (State::Joining, vec![ExternalCommit(CommitKind::Join)])
+    );
+    // Review of a19dd6d..a8b802d, minor 4: a later generation in the list.
+    let step = step_of(
+        &conversation,
+        Some(CommitKind::Member),
+        Trigger::Listed(listed(Some((1, 1)), true)),
+    );
+    assert_eq!(step.conversation.state, State::AwaitingWelcome);
+    assert_eq!(step.conversation.generation, 1);
+    assert_eq!(step.actions, [DropPendingCommit, DeleteGroup, Barrier]);
+    let step = step_of(
+        &conversation,
+        None,
+        Trigger::Listed(listed(Some((1, 1)), false)),
+    );
+    assert_eq!(step.conversation.state, State::Joining);
+    assert_eq!(step.conversation.generation, 1);
+    assert_eq!(
+        step.actions,
+        [DeleteGroup, ExternalCommit(CommitKind::Join)]
+    );
+    for state in [
+        State::NeedsRecreation,
+        State::Broken(BrokenCause::ResyncBounds),
+        State::Outside,
+        State::Unjoinable,
+    ] {
+        assert_eq!(
+            after(
+                &in_state(state),
+                None,
+                Trigger::Listed(listed(Some((1, 1)), true))
+            ),
+            (State::AwaitingWelcome, vec![DeleteGroup, Barrier]),
+            "{state:?}"
+        );
+    }
 }
 
 #[test]
@@ -413,15 +547,26 @@ fn joined_and_committing() {
             (State::Joined, vec![ResendPendingCommit])
         );
     }
+    // Built again once the sequence is read (review of a19dd6d..a8b802d,
+    // minor 3), if one is still needed.
     for code in [Refusal::StaleEpoch, Refusal::RemovalPending] {
         assert_eq!(
             after(&conversation, pending, refused(code)),
             (
                 State::Joined,
-                vec![DropPendingCommit, Read, RebuildPendingCommit]
+                vec![DropPendingCommit, Read, Then(Trigger::CommitNeeded)]
             )
         );
     }
+    assert_eq!(
+        after(&conversation, None, Trigger::CommitNeeded),
+        (State::Joined, vec![RebuildPendingCommit])
+    );
+    assert_eq!(
+        after(&conversation, pending, Trigger::CommitNeeded),
+        (State::Joined, vec![]),
+        "one pending commit at most"
+    );
     assert_eq!(
         after(&conversation, pending, refused(Refusal::InvalidCommit)),
         (
@@ -435,7 +580,10 @@ fn joined_and_committing() {
     );
     assert_eq!(
         after(&conversation, pending, refused(Refusal::NotAMember)),
-        (State::Joined, vec![DropPendingCommit, PauseOutbox, Read])
+        (
+            State::Joined,
+            vec![DropPendingCommit, PauseOutbox, Read, CheckRemoval]
+        )
     );
     let step = step_of(&conversation, pending, refused(Refusal::Blocked));
     assert!(step.conversation.read_only);
@@ -741,7 +889,8 @@ fn unjoinable_reports_once() {
 /// Review of v2, d: a Welcome is processed in every state but while its
 /// own first commit or an external commit waits for its outcome; the
 /// action applies the rules of the inbox (an older generation, or the same
-/// once joined, dropped). Joined by it, from any of them.
+/// once joined, dropped). Joined by it, from any of them. An alarm excepted
+/// (`global_transitions_come_first`).
 #[test]
 fn a_welcome_is_processed_in_every_state() {
     for state in [
@@ -752,7 +901,6 @@ fn a_welcome_is_processed_in_every_state() {
         State::BeingRemoved { proposal: 12 },
         State::Unjoinable,
         State::NeedsRecreation,
-        State::Broken(BrokenCause::Alarm),
         State::Broken(BrokenCause::ResyncBounds),
         State::Resyncing,
         State::Joining,
@@ -804,5 +952,52 @@ fn a_welcome_is_processed_in_every_state() {
         ),
         (State::Creating, vec![]),
         "never joined over its own creation"
+    );
+}
+
+/// Review of a19dd6d..a8b802d, 6: a creation that could not be made is
+/// tried again after a change of circumstances, at most once a day, or
+/// when the user asks; it is visible meanwhile.
+#[test]
+fn a_creation_that_failed_is_tried_again() {
+    let mut failed = in_state(State::NoGroup);
+    failed.creations_refused = CREATIONS;
+    assert!(failed.creation_failed());
+    assert!(!in_state(State::NoGroup).creation_failed());
+    let step = step_of(&failed, None, Trigger::CircumstancesChanged);
+    assert_eq!(step.conversation.creations_refused, 0);
+    assert_eq!(step.conversation.creations_reset_at_ms, Some(NOW_MS));
+    assert_eq!(step.actions, [ReadList]);
+    // Once a day at most.
+    let mut again = failed.clone();
+    again.creations_reset_at_ms = Some(NOW_MS - DAY_MS + 1);
+    assert_eq!(
+        after(&again, None, Trigger::CircumstancesChanged),
+        (State::NoGroup, vec![])
+    );
+    again.creations_reset_at_ms = Some(NOW_MS - DAY_MS);
+    assert_eq!(
+        step_of(&again, None, Trigger::CircumstancesChanged)
+            .conversation
+            .creations_refused,
+        0
+    );
+    // Nothing to reset when no creation failed.
+    assert_eq!(
+        after(
+            &in_state(State::NoGroup),
+            None,
+            Trigger::CircumstancesChanged
+        ),
+        (State::NoGroup, vec![])
+    );
+    // The user's new try, whenever.
+    let step = step_of(&again, None, Trigger::RetryCreation);
+    assert_eq!(step.conversation.state, State::Creating);
+    assert_eq!(step.conversation.creations_refused, 0);
+    assert_eq!(step.actions, [Create]);
+    assert_eq!(
+        after(&in_state(State::Joined), None, Trigger::RetryCreation),
+        (State::Joined, vec![])
     );
 }

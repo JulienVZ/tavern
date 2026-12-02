@@ -7,8 +7,11 @@
 # target features or a native target CPU ask for it. The advisory concerns
 # points chosen by an attacker, which is what the server receives in OPAQUE.
 #
-# 1. None of the build settings that select that backend appears in .cargo,
-#    the workflows, the Dockerfile, a Cargo.toml or rust-toolchain.toml; a
+# 1. None of the build settings that select that backend appears in a .cargo
+#    directory at any depth (Cargo reads the one of the directory it builds
+#    from), the workflows, composite actions (.github/actions), a
+#    Dockerfile, a Cargo.toml, rust-toolchain.toml, a shell script or a
+#    package.json (whose scripts may set RUSTFLAGS); a
 #    nightly toolchain appears only in the Miri job of ci.yml and in the
 #    fuzzing workflow, whose binaries are never shipped. Comment lines are
 #    skipped.
@@ -22,18 +25,23 @@ root=${1:-.}
 cd "$root"
 status=0
 
-# The files that may hold build settings, tracked or not.
+# The files that may hold build settings, tracked or not (this script
+# excepted: it names what it looks for).
 files=()
 while IFS= read -r file; do files+=("$file"); done < <(
     find . \( -name node_modules -o -name target -o -name .git \) -prune -o -type f \( \
-        -path './.cargo/*' -o -path './.github/workflows/*' -o -name Dockerfile \
-        -o -name Cargo.toml -o -name rust-toolchain.toml -o -name rust-toolchain \
-        \) -print | sort
+        -path '*/.cargo/*' -o -path './.github/workflows/*' -o -path './.github/actions/*' \
+        -o -name Dockerfile -o -name Cargo.toml -o -name rust-toolchain.toml \
+        -o -name rust-toolchain -o -name '*.sh' -o -name package.json \
+        \) ! -path './.github/scripts/curve25519-dalek-checks.sh' -print | sort
 )
 echo "files searched: ${#files[@]}"
-# Witnesses: the search sees the workspace manifest and the toolchain file.
+# Witnesses: the search sees the workspace manifest, the toolchain file, the
+# scripts of the deployment and the UI's package.json.
 printf '%s\n' "${files[@]}" | grep -qx './Cargo.toml'
 printf '%s\n' "${files[@]}" | grep -qx './rust-toolchain.toml'
+printf '%s\n' "${files[@]}" | grep -qx './deploy/scripts/init.sh'
+printf '%s\n' "${files[@]}" | grep -qx './apps/desktop/package.json'
 
 # Prints "file:line:job:text" for every line that is not a comment. The job
 # is the YAML key under `jobs:` for workflows, empty elsewhere.

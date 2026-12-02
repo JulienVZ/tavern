@@ -10,7 +10,7 @@
 )]
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tavern_crypto::identity::{AccountRootSecret, DeviceKey, ExternalSenderKey, ID_LEN};
@@ -30,7 +30,7 @@ use uuid::Uuid;
 
 use super::{Instance, Keys};
 use crate::error::ClientError;
-use crate::gateway::RequestError;
+use crate::gateway::{GatewayEvent, RequestError};
 use crate::local::mls::SqlStorage;
 use crate::local::{Binding, DATABASE_FILE, LocalStore, LocalStoreError};
 
@@ -358,6 +358,15 @@ pub(crate) struct FakeInstance {
     pub(crate) refuse_fetch: Mutex<Option<proto::ErrorCode>>,
     /// How many requests had been sent at each read of the list.
     pub(crate) lists: Mutex<Vec<usize>>,
+    /// How many times the engine asked for a replay of the connection.
+    pub(crate) replays: AtomicUsize,
+    /// Events the instance queues before answering the next `Heartbeat`,
+    /// into `gateway`.
+    pub(crate) before_heartbeat: Mutex<Vec<GatewayEvent>>,
+    pub(crate) gateway: Mutex<Option<tokio::sync::mpsc::Sender<GatewayEvent>>>,
+    /// Answers to `Heartbeat` in order, each after the events queued
+    /// before it, as the gateway does.
+    pub(crate) heartbeats: tokio::sync::Mutex<()>,
 }
 
 impl FakeInstance {
@@ -395,9 +404,24 @@ impl Instance for FakeInstance {
             .unwrap()
             .push((Instant::now(), payload.clone()));
         match payload {
-            ClientPayload::Heartbeat(_) => Ok(ServerPayload::HeartbeatAck(proto::HeartbeatAck {
-                server_time_ms: NOW_MS,
-            })),
+            ClientPayload::Heartbeat(_) => {
+                let _in_order = self.heartbeats.lock().await;
+                // What the instance sent before the answer is queued first.
+                let queued: Vec<GatewayEvent> =
+                    std::mem::take(&mut *self.before_heartbeat.lock().unwrap());
+                let gateway = self.gateway.lock().unwrap().clone();
+                if let Some(gateway) = gateway {
+                    // One at a time, so that the reader of events is busy
+                    // with one when the next comes.
+                    for event in queued {
+                        gateway.send(event).await.unwrap();
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    }
+                }
+                Ok(ServerPayload::HeartbeatAck(proto::HeartbeatAck {
+                    server_time_ms: NOW_MS,
+                }))
+            }
             ClientPayload::FetchMessages(fetch) => {
                 if let Some(code) = self.refuse_fetch.lock().unwrap().take() {
                     return Err(RequestError::Refused {
@@ -429,6 +453,10 @@ impl Instance for FakeInstance {
         let sent = self.requests.lock().unwrap().len();
         self.lists.lock().unwrap().push(sent);
         Ok(self.conversations.lock().unwrap().clone())
+    }
+
+    fn replay(&self) {
+        self.replays.fetch_add(1, Ordering::AcqRel);
     }
 
     async fn identity_keys(&self, users: Vec<Uuid>) -> Result<Keys, ClientError> {

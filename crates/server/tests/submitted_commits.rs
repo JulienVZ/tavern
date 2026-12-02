@@ -237,3 +237,97 @@ async fn a_welcome_names_the_commit_that_added_its_device() {
         }
     }
 }
+
+/// Review of a19dd6d..a8b802d, minor 2: the record is looked for only once
+/// the device may still act. A device revoked after its commit was
+/// accepted sends it again: `UNAUTHENTICATED`, never the original
+/// acknowledgement. (The gateway closes such a connection before a request
+/// reaches delivery; this check, in the commit's transaction, covers a
+/// revocation between the two.)
+#[tokio::test]
+#[ignore = "needs PostgreSQL, see the module documentation"]
+async fn a_revoked_device_learns_nothing_from_its_commit_sent_again() {
+    let app = TestApp::spawn_unlimited().await;
+    let (alice, mut alice1, _, _bob1, dm) = group_of_two(&app).await;
+    let update = alice1.self_update(&dm);
+    let id = alice1.submit(&dm, 1, update.clone(), false).await;
+    commit_ack(&alice1.answer(id).await);
+    sqlx::query("UPDATE devices SET revoked_at = now() WHERE id = $1")
+        .bind(alice1.device.device_id)
+        .execute(&app.state.db)
+        .await
+        .unwrap();
+    let session = tavern_server::session::Session {
+        user_id: alice.user_id,
+        device_id: alice1.device.device_id,
+        is_admin: false,
+    };
+    let request = proto::SubmitCommit {
+        conversation_id: dm.conversation.as_bytes().to_vec(),
+        epoch: 1,
+        mls_commit: update.commit,
+        mls_welcome: update.welcome.unwrap_or_default(),
+        mls_group_info: update.group_info,
+        external: false,
+    };
+    let refused = tavern_server::delivery::submit_commit(&app.state, &session, request)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, proto::ErrorCode::Unauthenticated);
+}
+
+/// Review of a19dd6d..a8b802d, minor 5: migration 0019 gives each Welcome
+/// stored before it the number of the commit that added its device, from
+/// `conversation_devices`, and drops one whose device has no row there.
+#[tokio::test]
+#[ignore = "needs PostgreSQL, see the module documentation"]
+async fn migration_0019_fills_the_welcomes_stored_before_it() {
+    let url = common::fresh_database().await;
+    let app = TestApp::spawn_on(&url, |_| {}).await;
+    let (alice, a1) = app.account_with_device("mg", false).await;
+    let bob = app.register("mg", false).await;
+    let dm = dm_between(&app, (&alice, &a1), &bob).await;
+    let b1 = app.enrol(&bob).await;
+    let b2 = app.enrol(&bob).await;
+    upload(&app, &b1, 3).await;
+    let claimed = claim(&app, &a1, &bob, &dm.keys).await;
+    let mut a1 = Member::connect(&app, a1).await;
+    let creation = a1.create(&dm, &claimed);
+    let id = a1.submit(&dm, 0, creation, false).await;
+    let created = ack(&a1.answer(id).await);
+    // A Welcome of a device the group never had (as a forged row would).
+    sqlx::query(
+        "INSERT INTO welcomes (conversation_id, recipient_device_id, payload, expires_at, \
+             joined_seq) \
+         SELECT conversation_id, $1, payload, expires_at, joined_seq FROM welcomes \
+         WHERE recipient_device_id = $2",
+    )
+    .bind(b2.device_id)
+    .bind(b1.device_id)
+    .execute(&app.state.db)
+    .await
+    .unwrap();
+    // Back to the schema before 0019, then 0019 itself.
+    sqlx::raw_sql(
+        "ALTER TABLE welcomes DROP CONSTRAINT welcomes_joined_seq_check; \
+         ALTER TABLE welcomes DROP COLUMN joined_seq;",
+    )
+    .execute(&app.state.db)
+    .await
+    .unwrap();
+    sqlx::raw_sql(include_str!("../migrations/0019_welcome_joined_seq.sql"))
+        .execute(&app.state.db)
+        .await
+        .unwrap();
+    let welcomes: Vec<(Uuid, i64)> =
+        sqlx::query_as("SELECT recipient_device_id, joined_seq FROM welcomes ORDER BY created_at")
+            .fetch_all(&app.state.db)
+            .await
+            .unwrap();
+    assert_eq!(
+        welcomes,
+        [(b1.device_id, i64::try_from(created.seq).unwrap())]
+    );
+    app.state.db.close().await;
+    common::drop_database(&url).await;
+}

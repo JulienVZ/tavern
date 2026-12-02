@@ -598,7 +598,7 @@ async fn a_store_of_version_4_keeps_its_messages() {
                     [id.as_bytes().as_slice()],
                 )
                 .map_err(|error| super::database(&error))?;
-            upgrade(connection, 4, 5)?;
+            upgrade(connection, 4, super::migrations::LATEST_VERSION)?;
             let row: (i64, Option<i64>, Option<i64>, Vec<u8>) = connection
                 .query_row(
                     "SELECT kind, gap_until, outbox_id, body FROM messages WHERE seq = 1",
@@ -634,4 +634,44 @@ fn the_retention_is_the_smaller_of_then_and_now() {
         "lowered since"
     );
     assert!(!past_retention(first, 2, NOW_MS + 2 * DAY_MS - 1));
+}
+
+/// Review of a19dd6d..a8b802d, 2: alarms are kept apart, in order, with
+/// what raised them; a conversation keeps a recreation asked for during an
+/// alarm, and when its creations were last reset.
+#[tokio::test]
+async fn alarms_are_kept_apart() {
+    let (_dir, store) = store();
+    let id = conversation_id(1);
+    let device = Uuid::from_u128(77);
+    let user = Uuid::from_u128(78);
+    let first = AlarmRecord {
+        cause: AlarmCause::UnknownProposal,
+        device: Some(device),
+        user: None,
+        at_ms: NOW_MS,
+        lifted: false,
+    };
+    let second = AlarmRecord {
+        cause: AlarmCause::Leaf,
+        device: None,
+        user: Some(user),
+        at_ms: NOW_MS + 1,
+        lifted: true,
+    };
+    let mut conversation = Conversation::new(id, State::Broken(BrokenCause::Alarm), NOW_MS);
+    conversation.recreation_requested = true;
+    conversation.creations_reset_at_ms = Some(NOW_MS - 5);
+    let row = conversation.clone();
+    let (alarms, read) = with(&store, move |tx| {
+        put_conversation(tx, &row, NOW_MS)?;
+        record_alarm(tx, id, &first)?;
+        record_alarm(tx, id, &second)?;
+        record_alarm(tx, conversation_id(2), &first)?;
+        Ok::<_, LocalStoreError>((alarms(tx, id)?, super::sync::conversation(tx, id)?))
+    })
+    .await
+    .unwrap();
+    assert_eq!(alarms, [first, second]);
+    assert_eq!(read, Some(conversation));
 }

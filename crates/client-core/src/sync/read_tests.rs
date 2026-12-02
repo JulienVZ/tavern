@@ -292,3 +292,45 @@ async fn its_own_removal_stops_the_batch_and_bounds_reading() {
     assert!(read2.cursor <= 3, "{}", read2.cursor);
     assert!(!rows(&dm).await.iter().any(|(seq, _, _)| *seq == after.seq));
 }
+
+/// An MLS vector: its length as a variable-length integer (one byte below
+/// 64, two below 16384), then its bytes.
+fn vector(bytes: &mut Vec<u8>, data: &[u8]) {
+    let length = u16::try_from(data.len()).unwrap();
+    assert!(length < 0x4000);
+    if length < 64 {
+        bytes.push(length as u8);
+    } else {
+        bytes.extend_from_slice(&(0x4000 | length).to_be_bytes());
+    }
+    bytes.extend_from_slice(data);
+}
+
+/// Review of a19dd6d..a8b802d, 4: an application message in the clear (a
+/// `PublicMessage`), which OpenMLS refuses, is unreadable, never a local
+/// failure tried again forever; the batch goes on.
+#[tokio::test]
+async fn an_application_message_in_the_clear_is_unreadable() {
+    let mut dm = Dm::new().await;
+    joined(&dm, State::Joined).await;
+    let epoch = dm.epoch().await;
+    let group_id = crate::sync::testing::identity().to_group_id();
+    let mut clear = Vec::new();
+    clear.extend_from_slice(&1u16.to_be_bytes()); // MLS 1.0
+    clear.extend_from_slice(&1u16.to_be_bytes()); // a PublicMessage
+    vector(&mut clear, group_id.as_slice());
+    clear.extend_from_slice(&epoch.to_be_bytes());
+    clear.push(1); // from a member...
+    clear.extend_from_slice(&1u32.to_be_bytes()); // ...Bob's leaf
+    vector(&mut clear, &[]); // no authenticated data
+    clear.push(1); // application content
+    vector(&mut clear, b"in the clear");
+    vector(&mut clear, &[0; 64]); // a signature
+    vector(&mut clear, &[0; 32]); // a membership tag
+    let mut message = dm.garbage(proto::MessageKind::Application).await;
+    message.mls_message = clear;
+    let next = dm.bob_sends(b"next").await;
+    let read = read(&dm, None, vec![message, next]).await.unwrap();
+    assert_eq!((read.cursor, read.stop, read.written), (3, None, 2));
+    assert_eq!(rows(&dm).await, [(2, 2, vec![]), (3, 1, b"next".to_vec())]);
+}

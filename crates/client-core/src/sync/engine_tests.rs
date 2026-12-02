@@ -623,3 +623,444 @@ async fn a_local_failure_is_tried_again_later_and_later() {
     );
     stop(running.engine).await;
 }
+
+/// Runs `sql` on Alice's store.
+async fn exec(dm: &Dm, sql: &'static str) {
+    dm.alice
+        .store
+        .transaction(move |transaction| {
+            transaction
+                .execute_batch(sql)
+                .map_err(|error| LocalStoreError::Database(error.to_string()))
+        })
+        .await
+        .unwrap();
+}
+
+/// The transitions to `state` (its code in the store) fail.
+async fn fail_transitions_to(dm: &Dm, code: u8) {
+    let sql: &'static str = match code {
+        6 => {
+            "CREATE TRIGGER failing BEFORE UPDATE OF state ON conversations \
+             WHEN NEW.state = 6 BEGIN SELECT RAISE(ABORT, 'injected'); END"
+        }
+        8 => {
+            "CREATE TRIGGER failing BEFORE UPDATE OF state ON conversations \
+             WHEN NEW.state = 8 BEGIN SELECT RAISE(ABORT, 'injected'); END"
+        }
+        _ => unreachable!(),
+    };
+    exec(dm, sql).await;
+}
+
+/// Review of a19dd6d..a8b802d, 1: the transition that stops a batch is
+/// written in the batch's transaction. Its write failing, nothing of the
+/// batch is kept; after a restart, the batch is read again and the
+/// transition made.
+#[tokio::test(start_paused = true)]
+async fn the_transition_that_stops_a_batch_is_written_with_it() {
+    let mut dm = Dm::new().await;
+    joined(&dm).await;
+    dm.bob_sends(b"before").await;
+    dm.server_removes_alice();
+    fail_transitions_to(&dm, 8).await;
+    let instance = FakeInstance::of(&dm);
+    *instance.conversations.lock().unwrap() = vec![dm.listed().await];
+    let running = start(&dm, &instance);
+    running.gateway.send(connected(9)).await.unwrap();
+    until("read", || async { !instance.sent(is_fetch).is_empty() }).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let kept = kept_conversation(&dm).await.unwrap();
+    assert_eq!(
+        (kept.state, kept.cursor),
+        (State::Joined, 1),
+        "nothing of the batch kept"
+    );
+    assert!(texts(&dm).await.is_empty());
+    stop(running.engine).await;
+
+    exec(&dm, "DROP TRIGGER failing").await;
+    let running = start(&dm, &instance);
+    running.gateway.send(connected(9)).await.unwrap();
+    until("joining again", || async {
+        kept_conversation(&dm).await.unwrap().state == State::Joining
+    })
+    .await;
+    assert_eq!(texts(&dm).await, [(2, b"before".to_vec())]);
+    stop(running.engine).await;
+}
+
+/// Review of a19dd6d..a8b802d, 1: a device whose state holds its own
+/// removal, the cursor past it, told by the list that it is not a member:
+/// it reads, sees its removal, and joins again.
+#[tokio::test(start_paused = true)]
+async fn a_removal_behind_the_cursor_is_found_from_the_list() {
+    let mut dm = Dm::new().await;
+    joined(&dm).await;
+    let removal = dm.server_removes_alice();
+    // The removal read, the transition lost (as before the correction).
+    let (participants, keys, device) =
+        (dm.participants.clone(), dm.keys.clone(), dm.alice.device_id);
+    dm.alice
+        .store
+        .transaction(move |transaction| {
+            let conversation = kept::conversation(transaction, CONVERSATION)?.unwrap();
+            let reader = read::Reader {
+                device,
+                expected: super::testing::expected(&participants),
+                roster: &keys,
+                now_ms: NOW_MS,
+            };
+            read::read_batch(transaction, &reader, &conversation, None, &[removal])
+        })
+        .await
+        .unwrap();
+    let lost = kept_conversation(&dm).await.unwrap();
+    assert_eq!((lost.state, lost.cursor), (State::Joined, 2));
+
+    let instance = FakeInstance::of(&dm);
+    let mut listed = dm.listed().await;
+    listed.joined = false;
+    *instance.conversations.lock().unwrap() = vec![listed];
+    let running = start(&dm, &instance);
+    running.gateway.send(connected(9)).await.unwrap();
+    until("joining again", || async {
+        kept_conversation(&dm).await.unwrap().state == State::Joining
+    })
+    .await;
+    stop(running.engine).await;
+}
+
+/// Review of a19dd6d..a8b802d, 2: an alarm is recorded apart, and nothing
+/// takes the conversation out of it: a recreation is noted for later, a
+/// Welcome dropped.
+#[tokio::test(start_paused = true)]
+async fn an_alarm_is_recorded_and_holds() {
+    let dm = Dm::new().await;
+    joined(&dm).await;
+    let instance = FakeInstance::of(&dm);
+    *instance.conversations.lock().unwrap() = vec![dm.listed().await];
+    let running = start(&dm, &instance);
+    running.gateway.send(connected(9)).await.unwrap();
+    until("the pass", || async { heartbeats(&instance) >= 1 }).await;
+    let bob = dm.bob.device_id;
+    running.engine.shared.send(
+        CONVERSATION,
+        Input::Trigger(Trigger::Alarm {
+            cause: kept::AlarmCause::UnknownProposal,
+            device: Some(bob),
+        }),
+    );
+    until("broken by the alarm", || async {
+        kept_conversation(&dm).await.unwrap().state == State::Broken(kept::BrokenCause::Alarm)
+    })
+    .await;
+    running
+        .gateway
+        .send(GatewayEvent::RecreateConversation {
+            conversation_id: CONVERSATION,
+        })
+        .await
+        .unwrap();
+    running
+        .gateway
+        .send(GatewayEvent::Welcome(proto::WelcomeEvent {
+            welcome_id: Uuid::from_u128(0xee).as_bytes().to_vec(),
+            conversation_id: CONVERSATION.as_bytes().to_vec(),
+            mls_welcome: vec![1; 32],
+            joined_seq: 1,
+        }))
+        .await
+        .unwrap();
+    until("the Welcome dropped", || async {
+        dm.alice
+            .store
+            .transaction(|transaction| kept::waiting_welcomes(transaction))
+            .await
+            .unwrap()
+            .is_empty()
+            && kept_conversation(&dm).await.unwrap().recreation_requested
+    })
+    .await;
+    let kept_now = kept_conversation(&dm).await.unwrap();
+    assert_eq!(kept_now.state, State::Broken(kept::BrokenCause::Alarm));
+    let alarms = dm
+        .alice
+        .store
+        .transaction(|transaction| kept::alarms(transaction, CONVERSATION))
+        .await
+        .unwrap();
+    assert_eq!(alarms.len(), 1);
+    assert_eq!(alarms[0].cause, kept::AlarmCause::UnknownProposal);
+    assert_eq!(alarms[0].device, Some(bob));
+    assert!(!alarms[0].lifted);
+    stop(running.engine).await;
+}
+
+fn a_welcome() -> GatewayEvent {
+    GatewayEvent::Welcome(proto::WelcomeEvent {
+        welcome_id: Uuid::from_u128(0xee).as_bytes().to_vec(),
+        conversation_id: CONVERSATION.as_bytes().to_vec(),
+        mls_welcome: vec![1; 32],
+        joined_seq: 1,
+    })
+}
+
+async fn welcome_kept(dm: &Dm) -> bool {
+    dm.alice
+        .store
+        .transaction(|transaction| kept::waiting_welcomes(transaction))
+        .await
+        .unwrap()
+        .iter()
+        .any(|welcome| welcome.conversation == CONVERSATION)
+}
+
+/// Review of a19dd6d..a8b802d, 3: the reader of events concludes a barrier
+/// once every event queued before its answer is written. A slow reader,
+/// busy when the Welcome and the barrier's answer come: the Welcome first.
+#[tokio::test(start_paused = true)]
+async fn a_slow_reader_writes_the_welcome_before_the_barrier_concludes() {
+    let dm = Dm::new().await;
+    let instance = FakeInstance::of(&dm);
+    *instance.conversations.lock().unwrap() = vec![dm.listed().await];
+    let running = start(&dm, &instance);
+    *instance.gateway.lock().unwrap() = Some(running.gateway.clone());
+    *instance.before_heartbeat.lock().unwrap() =
+        vec![GatewayEvent::DeviceAdded(Uuid::from_u128(5)), a_welcome()];
+    *lock(&running.engine.shared.reader_delay) = Duration::from_secs(2);
+    running.gateway.send(connected(9)).await.unwrap();
+    until("the Welcome kept", || async { welcome_kept(&dm).await }).await;
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert_eq!(
+        kept_conversation(&dm).await.unwrap().state,
+        State::AwaitingWelcome,
+        "never resynced over a Welcome on its way"
+    );
+    stop(running.engine).await;
+}
+
+/// Review of a19dd6d..a8b802d, 3 and minor 6: the reader of events never
+/// waits for the application. It takes nothing here: the Welcome after many
+/// events is still kept before the barrier concludes; past the relay's
+/// limit, the connection is replayed.
+#[tokio::test(start_paused = true)]
+async fn the_reader_never_waits_for_the_application() {
+    let dm = Dm::new().await;
+    let instance = FakeInstance::of(&dm);
+    *instance.conversations.lock().unwrap() = vec![dm.listed().await];
+    let running = start(&dm, &instance);
+    *instance.gateway.lock().unwrap() = Some(running.gateway.clone());
+    let mut queued: Vec<GatewayEvent> = (0..300)
+        .map(|n| GatewayEvent::DeviceAdded(Uuid::from_u128(n)))
+        .collect();
+    queued.push(a_welcome());
+    *instance.before_heartbeat.lock().unwrap() = queued;
+    running.gateway.send(connected(9)).await.unwrap();
+    until("the Welcome kept", || async { welcome_kept(&dm).await }).await;
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert_eq!(
+        kept_conversation(&dm).await.unwrap().state,
+        State::AwaitingWelcome
+    );
+    assert_eq!(instance.replays.load(Ordering::Acquire), 0);
+    for n in 0..1100 {
+        running
+            .gateway
+            .send(GatewayEvent::DeviceAdded(Uuid::from_u128(1000 + n)))
+            .await
+            .unwrap();
+    }
+    until("replayed", || async {
+        instance.replays.load(Ordering::Acquire) > 0
+    })
+    .await;
+    stop(running.engine).await;
+}
+
+/// Review of a19dd6d..a8b802d, minor 4: Welcomes dropped from a full inbox
+/// make the engine read the list again.
+#[tokio::test(start_paused = true)]
+async fn dropped_welcomes_make_the_list_read() {
+    let dm = Dm::new().await;
+    let instance = FakeInstance::of(&dm);
+    let running = start(&dm, &instance);
+    for n in 0..=kept::INBOX_LIMIT as u128 {
+        running
+            .gateway
+            .send(GatewayEvent::Welcome(proto::WelcomeEvent {
+                welcome_id: Uuid::from_u128(0x1_0000 + n).as_bytes().to_vec(),
+                conversation_id: Uuid::from_u128(0x2_0000 + n).as_bytes().to_vec(),
+                mls_welcome: vec![1; 8],
+                joined_seq: 1,
+            }))
+            .await
+            .unwrap();
+    }
+    until("the list read", || async {
+        !instance.lists.lock().unwrap().is_empty()
+    })
+    .await;
+    stop(running.engine).await;
+}
+
+/// Review of a19dd6d..a8b802d, 6: a creation that could not be made is
+/// tried again when the other user becomes a friend again, and when the
+/// user asks.
+#[tokio::test(start_paused = true)]
+async fn a_failed_creation_is_tried_again() {
+    let dm = Dm::new().await;
+    let mut failed = Conversation::new(CONVERSATION, State::NoGroup, NOW_MS - 7 * state::DAY_MS);
+    failed.creations_refused = state::CREATIONS;
+    let row = failed.clone();
+    dm.alice
+        .store
+        .transaction(move |transaction| kept::put_conversation(transaction, &row, NOW_MS))
+        .await
+        .unwrap();
+    let instance = FakeInstance::of(&dm);
+    let mut listed = dm.listed().await;
+    (listed.generation, listed.epoch, listed.joined) = (None, None, false);
+    *instance.conversations.lock().unwrap() = vec![listed];
+    let running = start(&dm, &instance);
+    running.gateway.send(connected(9)).await.unwrap();
+    until("the pass", || async { heartbeats(&instance) >= 1 }).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(kept_conversation(&dm).await.unwrap().creation_failed());
+    running
+        .gateway
+        .send(GatewayEvent::FriendshipChanged {
+            user_id: dm.bob.user_id,
+            relation: crate::gateway::Relation::Friends,
+        })
+        .await
+        .unwrap();
+    until("created again", || async {
+        kept_conversation(&dm).await.unwrap().state == State::Creating
+    })
+    .await;
+    stop(running.engine).await;
+
+    // Asked by the user.
+    let row = failed.clone();
+    dm.alice
+        .store
+        .transaction(move |transaction| kept::put_conversation(transaction, &row, NOW_MS))
+        .await
+        .unwrap();
+    *instance.conversations.lock().unwrap() = vec![];
+    let running = start(&dm, &instance);
+    running.gateway.send(connected(9)).await.unwrap();
+    until("the pass", || async { heartbeats(&instance) >= 2 }).await;
+    running.engine.retry_creation(CONVERSATION);
+    until("created again", || async {
+        kept_conversation(&dm).await.unwrap().state == State::Creating
+    })
+    .await;
+    stop(running.engine).await;
+}
+
+/// Review of a19dd6d..a8b802d, 4: a step that fails locally again and
+/// again shows it, and holds no global transition behind it.
+#[tokio::test(start_paused = true)]
+async fn a_failing_step_shows_and_holds_no_global_transition() {
+    let dm = Dm::new().await;
+    let outside = Conversation::new(CONVERSATION, State::Outside, NOW_MS);
+    dm.alice
+        .store
+        .transaction(move |transaction| kept::put_conversation(transaction, &outside, NOW_MS))
+        .await
+        .unwrap();
+    fail_transitions_to(&dm, 6).await;
+    let instance = FakeInstance::of(&dm);
+    let running = start(&dm, &instance);
+    running.gateway.send(connected(9)).await.unwrap();
+    until("the pass", || async { heartbeats(&instance) >= 1 }).await;
+    running
+        .gateway
+        .send(GatewayEvent::JoinConversation {
+            conversation_id: CONVERSATION,
+        })
+        .await
+        .unwrap();
+    // Failed at 0, 1 and 3 seconds: shown.
+    tokio::time::sleep(Duration::from_millis(3500)).await;
+    assert!(running.engine.stalled(CONVERSATION));
+    running
+        .gateway
+        .send(GatewayEvent::RecreateConversation {
+            conversation_id: CONVERSATION,
+        })
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        kept_conversation(&dm).await.unwrap().state,
+        State::NeedsRecreation,
+        "not held behind the failing step"
+    );
+    // The failing step, tried at 7 seconds, now changes nothing: no longer
+    // shown.
+    until("no longer stalled", || async {
+        !running.engine.stalled(CONVERSATION)
+    })
+    .await;
+    stop(running.engine).await;
+}
+
+/// Review of a19dd6d..a8b802d, minor 3: a pending commit lost to another
+/// device's commit of its epoch is built again once the batch is read.
+#[tokio::test(start_paused = true)]
+async fn a_pending_commit_lost_to_another_is_built_again_after_the_batch() {
+    let mut dm = Dm::new().await;
+    joined(&dm).await;
+    let (keys, epoch) = (dm.keys.clone(), dm.epoch().await);
+    let mine = dm
+        .alice
+        .mls(move |provider, signer, _| {
+            let mut group = Group::load(provider, super::testing::identity())?.unwrap();
+            Ok(group.self_update(provider, signer, &keys)?)
+        })
+        .await
+        .unwrap();
+    dm.alice
+        .store
+        .transaction(move |transaction| {
+            kept::keep_pending_commit(
+                transaction,
+                CONVERSATION,
+                &kept::PendingCommit {
+                    kind: kept::CommitKind::Member,
+                    generation: 0,
+                    epoch,
+                    commit_hash: tavern_crypto::token::hash(&mine.commit),
+                    commit: mine.commit,
+                    welcome: None,
+                    group_info: mine.group_info,
+                    seq: None,
+                    first_sent: None,
+                },
+                NOW_MS,
+            )
+        })
+        .await
+        .unwrap();
+    dm.bob_updates().await;
+    let instance = FakeInstance::of(&dm);
+    *instance.conversations.lock().unwrap() = vec![dm.listed().await];
+    let running = start(&dm, &instance);
+    running.gateway.send(connected(9)).await.unwrap();
+    until("built again", || async {
+        lock(&running.engine.shared.performed).contains(&Action::RebuildPendingCommit)
+    })
+    .await;
+    assert_eq!(kept_conversation(&dm).await.unwrap().cursor, 2);
+    let pending = dm
+        .alice
+        .store
+        .transaction(|transaction| kept::pending_commit(transaction, CONVERSATION))
+        .await
+        .unwrap();
+    assert_eq!(pending, None);
+    stop(running.engine).await;
+}

@@ -6,7 +6,9 @@
 //! new state in the transaction of the MLS operation that caused it, then
 //! does the actions.
 
-use crate::local::sync::{BrokenCause, CommitKind, Conversation, Report, State};
+use uuid::Uuid;
+
+use crate::local::sync::{AlarmCause, BrokenCause, CommitKind, Conversation, Report, State};
 
 /// A day, in milliseconds.
 pub(crate) const DAY_MS: u64 = 24 * 60 * 60 * 1000;
@@ -19,8 +21,19 @@ pub(crate) const CREATION_DELAY_MS: u64 = 10 * 60 * 1000;
 pub(crate) const TRIES_PER_EPOCH: u32 = 3;
 /// A device makes a group's first commit at most this many times while the
 /// instance refuses it as invalid (review of v2, a): then it waits for
-/// another device's creation.
+/// another device's creation, or a change of circumstances.
 pub(crate) const CREATIONS: u32 = 2;
+/// The count of refused creations goes back to zero on a change of
+/// circumstances at most once in this time (review of a19dd6d..a8b802d, 6).
+pub(crate) const CREATIONS_RESET_MS: u64 = DAY_MS;
+
+impl Conversation {
+    /// The conversation could not be created: this device creates no more
+    /// until the circumstances change or the user tries again.
+    pub(crate) fn creation_failed(&self) -> bool {
+        self.state == State::NoGroup && self.creations_refused >= CREATIONS
+    }
+}
 
 /// What the engine knows of the instance and of the conversation's
 /// history, beyond the conversation's row.
@@ -82,8 +95,12 @@ pub(crate) enum Refusal {
 pub(crate) enum Trigger {
     /// `RecreateConversation`, or `needs_recreation: true` in the list.
     Recreate,
-    /// A commit or a Welcome breaks the rules (`MlsError::is_alarm`).
-    Alarm,
+    /// A commit or a Welcome breaks the rules (`MlsError::is_alarm`): its
+    /// cause, and the sender of the message that raised it when known.
+    Alarm {
+        cause: AlarmCause,
+        device: Option<Uuid>,
+    },
     /// The conversation as the list shows it.
     Listed(Listed),
     /// This device reserved the conversation (`POST /v1/conversations`).
@@ -126,6 +143,15 @@ pub(crate) enum Trigger {
     /// it, for a commit): an external commit waiting for another epoch is
     /// tried again (review of v2, minor 7).
     EpochSeen { epoch: u64 },
+    /// Reading is done, and a member's commit may be needed: the pending
+    /// one was lost to another device's commit, or refused (review of
+    /// a19dd6d..a8b802d, minor 3).
+    CommitNeeded,
+    /// The circumstances of a creation changed: the other user became a
+    /// friend again, or enrolled a device (review of a19dd6d..a8b802d, 6).
+    CircumstancesChanged,
+    /// The user asks to try the creation again.
+    RetryCreation,
     /// The answer to `ReportUnjoinable`.
     Reported(Answer),
     /// The time of a report to send again has come.
@@ -137,7 +163,8 @@ pub(crate) enum Trigger {
 pub(crate) enum Action {
     /// Claims KeyPackages, builds the group's first commit and keeps it.
     Create,
-    /// Deletes the local state of the group (`Group::delete`).
+    /// Deletes the local state of the group, at its generation before the
+    /// transition (`Group::delete`).
     DeleteGroup,
     /// Drops the pending commit.
     DropPendingCommit,
@@ -159,6 +186,21 @@ pub(crate) enum Action {
     JoinByWelcome,
     /// Reads the list again; its rows come back as [`Trigger::Listed`].
     ReadList,
+    /// Records the alarm, in the transition's transaction: kept apart, and
+    /// never erased by a transition.
+    RecordAlarm {
+        cause: AlarmCause,
+        device: Option<Uuid>,
+    },
+    /// Acknowledges and drops the Welcomes of the conversation waiting in
+    /// the inbox, unprocessed.
+    DropWelcomes,
+    /// Queued after the reading: whether this device's state of the group
+    /// holds its own removal (the list said it is not a member, which may
+    /// be stale).
+    CheckRemoval,
+    /// Queued after the actions before it (after a reading): `Trigger`.
+    Then(Trigger),
     /// Sends a `Heartbeat` as this conversation's own barrier, the list
     /// read before it (review of v2, e): only a barrier sent after the
     /// conversation entered `AwaitingWelcome` concludes that no Welcome
@@ -283,8 +325,17 @@ pub(crate) fn step(
 ) -> Step {
     use Action::*;
     let state = conversation.state;
+    let alarmed = state == State::Broken(BrokenCause::Alarm);
     // Global transitions, before any other.
     match trigger {
+        Trigger::Recreate if alarmed => {
+            // Nothing takes a conversation out of an alarm by itself
+            // (review of a19dd6d..a8b802d, 2): the recreation is noted, and
+            // applied once the user lifted the alarm (task 11).
+            let mut next = conversation.clone();
+            next.recreation_requested = true;
+            return Step::stay(&next);
+        }
         Trigger::Recreate => {
             if matches!(state, State::NeedsRecreation) {
                 return Step::stay(conversation);
@@ -295,13 +346,13 @@ pub(crate) fn step(
             }
             return Step::to(conversation, State::NeedsRecreation, &actions);
         }
-        Trigger::Alarm => {
-            let actions: &[Action] = if pending.is_some() {
-                &[DropPendingCommit]
-            } else {
-                &[]
-            };
-            return Step::to(conversation, State::Broken(BrokenCause::Alarm), actions);
+        Trigger::Alarm { cause, device } => {
+            let mut actions = Vec::new();
+            if pending.is_some() {
+                actions.push(DropPendingCommit);
+            }
+            actions.push(RecordAlarm { cause, device });
+            return Step::to(conversation, State::Broken(BrokenCause::Alarm), &actions);
         }
         Trigger::Listed(Listed {
             needs_recreation: true,
@@ -322,12 +373,50 @@ pub(crate) fn step(
         conversation.read_only = listed.read_only;
     }
     let conversation = &conversation;
+    // A later generation in the list (review of a19dd6d..a8b802d, minor 4):
+    // recreated by another device, its Welcome perhaps dropped from a full
+    // inbox. The earlier group is deleted; the device waits for a Welcome
+    // (with its own barrier) or joins by external commit.
+    if let Trigger::Listed(listed) = trigger
+        && let Some((generation, _)) = listed.group
+        && generation > conversation.generation
+        && !matches!(state, State::NoGroup | State::Creating)
+        && !alarmed
+    {
+        let mut next = conversation.clone();
+        next.generation = generation;
+        next.tries = None;
+        next.failed_epoch = None;
+        next.report = Report::None;
+        next.report_sends = 0;
+        let mut actions = Vec::new();
+        if pending.is_some() {
+            actions.push(DropPendingCommit);
+        }
+        actions.push(DeleteGroup);
+        if listed.joined {
+            actions.push(Barrier);
+            return Step::to(&next, State::AwaitingWelcome, &actions);
+        }
+        next.state = State::Outside;
+        let mut joined = step(&next, None, context, trigger);
+        actions.extend(joined.actions);
+        joined.actions = actions;
+        return joined;
+    }
     match (state, trigger) {
-        // A broken conversation, or one to recreate, takes a Welcome (the
-        // rules of the inbox: in practice a later generation, recreated by
-        // another device; joining checks every member again, so an alarm
-        // whose cause remains comes back) and otherwise waits for tasks 10c
-        // and 11.
+        // An alarm: no way out by itself (review of a19dd6d..a8b802d, 2).
+        // A Welcome is acknowledged and dropped, never counted on: after
+        // the user's action, the way out is an external commit or a
+        // recreation.
+        (State::Broken(BrokenCause::Alarm), Trigger::Welcome) => {
+            Step::to(conversation, state, &[DropWelcomes])
+        }
+        (State::Broken(BrokenCause::Alarm), _) => Step::stay(conversation),
+        // Otherwise a broken conversation (too many resyncs, not a security
+        // event), or one to recreate, takes a Welcome (the rules of the
+        // inbox: in practice a later generation, recreated by another
+        // device) and otherwise waits for tasks 10c and 11.
         (State::Broken(_) | State::NeedsRecreation, Trigger::Welcome) => {
             Step::to(conversation, state, &[JoinByWelcome])
         }
@@ -373,6 +462,27 @@ pub(crate) fn step(
             }
         },
         (State::NoGroup, Trigger::Welcome) => Step::to(conversation, state, &[JoinByWelcome]),
+        // A creation that could not be made (review of a19dd6d..a8b802d, 6):
+        // tried again after a change of circumstances, at most once a day,
+        // or when the user asks.
+        (State::NoGroup, Trigger::CircumstancesChanged)
+            if conversation.creation_failed()
+                && conversation
+                    .creations_reset_at_ms
+                    .is_none_or(|at| context.now_ms >= at.saturating_add(CREATIONS_RESET_MS)) =>
+        {
+            let mut next = conversation.clone();
+            next.creations_refused = 0;
+            next.creations_reset_at_ms = Some(context.now_ms);
+            Step::to(&next, state, &[ReadList])
+        }
+        (State::NoGroup, Trigger::RetryCreation)
+            if conversation.creation_failed() && !conversation.read_only && context.minor >= 9 =>
+        {
+            let mut next = conversation.clone();
+            next.creations_refused = 0;
+            Step::to(&next, State::Creating, &[Create])
+        }
 
         // --- Creating ---
         (State::Creating, Trigger::CommitAnswered(Answer::Accepted { seq })) => {
@@ -509,10 +619,25 @@ pub(crate) fn step(
             };
             Step::to(conversation, State::BeingRemoved { proposal: seq }, actions)
         }
+        // The instance lets a device being removed read up to its removal:
+        // read, then see whether its state holds its own removal (the
+        // proposal may have been read already). A refused request, the
+        // list, or `JoinConversation` (review of a19dd6d..a8b802d, 1).
         (State::Joined, Trigger::NotAMember) => {
-            // The instance lets it read up to its removal: read, the
-            // proposal then makes it `BeingRemoved`.
-            Step::to(conversation, state, &[PauseOutbox, Read])
+            Step::to(conversation, state, &[PauseOutbox, Read, CheckRemoval])
+        }
+        (State::Joined, Trigger::Listed(listed)) if listed.group.is_some() && !listed.joined => {
+            Step::to(conversation, state, &[PauseOutbox, Read, CheckRemoval])
+        }
+        // The instance says it is not in the group: read what it allows,
+        // then join (`RemovalReached` once the reading is done).
+        (State::Joined, Trigger::JoinConversation) => Step::to(
+            conversation,
+            state,
+            &[PauseOutbox, Read, Then(Trigger::RemovalReached)],
+        ),
+        (State::Joined, Trigger::CommitNeeded) if pending.is_none() => {
+            Step::to(conversation, state, &[RebuildPendingCommit])
         }
         (State::Joined, Trigger::CommitAnswered(Answer::Accepted { .. })) => {
             // A member's commit merges when the cursor reaches its number
@@ -536,7 +661,9 @@ pub(crate) fn step(
         ) => Step::to(
             conversation,
             state,
-            &[DropPendingCommit, Read, RebuildPendingCommit],
+            // Built again once the sequence is read up to the winning
+            // commit (review of a19dd6d..a8b802d, minor 3).
+            &[DropPendingCommit, Read, Then(Trigger::CommitNeeded)],
         ),
         (
             State::Joined,
@@ -544,7 +671,11 @@ pub(crate) fn step(
                 code: Refusal::NotAMember,
                 ..
             }),
-        ) => Step::to(conversation, state, &[DropPendingCommit, PauseOutbox, Read]),
+        ) => Step::to(
+            conversation,
+            state,
+            &[DropPendingCommit, PauseOutbox, Read, CheckRemoval],
+        ),
         (
             State::Joined,
             Trigger::CommitAnswered(Answer::Refused {

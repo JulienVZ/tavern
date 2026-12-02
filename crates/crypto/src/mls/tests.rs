@@ -2118,17 +2118,17 @@ fn every_error_refusing_a_commit_is_classified() {
     }
 
     // OpenMLS's own errors (`LibraryError`) have no public constructor; they
-    // are `Local` like these.
-    for error in [
-        P::StorageError("disk full"),
-        P::GroupStateError(MlsGroupStateError::UseAfterEviction),
-    ] {
-        assert_eq!(CommitFault::of(&error), CommitFault::Local, "{error:?}");
-        assert!(matches!(
-            commit_processing_error(error),
-            MlsError::Library(_)
-        ));
-    }
+    // are `Local` like its storage's. A group this device has left is its
+    // own view of the group, not a local failure.
+    let error = P::StorageError("disk full");
+    assert_eq!(CommitFault::of(&error), CommitFault::Local, "{error:?}");
+    assert!(matches!(
+        commit_processing_error(error),
+        MlsError::Library(_)
+    ));
+    let error = P::<&str>::GroupStateError(MlsGroupStateError::UseAfterEviction);
+    assert_eq!(CommitFault::of(&error), CommitFault::OutOfSync, "{error:?}");
+    assert!(commit_processing_error(error).is_out_of_sync());
 
     for (error, refusal) in [
         (P::ValidationError(V::WrongGroupId), Refusal::WrongGroup),
@@ -2151,6 +2151,38 @@ fn every_error_refusing_a_commit_is_classified() {
         processing_error::<&str>(P::UnsupportedProposalType),
         MlsError::Policy(PolicyError::ExternalJoinProposal)
     ));
+}
+
+/// A message that is not a commit, refused by OpenMLS: only its storage and
+/// its own errors are local; whatever else is a refusal, never a local
+/// failure tried again forever (review of a19dd6d..a8b802d, 4).
+#[test]
+fn a_refused_message_is_never_a_local_failure() {
+    use openmls::prelude::{
+        MlsGroupStateError, ProcessMessageError as P, StageCommitError as S, ValidationError as V,
+    };
+    assert!(matches!(
+        processing_error(P::StorageError("disk full")),
+        MlsError::Library(_)
+    ));
+    for error in [
+        P::ValidationError(V::UnencryptedApplicationMessage),
+        P::ValidationError(V::NonMemberApplicationMessage),
+        P::ValidationError(V::MissingMembershipTag),
+        P::ValidationError(V::WrongWireFormat),
+        P::IncompatibleWireFormat,
+        P::UnauthorizedExternalApplicationMessage,
+        P::GroupStateError(MlsGroupStateError::UseAfterEviction),
+        P::InvalidCommit(S::ConfirmationTagMismatch),
+    ] {
+        assert!(
+            matches!(
+                processing_error::<&str>(error),
+                MlsError::Refused(Refusal::Invalid)
+            ),
+            "a refusal"
+        );
+    }
 }
 
 /// A commit sent as a `PrivateMessage`: the server sees the wire format, and

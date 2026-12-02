@@ -209,12 +209,42 @@ const V5_SYNC: &str = "
     ALTER TABLE messages ADD COLUMN outbox_id INTEGER;
 ";
 
+const V6_ALARMS: &str = "
+    -- Alarms (ADR 0019, section 11; review of a19dd6d..a8b802d, 2): kept
+    -- apart from the conversation's state, which is only their consequence,
+    -- and never erased by a transition. `cause`: 1 a leaf that is not a
+    -- verified device of a participant, 2 a commit that breaks the policy,
+    -- 3 a commit that refers to a proposal this device does not have, 4 a
+    -- commit the server should have refused. `device_id`: the sender of the
+    -- message that raised it, when known; `user_id`, its user when known.
+    -- `lifted`: set by the user only (task 11).
+    CREATE TABLE alarms (
+        id              INTEGER PRIMARY KEY AUTOINCREMENT,
+        conversation_id BLOB    NOT NULL CHECK (length(conversation_id) = 16),
+        cause           INTEGER NOT NULL CHECK (cause BETWEEN 1 AND 4),
+        device_id       BLOB    CHECK (length(device_id) = 16),
+        user_id         BLOB    CHECK (length(user_id) = 16),
+        at_ms           INTEGER NOT NULL,
+        lifted          INTEGER NOT NULL CHECK (lifted IN (0, 1))
+    ) STRICT;
+    CREATE INDEX alarms_conversation_idx ON alarms (conversation_id, id);
+
+    -- A recreation asked for while an alarm holds the conversation: applied
+    -- only once the user lifted the alarm (task 11). `creations_reset_at_ms`:
+    -- when the count of refused creations was last set back to zero by a
+    -- change of circumstances (at most once a day).
+    ALTER TABLE conversations ADD COLUMN recreation_requested INTEGER NOT NULL DEFAULT 0
+        CHECK (recreation_requested IN (0, 1));
+    ALTER TABLE conversations ADD COLUMN creations_reset_at_ms INTEGER;
+";
+
 pub(super) const MIGRATIONS: &[&str] = &[
     V1_STORE_INFO,
     V2_MLS,
     V3_KEY_PACKAGE_UPLOADS,
     V4_STORE_SCOPE,
     V5_SYNC,
+    V6_ALARMS,
 ];
 
 /// The schema version this client writes.

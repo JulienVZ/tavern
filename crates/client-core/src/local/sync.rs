@@ -150,8 +150,15 @@ pub(crate) struct Conversation {
     pub(crate) failed_epoch: Option<u64>,
     /// External commits tried at this epoch (at most 3).
     pub(crate) tries: Option<(u64, u32)>,
-    /// Creations refused as invalid (a second one breaks the conversation).
+    /// Creations refused as invalid: after the second, this device leaves
+    /// the creation to another one, until a change of circumstances.
     pub(crate) creations_refused: u32,
+    /// When the count of refused creations was last set back to zero by a
+    /// change of circumstances (at most once a day).
+    pub(crate) creations_reset_at_ms: Option<u64>,
+    /// A recreation asked for while an alarm holds the conversation:
+    /// applied once the user lifted the alarm (task 11).
+    pub(crate) recreation_requested: bool,
     /// When this device last committed an update of its leaf.
     pub(crate) leaf_updated_at_ms: Option<u64>,
     pub(crate) report: Report,
@@ -176,6 +183,8 @@ impl Conversation {
             failed_epoch: None,
             tries: None,
             creations_refused: 0,
+            creations_reset_at_ms: None,
+            recreation_requested: false,
             leaf_updated_at_ms: None,
             report: Report::None,
             report_sends: 0,
@@ -203,7 +212,7 @@ fn uuid(bytes: &[u8]) -> rusqlite::Result<Uuid> {
 const CONVERSATION_COLUMNS: &str = "conversation_id, state, removal_seq, broken_cause, \
     generation, cursor, acked_seq, read_only, failed_epoch, tries_epoch, tries, \
     creations_refused, leaf_updated_at_ms, report, report_sends, report_retry_at_ms, \
-    created_at_ms";
+    created_at_ms, recreation_requested, creations_reset_at_ms";
 
 fn conversation_row(row: &Row<'_>) -> rusqlite::Result<Conversation> {
     let id: Vec<u8> = row.get(0)?;
@@ -236,6 +245,8 @@ fn conversation_row(row: &Row<'_>) -> rusqlite::Result<Conversation> {
         report,
         report_sends: small(row.get(14)?)?,
         created_at_ms: unsigned(row.get(16)?)?,
+        recreation_requested: row.get(17)?,
+        creations_reset_at_ms: row.get::<_, Option<i64>>(18)?.map(unsigned).transpose()?,
     })
 }
 
@@ -294,7 +305,7 @@ pub(crate) fn put_conversation(
             &format!(
                 "INSERT INTO conversations ({CONVERSATION_COLUMNS}, updated_at_ms) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, \
-                         ?17, ?18) \
+                         ?17, ?18, ?19, ?20) \
                  ON CONFLICT (conversation_id) DO UPDATE SET \
                      state = excluded.state, removal_seq = excluded.removal_seq, \
                      broken_cause = excluded.broken_cause, generation = excluded.generation, \
@@ -306,6 +317,8 @@ pub(crate) fn put_conversation(
                      report = excluded.report, report_sends = excluded.report_sends, \
                      report_retry_at_ms = excluded.report_retry_at_ms, \
                      created_at_ms = excluded.created_at_ms, \
+                     recreation_requested = excluded.recreation_requested, \
+                     creations_reset_at_ms = excluded.creations_reset_at_ms, \
                      updated_at_ms = excluded.updated_at_ms"
             ),
             params![
@@ -326,6 +339,8 @@ pub(crate) fn put_conversation(
                 i64::from(conversation.report_sends),
                 retry_at,
                 int(conversation.created_at_ms),
+                conversation.recreation_requested,
+                conversation.creations_reset_at_ms.map(int),
                 int(now_ms),
             ],
         )
@@ -1022,5 +1037,104 @@ fn settle_welcome_bytes(connection: &Connection, welcome_id: &[u8]) -> Result<()
             [welcome_id],
         )
         .map(|_| ())
+        .map_err(|error| database(&error))
+}
+
+/// What raised an alarm (ADR 0019, section 11).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AlarmCause {
+    /// A leaf that is not a verified device of a participant.
+    Leaf,
+    /// A commit that breaks Tavern's policy.
+    Policy,
+    /// A commit that refers to a proposal this device does not have.
+    UnknownProposal,
+    /// A commit the server should have refused.
+    InvalidCommit,
+}
+
+impl AlarmCause {
+    fn code(self) -> i64 {
+        match self {
+            Self::Leaf => 1,
+            Self::Policy => 2,
+            Self::UnknownProposal => 3,
+            Self::InvalidCommit => 4,
+        }
+    }
+
+    fn from_code(code: i64) -> Option<Self> {
+        Some(match code {
+            1 => Self::Leaf,
+            2 => Self::Policy,
+            3 => Self::UnknownProposal,
+            4 => Self::InvalidCommit,
+            _ => return None,
+        })
+    }
+}
+
+/// An alarm as kept: what raised it, who, when, and whether the user lifted
+/// it. No transition erases it; a broken conversation is its consequence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AlarmRecord {
+    pub(crate) cause: AlarmCause,
+    /// The sender of the message that raised it, when known.
+    pub(crate) device: Option<Uuid>,
+    /// Its user, when known.
+    pub(crate) user: Option<Uuid>,
+    pub(crate) at_ms: u64,
+    pub(crate) lifted: bool,
+}
+
+/// Records an alarm of `conversation`, in the transaction of the
+/// transition it causes.
+pub(crate) fn record_alarm(
+    connection: &Connection,
+    conversation: Uuid,
+    alarm: &AlarmRecord,
+) -> Result<(), LocalStoreError> {
+    connection
+        .execute(
+            "INSERT INTO alarms (conversation_id, cause, device_id, user_id, at_ms, lifted) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                conversation.as_bytes().as_slice(),
+                alarm.cause.code(),
+                alarm.device.map(|device| device.as_bytes().to_vec()),
+                alarm.user.map(|user| user.as_bytes().to_vec()),
+                int(alarm.at_ms),
+                alarm.lifted,
+            ],
+        )
+        .map(|_| ())
+        .map_err(|error| database(&error))
+}
+
+/// The alarms of `conversation`, oldest first.
+pub(crate) fn alarms(
+    connection: &Connection,
+    conversation: Uuid,
+) -> Result<Vec<AlarmRecord>, LocalStoreError> {
+    let mut statement = connection
+        .prepare(
+            "SELECT cause, device_id, user_id, at_ms, lifted FROM alarms \
+             WHERE conversation_id = ?1 ORDER BY id",
+        )
+        .map_err(|error| database(&error))?;
+    statement
+        .query_map([conversation.as_bytes().as_slice()], |row| {
+            let device: Option<Vec<u8>> = row.get(1)?;
+            let user: Option<Vec<u8>> = row.get(2)?;
+            Ok(AlarmRecord {
+                cause: AlarmCause::from_code(row.get(0)?).ok_or(rusqlite::Error::InvalidQuery)?,
+                device: device.as_deref().map(uuid).transpose()?,
+                user: user.as_deref().map(uuid).transpose()?,
+                at_ms: unsigned(row.get(3)?)?,
+                lifted: row.get(4)?,
+            })
+        })
+        .map_err(|error| database(&error))?
+        .collect::<Result<Vec<_>, _>>()
         .map_err(|error| database(&error))
 }

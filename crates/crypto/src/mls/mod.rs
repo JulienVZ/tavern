@@ -151,7 +151,12 @@ pub enum MlsError {
     /// task 10b).
     #[error("a local state of this group already exists")]
     GroupExists,
-    /// OpenMLS refused or failed. Its errors carry no secret.
+    /// OpenMLS failed on this device's side: its storage, or one of its own
+    /// errors (`LibraryError`, a bug). The only local class: the caller
+    /// tries the operation again, and never takes it for a refusal (ADR
+    /// 0019, task 10b). Every refusal of OpenMLS is classified as another
+    /// variant, by exhaustive matches: an OpenMLS variant not reviewed here
+    /// is a refusal, never this. Its errors carry no secret.
     #[error("MLS: {0}")]
     Library(String),
 }
@@ -201,6 +206,11 @@ pub enum Refusal {
     /// From a leaf that is not in the group.
     #[error("the sender is not a member")]
     UnknownMember,
+    /// Refused for another reason: its framing, wire format, sender or
+    /// content are not allowed (an application message sent in the clear,
+    /// a missing membership tag...), or the group cannot take it.
+    #[error("the message is not acceptable")]
+    Invalid,
 }
 
 pub(crate) fn library(error: impl std::fmt::Display) -> MlsError {
@@ -222,13 +232,16 @@ pub(crate) fn tree_error<S: std::fmt::Display>(
     }
 }
 
-/// Classifies OpenMLS's refusal of an incoming message.
+/// Classifies OpenMLS's refusal of an incoming message that is not a commit.
+/// Exhaustive: only OpenMLS's storage and its own errors are local
+/// ([`MlsError::Library`]); anything else is a refusal.
 pub(crate) fn processing_error<E: std::fmt::Display>(
     error: openmls::prelude::ProcessMessageError<E>,
 ) -> MlsError {
     use openmls::framing::errors::{MessageDecryptionError, SecretTreeError};
     use openmls::prelude::{ProcessMessageError as P, StageCommitError, ValidationError as V};
     match error {
+        P::LibraryError(_) | P::StorageError(_) => library(error),
         P::InvalidCommit(StageCommitError::MissingProposal) => Alarm::UnknownProposal.into(),
         P::ValidationError(V::WrongEpoch) => MlsError::Refused(Refusal::WrongEpoch),
         // A `PublicMessage` of a past epoch, and a `PrivateMessage` of an
@@ -251,7 +264,33 @@ pub(crate) fn processing_error<E: std::fmt::Display>(
         P::ValidationError(V::UnknownMember) => MlsError::Refused(Refusal::UnknownMember),
         // A proposal from a joining device other than an `Add`.
         P::UnsupportedProposalType => PolicyError::ExternalJoinProposal.into(),
-        other => library(other),
+        P::ValidationError(V::LibraryError(_)) => library(error),
+        P::ValidationError(
+            V::NotACommit
+            | V::NotAnExternalAddProposal
+            | V::NoPath
+            | V::UnencryptedApplicationMessage
+            | V::MissingMembershipTag
+            | V::InvalidMembershipTag
+            | V::MissingConfirmationTag
+            | V::WrongWireFormat
+            | V::NonMemberApplicationMessage
+            | V::NoExternalSendersExtension
+            | V::KeyPackageVerifyError(_)
+            | V::UpdatePathError(_)
+            | V::InvalidLeafNodeSignature
+            | V::InvalidLeafNodeSourceType
+            | V::InvalidSenderType
+            | V::CommitterIncludedOwnUpdate
+            | V::InvalidAddProposalCiphersuite
+            | V::ExternalCommitValidation(_)
+            | V::InvalidExtension(_),
+        )
+        | P::GroupStateError(_)
+        | P::IncompatibleWireFormat
+        | P::UnauthorizedExternalApplicationMessage
+        | P::UnauthorizedExternalCommitMessage
+        | P::InvalidCommit(_) => MlsError::Refused(Refusal::Invalid),
     }
 }
 
@@ -272,7 +311,7 @@ pub(crate) enum CommitFault {
     /// Depends on what only this device holds (its secrets, its pending
     /// commit, its own view of the group context): it may be out of sync.
     OutOfSync,
-    /// This device's own trouble: its storage, a bug, a group it has left.
+    /// This device's own trouble: its storage, or a bug of OpenMLS.
     Local,
     /// Another group or epoch, which the wrapper rules out before OpenMLS.
     Refused(Refusal),
@@ -282,7 +321,10 @@ impl CommitFault {
     fn of<E>(error: &openmls::prelude::ProcessMessageError<E>) -> Self {
         use openmls::prelude::ProcessMessageError as P;
         match error {
-            P::LibraryError(_) | P::StorageError(_) | P::GroupStateError(_) => Self::Local,
+            P::LibraryError(_) | P::StorageError(_) => Self::Local,
+            // A group this device has left, or a pending state it does not
+            // expect: its own view of the group, not its storage.
+            P::GroupStateError(_) => Self::OutOfSync,
             // The wire format and the sender are public: the server sees them.
             P::IncompatibleWireFormat
             | P::UnauthorizedExternalApplicationMessage
