@@ -85,7 +85,6 @@ async fn a_conversation_reads_back_as_written() {
         State::NeedsRecreation,
         State::Broken(BrokenCause::Alarm),
         State::Broken(BrokenCause::ResyncBounds),
-        State::Broken(BrokenCause::CreationRefused),
     ];
     let reports = [
         Report::None,
@@ -205,7 +204,7 @@ fn a_commit(kind: CommitKind) -> PendingCommit {
         welcome: (kind == CommitKind::Creation).then(|| vec![4]),
         group_info: vec![5, 6],
         seq: None,
-        first_sent_at_ms: None,
+        first_sent: None,
     }
 }
 
@@ -239,15 +238,15 @@ async fn a_conversation_has_one_pending_commit_at_most() {
         assert!(second.is_err(), "a second pending commit");
 
         let read = with(&store, move |tx| {
-            pending_commit_sent(tx, id, NOW_MS)?;
-            pending_commit_sent(tx, id, NOW_MS + 1000)?;
+            pending_commit_sent(tx, id, NOW_MS, 5)?;
+            pending_commit_sent(tx, id, NOW_MS + 1000, 30)?;
             pending_commit_acknowledged(tx, id, 12)?;
             pending_commit(tx, id)
         })
         .await
         .unwrap()
         .unwrap();
-        assert_eq!(read.first_sent_at_ms, Some(NOW_MS), "the first send kept");
+        assert_eq!(read.first_sent, Some((NOW_MS, 5)), "the first send kept");
         assert_eq!(read.seq, Some(12));
         let read = with(&store, move |tx| {
             drop_pending_commit(tx, id)?;
@@ -616,4 +615,23 @@ async fn a_store_of_version_4_keeps_its_messages() {
     with(&store, move |tx| store_gap(tx, id, 2, 3, NOW_MS))
         .await
         .unwrap();
+}
+
+/// Review of v2, minors 2 and 3: past the retention counted from the first
+/// send, with the smaller of the retention announced then and the current
+/// one; never before.
+#[test]
+fn the_retention_is_the_smaller_of_then_and_now() {
+    assert!(!past_retention(None, 1, NOW_MS + 100 * DAY_MS));
+    let first = Some((NOW_MS, 5));
+    assert!(!past_retention(first, 30, NOW_MS + 5 * DAY_MS - 1));
+    assert!(
+        past_retention(first, 30, NOW_MS + 5 * DAY_MS),
+        "raised since"
+    );
+    assert!(
+        past_retention(first, 2, NOW_MS + 2 * DAY_MS),
+        "lowered since"
+    );
+    assert!(!past_retention(first, 2, NOW_MS + 2 * DAY_MS - 1));
 }

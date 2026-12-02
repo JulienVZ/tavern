@@ -17,6 +17,10 @@ pub(crate) const CREATION_DELAY_MS: u64 = 10 * 60 * 1000;
 // no creation time.)
 /// External commits tried at one epoch before waiting for another.
 pub(crate) const TRIES_PER_EPOCH: u32 = 3;
+/// A device makes a group's first commit at most this many times while the
+/// instance refuses it as invalid (review of v2, a): then it waits for
+/// another device's creation.
+pub(crate) const CREATIONS: u32 = 2;
 
 /// What the engine knows of the instance and of the conversation's
 /// history, beyond the conversation's row.
@@ -29,6 +33,8 @@ pub(crate) struct Context {
     /// 30 days, before this one.
     pub(crate) resyncs_day: u32,
     pub(crate) resyncs_month: u32,
+    /// Whether a Welcome of the conversation waits in the inbox.
+    pub(crate) welcome_waiting: bool,
 }
 
 /// A conversation as `GET /v1/conversations` lists it.
@@ -82,10 +88,13 @@ pub(crate) enum Trigger {
     Listed(Listed),
     /// This device reserved the conversation (`POST /v1/conversations`).
     Reserved,
-    /// A Welcome of the conversation's current generation is in the inbox.
+    /// A Welcome of the conversation waits in the inbox. Its generation is
+    /// known once it is staged: [`Action::JoinByWelcome`] applies the rules
+    /// of the inbox.
     Welcome,
-    /// The Welcome was processed: joined, its cursor `joined_seq`.
-    WelcomeJoined { joined_seq: u64 },
+    /// A Welcome was processed: joined at `generation`, its cursor
+    /// `joined_seq`.
+    WelcomeJoined { joined_seq: u64, generation: u64 },
     /// The Welcome could not be processed.
     WelcomeFailed,
     /// The barrier of a pass came back without a Welcome.
@@ -113,6 +122,10 @@ pub(crate) enum Trigger {
     NotAMember,
     /// `JoinConversation`.
     JoinConversation,
+    /// A number of the sequence shows the group at `epoch` (the epoch after
+    /// it, for a commit): an external commit waiting for another epoch is
+    /// tried again (review of v2, minor 7).
+    EpochSeen { epoch: u64 },
     /// The answer to `ReportUnjoinable`.
     Reported(Answer),
     /// The time of a report to send again has come.
@@ -133,10 +146,24 @@ pub(crate) enum Action {
     MergePendingCommit { seq: u64 },
     /// Sends the pending commit again, as the same bytes.
     ResendPendingCommit,
-    /// Builds the commit again: reads the sequence first.
+    /// Reads the sequence up to the instance's epoch, then builds a
+    /// member's commit again if one is still needed: a removal of the
+    /// server waiting, or the leaf's update due (review of v2, c).
     RebuildPendingCommit,
-    /// Joins by the Welcome in the inbox.
+    /// Processes the Welcomes of the conversation waiting in the inbox, by
+    /// the rules of the inbox (review of v2, d): one of an older generation
+    /// than the conversation's, or of its generation once joined, is
+    /// acknowledged and dropped; another is joined, the earlier local
+    /// state of the group deleted in the join's transaction (OpenMLS
+    /// refuses a Welcome over an existing group).
     JoinByWelcome,
+    /// Reads the list again; its rows come back as [`Trigger::Listed`].
+    ReadList,
+    /// Sends a `Heartbeat` as this conversation's own barrier, the list
+    /// read before it (review of v2, e): only a barrier sent after the
+    /// conversation entered `AwaitingWelcome` concludes that no Welcome
+    /// comes.
+    Barrier,
     /// Builds an external commit and keeps it (the earlier local state of
     /// the group deleted in the same transaction).
     ExternalCommit(CommitKind),
@@ -195,6 +222,57 @@ fn join_or_outside(conversation: &Conversation) -> State {
     }
 }
 
+/// Joined by a Welcome, from any state that processes one.
+fn joined_by_welcome(
+    conversation: &Conversation,
+    pending: Option<CommitKind>,
+    joined_seq: u64,
+    generation: u64,
+) -> Step {
+    let mut next = conversation.clone();
+    next.generation = generation;
+    next.cursor = joined_seq;
+    next.acked_seq = next.acked_seq.min(joined_seq);
+    next.tries = None;
+    next.failed_epoch = None;
+    next.report = Report::None;
+    next.report_sends = 0;
+    next.creations_refused = 0;
+    let mut actions = Vec::new();
+    if pending.is_some() {
+        actions.push(Action::DropPendingCommit);
+    }
+    actions.extend([Action::UpdateDue, Action::Read]);
+    Step::to(&next, State::Joined, &actions)
+}
+
+/// `actions`, then the inbox's Welcomes if one waits.
+fn then_inbox(context: Context, actions: &[Action]) -> Vec<Action> {
+    let mut actions = actions.to_vec();
+    if context.welcome_waiting {
+        actions.push(Action::JoinByWelcome);
+    }
+    actions
+}
+
+/// The kind of external commit of `state`.
+fn external_kind(state: State) -> CommitKind {
+    if state == State::Resyncing {
+        CommitKind::Resync
+    } else {
+        CommitKind::Join
+    }
+}
+
+/// An external commit that waited for another epoch is tried again.
+fn try_again(conversation: &Conversation) -> Step {
+    let mut next = conversation.clone();
+    next.failed_epoch = None;
+    next.tries = None;
+    let kind = external_kind(conversation.state);
+    Step::to(&next, conversation.state, &[Action::ExternalCommit(kind)])
+}
+
 /// The next state of `conversation` (and its pending commit's kind, if it
 /// has one) after `trigger`.
 pub(crate) fn step(
@@ -245,17 +323,35 @@ pub(crate) fn step(
     }
     let conversation = &conversation;
     match (state, trigger) {
-        // A broken conversation, or one to recreate, waits for tasks 10c
+        // A broken conversation, or one to recreate, takes a Welcome (the
+        // rules of the inbox: in practice a later generation, recreated by
+        // another device; joining checks every member again, so an alarm
+        // whose cause remains comes back) and otherwise waits for tasks 10c
         // and 11.
+        (State::Broken(_) | State::NeedsRecreation, Trigger::Welcome) => {
+            Step::to(conversation, state, &[JoinByWelcome])
+        }
+        (
+            State::Broken(_) | State::NeedsRecreation,
+            Trigger::WelcomeJoined {
+                joined_seq,
+                generation,
+            },
+        ) => joined_by_welcome(conversation, pending, joined_seq, generation),
         (State::Broken(_) | State::NeedsRecreation, _) => Step::stay(conversation),
 
         // --- No group ---
-        (State::NoGroup, Trigger::Reserved) if !conversation.read_only && context.minor >= 9 => {
+        (State::NoGroup, Trigger::Reserved)
+            if !conversation.read_only
+                && context.minor >= 9
+                && conversation.creations_refused < CREATIONS =>
+        {
             Step::to(conversation, State::Creating, &[Create])
         }
         (State::NoGroup, Trigger::Listed(listed)) => match listed.group {
             None if !conversation.read_only
                 && context.minor >= 9
+                && conversation.creations_refused < CREATIONS
                 && context.now_ms
                     >= conversation.created_at_ms.saturating_add(CREATION_DELAY_MS) =>
             {
@@ -266,7 +362,9 @@ pub(crate) fn step(
                 let mut next = conversation.clone();
                 next.generation = generation;
                 if listed.joined {
-                    Step::to(&next, State::AwaitingWelcome, &[])
+                    // Its own barrier: the pass's may have been sent before
+                    // this entry (review of v2, e).
+                    Step::to(&next, State::AwaitingWelcome, &[Barrier])
                 } else {
                     // Outside the group, the device joins by itself at once.
                     next.state = State::Outside;
@@ -277,11 +375,16 @@ pub(crate) fn step(
         (State::NoGroup, Trigger::Welcome) => Step::to(conversation, state, &[JoinByWelcome]),
 
         // --- Creating ---
-        (State::Creating, Trigger::CommitAnswered(Answer::Accepted { seq })) => Step::to(
-            conversation,
-            State::Joined,
-            &[MergePendingCommit { seq }, UpdateDue],
-        ),
+        (State::Creating, Trigger::CommitAnswered(Answer::Accepted { seq })) => {
+            // Its creation won: a Welcome that waited for it is dropped.
+            let mut next = conversation.clone();
+            next.creations_refused = 0;
+            Step::to(
+                &next,
+                State::Joined,
+                &then_inbox(context, &[MergePendingCommit { seq }, UpdateDue]),
+            )
+        }
         (State::Creating, Trigger::CommitAnswered(Answer::Unknown | Answer::NotSent))
         | (
             State::Creating,
@@ -296,11 +399,17 @@ pub(crate) fn step(
                 code: Refusal::StaleEpoch,
                 ..
             }),
-        ) => Step::to(
-            conversation,
-            State::AwaitingWelcome,
-            &[DropPendingCommit, DeleteGroup],
-        ),
+        ) => {
+            // Another device's creation won: joined by its Welcome if one
+            // waits, else the state taken again from the list (review of
+            // v2, d and e).
+            let actions: &[Action] = if context.welcome_waiting {
+                &[DropPendingCommit, DeleteGroup, JoinByWelcome]
+            } else {
+                &[DropPendingCommit, DeleteGroup, ReadList]
+            };
+            Step::to(conversation, State::NoGroup, actions)
+        }
         (
             State::Creating,
             Trigger::CommitAnswered(Answer::Refused {
@@ -308,13 +417,15 @@ pub(crate) fn step(
                 ..
             }),
         ) => {
+            // Made again once with new KeyPackages, then left to another
+            // device (review of v2, a).
             let mut next = conversation.clone();
             next.creations_refused = next.creations_refused.saturating_add(1);
-            if next.creations_refused >= 2 {
+            if next.creations_refused >= CREATIONS {
                 Step::to(
                     &next,
-                    State::Broken(BrokenCause::CreationRefused),
-                    &[DropPendingCommit, DeleteGroup],
+                    State::NoGroup,
+                    &then_inbox(context, &[DropPendingCommit, DeleteGroup]),
                 )
             } else {
                 Step::to(
@@ -339,23 +450,34 @@ pub(crate) fn step(
         // answer (review of v2, d).
         (State::Creating, Trigger::Welcome) => Step::stay(conversation),
 
-        // --- Awaiting a Welcome ---
-        (State::AwaitingWelcome | State::Outside | State::Unjoinable, Trigger::Welcome) => {
-            Step::to(conversation, state, &[JoinByWelcome])
-        }
+        // --- Welcomes (review of v2, d) ---
+        // Processed in every state, except while its own first commit or an
+        // external commit waits for its outcome; the action drops one of
+        // an older generation, or of the same once joined.
         (
-            State::NoGroup | State::AwaitingWelcome | State::Outside | State::Unjoinable,
-            Trigger::WelcomeJoined { joined_seq },
-        ) => {
-            let mut next = conversation.clone();
-            next.cursor = joined_seq;
-            next.acked_seq = next.acked_seq.min(joined_seq);
-            next.tries = None;
-            next.failed_epoch = None;
-            next.report = Report::None;
-            next.report_sends = 0;
-            Step::to(&next, State::Joined, &[UpdateDue, Read])
-        }
+            State::AwaitingWelcome
+            | State::Outside
+            | State::Unjoinable
+            | State::Joined
+            | State::BeingRemoved { .. },
+            Trigger::Welcome,
+        ) => Step::to(conversation, state, &[JoinByWelcome]),
+        (
+            State::NoGroup
+            | State::AwaitingWelcome
+            | State::Outside
+            | State::Unjoinable
+            | State::Joined
+            | State::BeingRemoved { .. }
+            | State::Resyncing
+            | State::Joining,
+            Trigger::WelcomeJoined {
+                joined_seq,
+                generation,
+            },
+        ) => joined_by_welcome(conversation, pending, joined_seq, generation),
+
+        // --- Awaiting a Welcome ---
         // Outside the group, the device joins by itself at once.
         (State::AwaitingWelcome, Trigger::Listed(listed)) if !listed.joined => {
             let mut outside = conversation.clone();
@@ -468,13 +590,41 @@ pub(crate) fn step(
             next.failed_epoch = None;
             next.report = Report::None;
             next.report_sends = 0;
-            // A leaf from an external commit: no update due.
+            // A leaf from an external commit: no update due. A Welcome that
+            // waited for the outcome is dropped.
             let actions: &[Action] = if state == State::Resyncing {
                 &[WriteResyncGap, MergePendingCommit { seq }, Read]
             } else {
                 &[MergePendingCommit { seq }, Read]
             };
-            Step::to(&next, State::Joined, actions)
+            Step::to(&next, State::Joined, &then_inbox(context, actions))
+        }
+        // Refused, a Welcome waiting for the outcome: joined by it first,
+        // the refusal not counted (review of v2, d).
+        (
+            State::Resyncing | State::Joining,
+            Trigger::CommitAnswered(Answer::Refused {
+                code:
+                    Refusal::StaleEpoch | Refusal::RateLimited | Refusal::Other | Refusal::InvalidCommit,
+                ..
+            }),
+        )
+        | (State::Resyncing | State::Joining, Trigger::JoinExpired)
+            if context.welcome_waiting =>
+        {
+            let actions: &[Action] = if pending.is_some() {
+                &[DropPendingCommit, JoinByWelcome]
+            } else {
+                &[JoinByWelcome]
+            };
+            Step::to(conversation, state, actions)
+        }
+        // The Welcome failed: the external commit is built again, unless it
+        // waits for another epoch.
+        (State::Resyncing | State::Joining, Trigger::WelcomeFailed)
+            if pending.is_none() && conversation.failed_epoch.is_none() =>
+        {
+            Step::to(conversation, state, &[ExternalCommit(external_kind(state))])
         }
         (
             State::Resyncing | State::Joining,
@@ -487,11 +637,7 @@ pub(crate) fn step(
                 ..
             }),
         ) => {
-            let kind = if state == State::Resyncing {
-                CommitKind::Resync
-            } else {
-                CommitKind::Join
-            };
+            let kind = external_kind(state);
             let mut next = conversation.clone();
             // The epoch at which it failed is the one it was built for: the
             // actor passes it as the conversation's `tries` epoch.
@@ -530,49 +676,33 @@ pub(crate) fn step(
             next.read_only = true;
             Step::to(&next, State::Outside, &[DropPendingCommit, DeleteGroup])
         }
-        // Waiting for another epoch after its tries (review of v2, minor):
-        // the list at another epoch, or `JoinConversation`, tries again.
+        // Waiting for another epoch after its tries (review of v2, minor
+        // 7): the list at another epoch, a number of the sequence at
+        // another epoch, or `JoinConversation`, tries again.
         (State::Resyncing | State::Joining, Trigger::Listed(listed))
             if pending.is_none()
                 && conversation.failed_epoch.is_some()
                 && listed_epoch(&listed) != conversation.failed_epoch =>
         {
-            let kind = if state == State::Resyncing {
-                CommitKind::Resync
-            } else {
-                CommitKind::Join
-            };
-            let mut next = conversation.clone();
-            next.failed_epoch = None;
-            next.tries = None;
-            Step::to(&next, state, &[ExternalCommit(kind)])
+            try_again(conversation)
+        }
+        (State::Resyncing | State::Joining, Trigger::EpochSeen { epoch })
+            if pending.is_none()
+                && conversation.failed_epoch.is_some()
+                && Some(epoch) != conversation.failed_epoch =>
+        {
+            try_again(conversation)
         }
         (State::Resyncing | State::Joining, Trigger::JoinConversation)
             if pending.is_none() && conversation.failed_epoch.is_some() =>
         {
-            let kind = if state == State::Resyncing {
-                CommitKind::Resync
-            } else {
-                CommitKind::Join
-            };
-            let mut next = conversation.clone();
-            next.failed_epoch = None;
-            next.tries = None;
-            Step::to(&next, state, &[ExternalCommit(kind)])
+            try_again(conversation)
         }
         // A Welcome of the current generation while an external commit is
         // pending waits for its outcome (the inbox rules); without one, it
         // joins.
         (State::Resyncing | State::Joining, Trigger::Welcome) if pending.is_none() => {
             Step::to(conversation, state, &[JoinByWelcome])
-        }
-        (State::Resyncing | State::Joining, Trigger::WelcomeJoined { joined_seq }) => {
-            let mut next = conversation.clone();
-            next.cursor = joined_seq;
-            next.acked_seq = next.acked_seq.min(joined_seq);
-            next.tries = None;
-            next.failed_epoch = None;
-            Step::to(&next, State::Joined, &[UpdateDue, Read])
         }
 
         // --- Outside ---

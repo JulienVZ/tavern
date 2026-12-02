@@ -97,8 +97,7 @@ const V5_SYNC: &str = "
     -- operation that causes it. `state`: 1 no group, 2 creating, 3 awaiting
     -- a Welcome, 4 joined, 5 resyncing, 6 joining, 7 outside, 8 being
     -- removed (up to `removal_seq`), 9 unjoinable, 10 needs recreation,
-    -- 11 broken (for `broken_cause`: 1 alarm, 2 resync bounds, 3 creation
-    -- refused). `cursor`: the last number of the sequence processed;
+    -- 11 broken (for `broken_cause`: 1 alarm, 2 resync bounds). `cursor`: the last number of the sequence processed;
     -- `acked_seq`: the last one acknowledged to the instance. `report`: 0
     -- none, 1 to send, 2 sent, 3 to send again at `report_retry_at_ms`, 4
     -- done.
@@ -106,7 +105,7 @@ const V5_SYNC: &str = "
         conversation_id    BLOB    PRIMARY KEY CHECK (length(conversation_id) = 16),
         state              INTEGER NOT NULL CHECK (state BETWEEN 1 AND 11),
         removal_seq        INTEGER CHECK (removal_seq > 0),
-        broken_cause       INTEGER CHECK (broken_cause BETWEEN 1 AND 3),
+        broken_cause       INTEGER CHECK (broken_cause BETWEEN 1 AND 2),
         generation         INTEGER NOT NULL CHECK (generation >= 0),
         cursor             INTEGER NOT NULL CHECK (cursor >= 0),
         acked_seq          INTEGER NOT NULL CHECK (acked_seq >= 0 AND acked_seq <= cursor),
@@ -130,7 +129,9 @@ const V5_SYNC: &str = "
     -- The one commit of a conversation waiting for its outcome (task 10b,
     -- invariant 4): sent again as the same bytes until the instance answers.
     -- `kind`: 1 creation, 2 member's commit, 3 external commit that joins,
-    -- 4 external commit that resyncs. `seq` once acknowledged.
+    -- 4 external commit that resyncs. `seq` once acknowledged. Never sent
+    -- again past the retention since its first send, counted with the
+    -- smaller of `retention_days`, announced then, and the current one.
     CREATE TABLE pending_commits (
         conversation_id  BLOB    PRIMARY KEY
                          REFERENCES conversations (conversation_id) ON DELETE CASCADE,
@@ -143,7 +144,9 @@ const V5_SYNC: &str = "
         mls_group_info   BLOB    NOT NULL,
         seq              INTEGER CHECK (seq > 0),
         first_sent_at_ms INTEGER,
-        created_at_ms    INTEGER NOT NULL
+        retention_days   INTEGER CHECK (retention_days > 0),
+        created_at_ms    INTEGER NOT NULL,
+        CHECK ((first_sent_at_ms IS NULL) = (retention_days IS NULL))
     ) STRICT;
 
     -- When each resync caused by `OutOfSync` happened: the bounds count

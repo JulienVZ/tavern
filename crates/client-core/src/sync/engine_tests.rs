@@ -449,3 +449,177 @@ async fn the_engine_passes_events_on_and_stops_cleanly() {
     assert_eq!(kept_conversation(&dm).await.unwrap().cursor, 1);
     dm.alice.store.close();
 }
+
+fn heartbeats(instance: &FakeInstance) -> usize {
+    instance
+        .sent(|payload| matches!(payload, ClientPayload::Heartbeat(_)))
+        .len()
+}
+
+/// Review of v2, e: a conversation that starts awaiting a Welcome after the
+/// pass's barrier (here, created while connected) sends its own barrier,
+/// and only a barrier sent after its entry concludes.
+#[tokio::test(start_paused = true)]
+async fn awaiting_a_welcome_has_its_own_barrier() {
+    let dm = Dm::new().await;
+    let instance = FakeInstance::of(&dm);
+    let running = start(&dm, &instance);
+    running.gateway.send(connected(9)).await.unwrap();
+    until("the pass's barrier", || async {
+        heartbeats(&instance) == 1
+    })
+    .await;
+    // Created while connected: listed, joined, no Welcome yet.
+    *instance.conversations.lock().unwrap() = vec![dm.listed().await];
+    let created = GatewayEvent::ConversationCreated {
+        conversation_id: CONVERSATION,
+        members: vec![dm.alice.user_id, dm.bob.user_id],
+    };
+    running.gateway.send(created.clone()).await.unwrap();
+    until("its own barrier, then a resync", || async {
+        heartbeats(&instance) == 2
+            && kept_conversation(&dm)
+                .await
+                .is_some_and(|conversation| conversation.state == State::Resyncing)
+    })
+    .await;
+    stop(running.engine).await;
+
+    // A barrier sent before the entry concludes nothing.
+    let dm = Dm::new().await;
+    let instance = FakeInstance::of(&dm);
+    let running = start(&dm, &instance);
+    running.gateway.send(connected(9)).await.unwrap();
+    until("the pass's barrier", || async {
+        heartbeats(&instance) == 1
+    })
+    .await;
+    *instance.conversations.lock().unwrap() = vec![dm.listed().await];
+    // Its own barrier cannot be sent.
+    instance.connected.store(false, Ordering::Release);
+    running.gateway.send(created).await.unwrap();
+    until("awaiting a Welcome", || async {
+        kept_conversation(&dm)
+            .await
+            .is_some_and(|conversation| conversation.state == State::AwaitingWelcome)
+    })
+    .await;
+    running.engine.shared.send(CONVERSATION, Input::Barrier(1));
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(
+        kept_conversation(&dm).await.unwrap().state,
+        State::AwaitingWelcome,
+        "the pass's barrier came before the entry"
+    );
+    // The next connection's pass concludes.
+    instance.connected.store(true, Ordering::Release);
+    running.gateway.send(connected(9)).await.unwrap();
+    until("a resync", || async {
+        kept_conversation(&dm).await.unwrap().state == State::Resyncing
+    })
+    .await;
+    stop(running.engine).await;
+}
+
+/// Review of v2, minor 7: an external commit waiting for another epoch is
+/// tried again when a number of the sequence shows one.
+#[tokio::test(start_paused = true)]
+async fn a_new_epoch_in_the_sequence_ends_the_wait() {
+    let mut dm = Dm::new().await;
+    let mut waiting = Conversation::new(CONVERSATION, State::Resyncing, NOW_MS);
+    waiting.cursor = 1;
+    waiting.failed_epoch = Some(1);
+    dm.alice
+        .store
+        .transaction(move |transaction| kept::put_conversation(transaction, &waiting, NOW_MS))
+        .await
+        .unwrap();
+    let same = dm.bob_sends(b"same epoch").await;
+    let update = dm.bob_updates().await;
+    assert_eq!((same.epoch, update.epoch), (1, 1));
+    let instance = FakeInstance::of(&dm);
+    let running = start(&dm, &instance);
+    running
+        .gateway
+        .send(GatewayEvent::Sequenced(same))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(
+        kept_conversation(&dm).await.unwrap().failed_epoch,
+        Some(1),
+        "the same epoch"
+    );
+    // A commit at epoch 1 moves the group to epoch 2.
+    running
+        .gateway
+        .send(GatewayEvent::Sequenced(update))
+        .await
+        .unwrap();
+    until("tried again", || async {
+        kept_conversation(&dm).await.unwrap().failed_epoch.is_none()
+    })
+    .await;
+    assert_eq!(
+        kept_conversation(&dm).await.unwrap().state,
+        State::Resyncing
+    );
+    stop(running.engine).await;
+}
+
+/// Review of v2, minor 6: a local failure (the store) is tried again later
+/// and later, never a resync nor a broken conversation.
+#[tokio::test(start_paused = true)]
+async fn a_local_failure_is_tried_again_later_and_later() {
+    let dm = Dm::new().await;
+    let outside = Conversation::new(CONVERSATION, State::Outside, NOW_MS);
+    dm.alice
+        .store
+        .transaction(move |transaction| kept::put_conversation(transaction, &outside, NOW_MS))
+        .await
+        .unwrap();
+    let instance = FakeInstance::of(&dm);
+    let running = start(&dm, &instance);
+    running.gateway.send(connected(9)).await.unwrap();
+    until("the pass's barrier", || async {
+        heartbeats(&instance) == 1
+    })
+    .await;
+    // The store fails each step of this conversation for 20 seconds.
+    let schema = |sql: &'static str| {
+        dm.alice.store.transaction(move |transaction| {
+            transaction
+                .execute_batch(sql)
+                .map_err(|error| LocalStoreError::Database(error.to_string()))
+        })
+    };
+    schema("DROP TABLE resyncs").await.unwrap();
+    let started = tokio::time::Instant::now();
+    running
+        .gateway
+        .send(GatewayEvent::JoinConversation {
+            conversation_id: CONVERSATION,
+        })
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    assert_eq!(kept_conversation(&dm).await.unwrap().state, State::Outside);
+    schema(
+        "CREATE TABLE resyncs (conversation_id BLOB NOT NULL \
+             REFERENCES conversations (conversation_id) ON DELETE CASCADE, \
+             at_ms INTEGER NOT NULL) STRICT",
+    )
+    .await
+    .unwrap();
+    until("joining", || async {
+        kept_conversation(&dm).await.unwrap().state == State::Joining
+    })
+    .await;
+    // Tried at 1, 3, 7, 15 and 31 seconds: not at 21.
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_secs(30) && elapsed < Duration::from_secs(33),
+        "{elapsed:?}"
+    );
+    stop(running.engine).await;
+}

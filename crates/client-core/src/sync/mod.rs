@@ -16,7 +16,7 @@ pub(crate) mod testing;
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -56,8 +56,10 @@ pub(crate) enum Failure {
 const FETCH_LIMIT: u32 = 200;
 /// `AckMessages` is grouped over this window (invariant 3).
 const ACK_WINDOW: Duration = Duration::from_secs(1);
-/// A step that failed locally is tried again after this (invariant 10).
+/// A step that failed locally is tried again after this, doubled at each
+/// failure up to [`LOCAL_RETRY_MAX`] (invariant 10).
 const LOCAL_RETRY: Duration = Duration::from_secs(1);
+const LOCAL_RETRY_MAX: Duration = Duration::from_secs(60);
 
 /// What the engine needs of the instance: the gateway's requests, its
 /// state, and the REST reads of a pass.
@@ -113,8 +115,9 @@ enum Input {
     Live(proto::StoredMessage),
     /// Read the sequence from the cursor.
     Read,
-    /// The barrier of a pass came back.
-    Barrier,
+    /// The barrier numbered so came back: no Welcome queued before it is
+    /// still to come.
+    Barrier(u64),
     /// Something that changes the state.
     Trigger(Trigger),
 }
@@ -135,6 +138,12 @@ struct Shared<I: Instance> {
     members: Mutex<HashMap<Uuid, Members>>,
     /// The identity keys read so far, by user.
     keys: Mutex<Keys>,
+    /// The number of the last barrier sent.
+    barriers: AtomicU64,
+    /// For each conversation that entered `AwaitingWelcome` while the
+    /// engine runs, the number of the last barrier sent then: only a later
+    /// one concludes (review of v2, e).
+    awaiting: Mutex<HashMap<Uuid, u64>>,
     /// Woken when something is to acknowledge.
     acks: tokio::sync::Notify,
     stop: watch::Receiver<bool>,
@@ -172,6 +181,8 @@ impl<I: Instance> Engine<I> {
             actors: Mutex::new(HashMap::new()),
             members: Mutex::new(HashMap::new()),
             keys: Mutex::new(Keys::default()),
+            barriers: AtomicU64::new(0),
+            awaiting: Mutex::new(HashMap::new()),
             acks: tokio::sync::Notify::new(),
             stop: stopped,
             tasks: Mutex::new(JoinSet::new()),
@@ -229,7 +240,7 @@ impl<I: Instance> Shared<I> {
 
     async fn context(&self, conversation: Uuid) -> Result<Context, Failure> {
         let now_ms = (self.now)();
-        let (day, month) = self
+        let (day, month, welcome_waiting) = self
             .store
             .transaction(move |transaction| {
                 Ok::<_, LocalStoreError>((
@@ -243,6 +254,7 @@ impl<I: Instance> Shared<I> {
                         conversation,
                         now_ms.saturating_sub(30 * state::DAY_MS),
                     )?,
+                    welcome_waits(transaction, conversation)?,
                 ))
             })
             .await?;
@@ -251,7 +263,22 @@ impl<I: Instance> Shared<I> {
             now_ms,
             resyncs_day: day,
             resyncs_month: month,
+            welcome_waiting,
         })
+    }
+
+    /// Sends a barrier: a `Heartbeat`, whose answer comes after every
+    /// event the instance queued before it. Returns its number once
+    /// answered.
+    async fn barrier(&self) -> Option<u64> {
+        let number = self.barriers.fetch_add(1, Ordering::AcqRel) + 1;
+        self.request(
+            Priority::Read,
+            ClientPayload::Heartbeat(proto::Heartbeat {}),
+        )
+        .await
+        .ok()
+        .map(|_| number)
     }
 
     /// A request, at its turn; `RATE_LIMITED` holds every request.
@@ -458,17 +485,10 @@ async fn full_pass<I: Instance>(shared: Arc<Shared<I>>) {
     }
     // The barrier: its answer comes after every event the instance queued
     // before it, the Welcomes it replays included.
-    if shared
-        .request(
-            Priority::Read,
-            ClientPayload::Heartbeat(proto::Heartbeat {}),
-        )
-        .await
-        .is_err()
-    {
+    let Some(barrier) = shared.barrier().await else {
         // Not connected any more: the next `Connected` does it again.
         return;
-    }
+    };
     let conversations: Vec<Uuid> = shared
         .members
         .lock()
@@ -477,7 +497,7 @@ async fn full_pass<I: Instance>(shared: Arc<Shared<I>>) {
         .copied()
         .collect();
     for conversation in conversations {
-        shared.send(conversation, Input::Barrier);
+        shared.send(conversation, Input::Barrier(barrier));
         shared.send(conversation, Input::Read);
     }
 }
@@ -521,18 +541,21 @@ async fn run_actor<I: Instance>(
     mut inputs: mpsc::UnboundedReceiver<Input>,
 ) {
     while let Some(input) = inputs.recv().await {
+        let mut retry = LOCAL_RETRY;
         loop {
             match handle(&shared, id, &input).await {
                 Ok(()) => break,
                 Err(Failure::Moved) => {}
                 Err(error) => {
-                    // A local failure: rolled back, tried again; never a
-                    // refusal, never a broken conversation (invariant 10).
+                    // A local failure: rolled back, tried again later and
+                    // later; never a refusal, never a resync or a broken
+                    // conversation (invariant 10).
                     tracing::warn!(%error, "a step of the sync engine failed");
                     if shared.stopped() {
                         return;
                     }
-                    tokio::time::sleep(LOCAL_RETRY).await;
+                    tokio::time::sleep(retry).await;
+                    retry = (retry * 2).min(LOCAL_RETRY_MAX);
                 }
             }
             if shared.stopped() {
@@ -582,20 +605,22 @@ async fn handle<I: Instance>(
             conversation(shared, id, (shared.now)()).await?;
             apply(shared, id, *trigger).await
         }
-        Input::Barrier => {
+        Input::Barrier(number) => {
             let current = conversation(shared, id, (shared.now)()).await?;
-            if current.state != State::AwaitingWelcome {
+            let entered = shared
+                .awaiting
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&id)
+                .copied()
+                .unwrap_or(0);
+            // Only a barrier sent after the entry concludes.
+            if current.state != State::AwaitingWelcome || *number <= entered {
                 return Ok(());
             }
             let waiting = shared
                 .store
-                .transaction(move |transaction| {
-                    Ok::<_, LocalStoreError>(
-                        kept::waiting_welcomes(transaction)?
-                            .iter()
-                            .any(|welcome| welcome.conversation == id),
-                    )
-                })
+                .transaction(move |transaction| welcome_waits(transaction, id))
                 .await?;
             let trigger = if waiting {
                 Trigger::Welcome
@@ -606,6 +631,17 @@ async fn handle<I: Instance>(
         }
         Input::Live(message) => {
             let current = conversation(shared, id, (shared.now)()).await?;
+            if matches!(current.state, State::Resyncing | State::Joining)
+                && current.failed_epoch.is_some()
+            {
+                // An external commit waiting for another epoch.
+                let epoch = if message.kind == proto::MessageKind::Commit as i32 {
+                    message.epoch.saturating_add(1)
+                } else {
+                    message.epoch
+                };
+                return apply(shared, id, Trigger::EpochSeen { epoch }).await;
+            }
             if message.seq <= current.cursor || !reads(current.state) {
                 return Ok(());
             }
@@ -623,6 +659,16 @@ async fn handle<I: Instance>(
         }
         Input::Read => catch_up(shared, id).await,
     }
+}
+
+/// Whether a Welcome of `conversation` waits in the inbox.
+fn welcome_waits(
+    transaction: &rusqlite::Connection,
+    conversation: Uuid,
+) -> Result<bool, LocalStoreError> {
+    Ok(kept::waiting_welcomes(transaction)?
+        .iter()
+        .any(|welcome| welcome.conversation == conversation))
 }
 
 /// Whether a conversation in `state` reads its sequence.
@@ -749,9 +795,32 @@ async fn apply<I: Instance>(
     if before != step.conversation {
         shared.tell(EngineEvent::Conversation(id)).await;
     }
+    if before.state != State::AwaitingWelcome && step.conversation.state == State::AwaitingWelcome {
+        let last = shared.barriers.load(Ordering::Acquire);
+        shared
+            .awaiting
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(id, last);
+    }
     for action in step.actions {
         match action {
             Action::Read => shared.send(id, Input::Read),
+            Action::ReadList => {
+                let again = Arc::clone(shared);
+                spawn(shared, async move {
+                    list(&again).await;
+                });
+            }
+            Action::Barrier => {
+                let again = Arc::clone(shared);
+                spawn(shared, async move {
+                    // Not connected: the next pass sends its own.
+                    if let Some(number) = again.barrier().await {
+                        again.send(id, Input::Barrier(number));
+                    }
+                });
+            }
             // Written in the transaction above.
             Action::DropPendingCommit | Action::RecordResync => {}
             // The outbox sends only in `Joined` without a pending commit:

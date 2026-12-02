@@ -15,6 +15,15 @@ fn context() -> Context {
         now_ms: NOW_MS,
         resyncs_day: 0,
         resyncs_month: 0,
+        welcome_waiting: false,
+    }
+}
+
+/// [`context`], a Welcome waiting in the inbox.
+fn waiting() -> Context {
+    Context {
+        welcome_waiting: true,
+        ..context()
     }
 }
 
@@ -103,9 +112,10 @@ fn global_transitions_come_first() {
     assert_eq!(step.conversation.state, State::Joined);
     assert!(step.conversation.read_only);
     assert!(step.actions.is_empty());
-    // Broken stays broken; it keeps its cause.
+    // Broken stays broken, and keeps its cause; only a Welcome takes it out
+    // (`a_welcome_is_processed_in_every_state`).
     let broken = in_state(State::Broken(BrokenCause::ResyncBounds));
-    for trigger in [Trigger::Welcome, Trigger::JoinConversation, Trigger::Gap] {
+    for trigger in [Trigger::JoinConversation, Trigger::Gap, Trigger::OutOfSync] {
         assert_eq!(
             after(&broken, None, trigger),
             (State::Broken(BrokenCause::ResyncBounds), vec![])
@@ -158,6 +168,7 @@ fn a_conversation_without_a_group() {
     );
     assert_eq!(step.conversation.state, State::AwaitingWelcome);
     assert_eq!(step.conversation.generation, 2);
+    assert_eq!(step.actions, [Barrier], "its own barrier (review of v2, e)");
     assert_eq!(
         after(
             &conversation,
@@ -170,6 +181,21 @@ fn a_conversation_without_a_group() {
     // Review of v2, d: a Welcome in NoGroup is joined.
     assert_eq!(
         after(&conversation, None, Trigger::Welcome),
+        (State::NoGroup, vec![JoinByWelcome])
+    );
+    // Review of v2, a: its creation refused twice, it leaves the creation
+    // to another device.
+    let mut refused_twice = conversation.clone();
+    refused_twice.creations_refused = CREATIONS;
+    for trigger in [Trigger::Reserved, Trigger::Listed(listed(None, false))] {
+        assert_eq!(
+            after(&refused_twice, None, trigger),
+            (State::NoGroup, vec![]),
+            "{trigger:?}"
+        );
+    }
+    assert_eq!(
+        after(&refused_twice, None, Trigger::Welcome),
         (State::NoGroup, vec![JoinByWelcome])
     );
 }
@@ -189,6 +215,18 @@ fn creating_the_group() {
             vec![MergePendingCommit { seq: 1 }, UpdateDue]
         )
     );
+    // Review of v2, d: won, the Welcome that waited is dropped by the rules
+    // of the inbox.
+    assert_eq!(
+        step(
+            &conversation,
+            pending,
+            waiting(),
+            Trigger::CommitAnswered(Answer::Accepted { seq: 1 })
+        )
+        .actions,
+        [MergePendingCommit { seq: 1 }, UpdateDue, JoinByWelcome]
+    );
     for trigger in [
         Trigger::CommitAnswered(Answer::Unknown),
         Trigger::CommitAnswered(Answer::NotSent),
@@ -200,11 +238,28 @@ fn creating_the_group() {
             (State::Creating, vec![ResendPendingCommit])
         );
     }
+    // Lost: the state taken again from the list (review of v2, e), or the
+    // Welcome that waited joined (review of v2, d).
     assert_eq!(
         after(&conversation, pending, refused(Refusal::StaleEpoch)),
-        (State::AwaitingWelcome, vec![DropPendingCommit, DeleteGroup])
+        (
+            State::NoGroup,
+            vec![DropPendingCommit, DeleteGroup, ReadList]
+        )
     );
-    // Review of v2, a: an invalid creation is made again once, then breaks.
+    let lost = step(
+        &conversation,
+        pending,
+        waiting(),
+        refused(Refusal::StaleEpoch),
+    );
+    assert_eq!(lost.conversation.state, State::NoGroup);
+    assert_eq!(
+        lost.actions,
+        [DropPendingCommit, DeleteGroup, JoinByWelcome]
+    );
+    // Review of v2, a: an invalid creation is made again once, then left
+    // to another device.
     let step = step(
         &conversation,
         pending,
@@ -213,13 +268,10 @@ fn creating_the_group() {
     );
     assert_eq!(step.conversation.state, State::Creating);
     assert_eq!(step.actions, [DropPendingCommit, DeleteGroup, Create]);
-    assert_eq!(
-        after(&step.conversation, pending, refused(Refusal::InvalidCommit)),
-        (
-            State::Broken(BrokenCause::CreationRefused),
-            vec![DropPendingCommit, DeleteGroup]
-        )
-    );
+    let twice = step_of(&step.conversation, pending, refused(Refusal::InvalidCommit));
+    assert_eq!(twice.conversation.state, State::NoGroup);
+    assert_eq!(twice.conversation.creations_refused, CREATIONS);
+    assert_eq!(twice.actions, [DropPendingCommit, DeleteGroup]);
     let step = step_of(&conversation, pending, refused(Refusal::NotFriends));
     assert_eq!(step.conversation.state, State::NoGroup);
     assert!(step.conversation.read_only);
@@ -246,7 +298,10 @@ fn awaiting_a_welcome() {
     let step = step_of(
         &conversation,
         None,
-        Trigger::WelcomeJoined { joined_seq: 4 },
+        Trigger::WelcomeJoined {
+            joined_seq: 4,
+            generation: 0,
+        },
     );
     assert_eq!(step.conversation.state, State::Joined);
     assert_eq!(step.conversation.cursor, 4);
@@ -400,8 +455,9 @@ fn being_removed() {
         after(&read_only, None, Trigger::RemovalReached),
         (State::Outside, vec![])
     );
-    // It commits nothing, whatever it reads.
-    for trigger in [Trigger::Welcome, Trigger::Gap, Trigger::OutOfSync] {
+    // It commits nothing, whatever it reads (a Welcome is joined:
+    // `a_welcome_is_processed_in_every_state`).
+    for trigger in [Trigger::Gap, Trigger::OutOfSync] {
         assert_eq!(after(&conversation, None, trigger).1, vec![], "{trigger:?}");
     }
 }
@@ -473,15 +529,67 @@ fn resyncing_and_joining() {
             after(&third.conversation, None, Trigger::JoinConversation),
             (state, vec![ExternalCommit(kind)])
         );
+        // Review of v2, minor 7: a number of the sequence at another epoch.
+        assert_eq!(
+            after(&third.conversation, None, Trigger::EpochSeen { epoch: 7 }).1,
+            vec![],
+            "the same epoch"
+        );
+        let seen = step_of(&third.conversation, None, Trigger::EpochSeen { epoch: 8 });
+        assert_eq!(seen.actions, [ExternalCommit(kind)]);
+        assert_eq!(
+            (seen.conversation.failed_epoch, seen.conversation.tries),
+            (None, None)
+        );
         assert_eq!(
             after(&third.conversation, None, Trigger::Welcome),
             (state, vec![JoinByWelcome])
         );
-        // A Welcome waits while an external commit is pending.
+        // A Welcome waits while an external commit is pending (review of
+        // v2, d): accepted, it is then dropped; refused, it is joined first,
+        // the refusal not counted; failing, the external commit is built
+        // again.
         assert_eq!(
             after(&conversation, pending, Trigger::Welcome),
             (state, vec![])
         );
+        let accepted = super::step(
+            &conversation,
+            pending,
+            waiting(),
+            Trigger::CommitAnswered(Answer::Accepted { seq: 20 }),
+        );
+        assert_eq!(accepted.actions.last(), Some(&JoinByWelcome));
+        for trigger in [
+            refused(Refusal::StaleEpoch),
+            refused(Refusal::RateLimited),
+            refused(Refusal::InvalidCommit),
+            Trigger::JoinExpired,
+        ] {
+            let refused = super::step(&conversation, pending, waiting(), trigger);
+            assert_eq!(refused.conversation.state, state, "{trigger:?}");
+            assert_eq!(refused.conversation.tries, conversation.tries);
+            assert_eq!(refused.actions, [DropPendingCommit, JoinByWelcome]);
+        }
+        assert_eq!(
+            after(&conversation, None, Trigger::WelcomeFailed),
+            (state, vec![ExternalCommit(kind)])
+        );
+        assert_eq!(
+            after(&third.conversation, None, Trigger::WelcomeFailed).1,
+            vec![],
+            "waiting for another epoch"
+        );
+        let joined = step_of(
+            &conversation,
+            None,
+            Trigger::WelcomeJoined {
+                joined_seq: 30,
+                generation: 0,
+            },
+        );
+        assert_eq!(joined.conversation.state, State::Joined);
+        assert_eq!(joined.conversation.cursor, 30);
         // Expired or invalid: unjoinable, one report.
         for trigger in [refused(Refusal::InvalidCommit), Trigger::JoinExpired] {
             let step = step_of(&conversation, pending, trigger);
@@ -627,5 +735,74 @@ fn unjoinable_reports_once() {
     assert_eq!(
         after(&waiting, None, Trigger::Welcome),
         (State::Unjoinable, vec![JoinByWelcome])
+    );
+}
+
+/// Review of v2, d: a Welcome is processed in every state but while its
+/// own first commit or an external commit waits for its outcome; the
+/// action applies the rules of the inbox (an older generation, or the same
+/// once joined, dropped). Joined by it, from any of them.
+#[test]
+fn a_welcome_is_processed_in_every_state() {
+    for state in [
+        State::NoGroup,
+        State::AwaitingWelcome,
+        State::Joined,
+        State::Outside,
+        State::BeingRemoved { proposal: 12 },
+        State::Unjoinable,
+        State::NeedsRecreation,
+        State::Broken(BrokenCause::Alarm),
+        State::Broken(BrokenCause::ResyncBounds),
+        State::Resyncing,
+        State::Joining,
+    ] {
+        let conversation = in_state(state);
+        assert_eq!(
+            after(&conversation, None, Trigger::Welcome),
+            (state, vec![JoinByWelcome]),
+            "{state:?}"
+        );
+        let mut later = conversation.clone();
+        later.report = Report::Done;
+        later.report_sends = 1;
+        let joined = step_of(
+            &later,
+            None,
+            Trigger::WelcomeJoined {
+                joined_seq: 40,
+                generation: 3,
+            },
+        );
+        assert_eq!(joined.conversation.state, State::Joined, "{state:?}");
+        assert_eq!(
+            (
+                joined.conversation.generation,
+                joined.conversation.cursor,
+                joined.conversation.report,
+                joined.conversation.report_sends,
+            ),
+            (3, 40, Report::None, 0),
+            "{state:?}"
+        );
+        assert_eq!(joined.actions, [UpdateDue, Read], "{state:?}");
+    }
+    let creating = in_state(State::Creating);
+    let pending = Some(CommitKind::Creation);
+    assert_eq!(
+        after(&creating, pending, Trigger::Welcome),
+        (State::Creating, vec![])
+    );
+    assert_eq!(
+        after(
+            &creating,
+            pending,
+            Trigger::WelcomeJoined {
+                joined_seq: 40,
+                generation: 3
+            }
+        ),
+        (State::Creating, vec![]),
+        "never joined over its own creation"
     );
 }

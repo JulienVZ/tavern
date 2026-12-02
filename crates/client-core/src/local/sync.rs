@@ -31,8 +31,6 @@ pub(crate) enum BrokenCause {
     Alarm,
     /// Too many resyncs caused by `OutOfSync`.
     ResyncBounds,
-    /// The group's creation refused twice as invalid.
-    CreationRefused,
 }
 
 impl BrokenCause {
@@ -40,7 +38,6 @@ impl BrokenCause {
         match self {
             Self::Alarm => 1,
             Self::ResyncBounds => 2,
-            Self::CreationRefused => 3,
         }
     }
 
@@ -48,7 +45,6 @@ impl BrokenCause {
         Some(match code {
             1 => Self::Alarm,
             2 => Self::ResyncBounds,
-            3 => Self::CreationRefused,
             _ => return None,
         })
     }
@@ -408,8 +404,25 @@ pub(crate) struct PendingCommit {
     pub(crate) group_info: Vec<u8>,
     /// Its number in the sequence, once acknowledged.
     pub(crate) seq: Option<u64>,
-    /// When it was first sent: never sent again past the retention.
-    pub(crate) first_sent_at_ms: Option<u64>,
+    /// The first send, and the retention the instance announced then:
+    /// never sent again past the retention ([`past_retention`]).
+    pub(crate) first_sent: Option<(u64, u32)>,
+}
+
+/// Whether something first sent at `first_sent` (the time, and the
+/// retention announced then) is past the retention at `now_ms`, counted
+/// with the smaller of that retention and the current one: the instance may
+/// have purged its record of idempotency, so sending it again could store
+/// it twice (a message) or be misread (a commit).
+pub(crate) fn past_retention(
+    first_sent: Option<(u64, u32)>,
+    retention_days: u32,
+    now_ms: u64,
+) -> bool {
+    first_sent.is_some_and(|(at_ms, announced)| {
+        let days = u64::from(announced.min(retention_days));
+        now_ms.saturating_sub(at_ms) >= days.saturating_mul(24 * 60 * 60 * 1000)
+    })
 }
 
 /// The pending commit of `id`, if any.
@@ -420,7 +433,7 @@ pub(crate) fn pending_commit(
     connection
         .query_row(
             "SELECT kind, generation, epoch, mls_commit, commit_hash, mls_welcome, \
-                    mls_group_info, seq, first_sent_at_ms \
+                    mls_group_info, seq, first_sent_at_ms, retention_days \
              FROM pending_commits WHERE conversation_id = ?1",
             [id.as_bytes().as_slice()],
             |row| {
@@ -435,7 +448,11 @@ pub(crate) fn pending_commit(
                     welcome: row.get(5)?,
                     group_info: row.get(6)?,
                     seq: row.get::<_, Option<i64>>(7)?.map(unsigned).transpose()?,
-                    first_sent_at_ms: row.get::<_, Option<i64>>(8)?.map(unsigned).transpose()?,
+                    first_sent: match (row.get::<_, Option<i64>>(8)?, row.get::<_, Option<i64>>(9)?)
+                    {
+                        (Some(at_ms), Some(days)) => Some((unsigned(at_ms)?, small(days)?)),
+                        _ => None,
+                    },
                 })
             },
         )
@@ -454,8 +471,9 @@ pub(crate) fn keep_pending_commit(
     connection
         .execute(
             "INSERT INTO pending_commits (conversation_id, kind, generation, epoch, mls_commit, \
-                 commit_hash, mls_welcome, mls_group_info, seq, first_sent_at_ms, created_at_ms) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                 commit_hash, mls_welcome, mls_group_info, seq, first_sent_at_ms, retention_days, \
+                 created_at_ms) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![
                 id.as_bytes().as_slice(),
                 commit.kind.code(),
@@ -466,7 +484,8 @@ pub(crate) fn keep_pending_commit(
                 commit.welcome,
                 commit.group_info,
                 commit.seq.map(int),
-                commit.first_sent_at_ms.map(int),
+                commit.first_sent.map(|(at_ms, _)| int(at_ms)),
+                commit.first_sent.map(|(_, days)| i64::from(days)),
                 int(now_ms),
             ],
         )
@@ -474,17 +493,24 @@ pub(crate) fn keep_pending_commit(
         .map_err(|error| database(&error))
 }
 
-/// Records that the pending commit of `id` was sent, the first time only.
+/// Records that the pending commit of `id` was sent, with the retention
+/// the instance announces: the first time only.
 pub(crate) fn pending_commit_sent(
     connection: &Connection,
     id: Uuid,
     now_ms: u64,
+    retention_days: u32,
 ) -> Result<(), LocalStoreError> {
     connection
         .execute(
-            "UPDATE pending_commits SET first_sent_at_ms = coalesce(first_sent_at_ms, ?2) \
+            "UPDATE pending_commits SET first_sent_at_ms = coalesce(first_sent_at_ms, ?2), \
+                 retention_days = coalesce(retention_days, ?3) \
              WHERE conversation_id = ?1",
-            params![id.as_bytes().as_slice(), int(now_ms)],
+            params![
+                id.as_bytes().as_slice(),
+                int(now_ms),
+                i64::from(retention_days)
+            ],
         )
         .map(|_| ())
         .map_err(|error| database(&error))
