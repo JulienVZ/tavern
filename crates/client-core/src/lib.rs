@@ -21,6 +21,14 @@ pub mod local;
 pub mod password;
 pub mod qr;
 pub mod store;
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the desktop client runs on the engine from commit 6 of task 10b"
+    )
+)]
+mod sync;
 
 pub use account::{
     Client, InstanceClient, LoginStep, NewAccount, PendingTotp, Registered, SignedIn,

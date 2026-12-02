@@ -1,0 +1,631 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! The transition table, row by row (ADR 0019, task 10b).
+
+use uuid::Uuid;
+
+use super::*;
+use crate::local::sync::{BrokenCause, CommitKind, Conversation, Report, State};
+
+const NOW_MS: u64 = 1_794_000_000_000;
+
+fn context() -> Context {
+    Context {
+        minor: 9,
+        now_ms: NOW_MS,
+        resyncs_day: 0,
+        resyncs_month: 0,
+    }
+}
+
+fn in_state(state: State) -> Conversation {
+    let mut conversation = Conversation::new(Uuid::from_u128(1), state, NOW_MS - DAY_MS);
+    conversation.cursor = 10;
+    conversation.acked_seq = 8;
+    conversation
+}
+
+fn listed(group: Option<(u64, u64)>, joined: bool) -> Listed {
+    Listed {
+        group,
+        joined,
+        read_only: false,
+        needs_recreation: false,
+    }
+}
+
+fn refused(code: Refusal) -> Trigger {
+    Trigger::CommitAnswered(Answer::Refused {
+        code,
+        retry_after_ms: 0,
+    })
+}
+
+/// The state and actions after `trigger`.
+fn after(
+    conversation: &Conversation,
+    pending: Option<CommitKind>,
+    trigger: Trigger,
+) -> (State, Vec<Action>) {
+    let step = step(conversation, pending, context(), trigger);
+    (step.conversation.state, step.actions)
+}
+
+use Action::*;
+
+#[test]
+fn global_transitions_come_first() {
+    for state in [
+        State::NoGroup,
+        State::Creating,
+        State::Joined,
+        State::Resyncing,
+        State::BeingRemoved { proposal: 3 },
+        State::Unjoinable,
+    ] {
+        let conversation = in_state(state);
+        assert_eq!(
+            after(&conversation, Some(CommitKind::Member), Trigger::Recreate),
+            (State::NeedsRecreation, vec![DropPendingCommit]),
+            "{state:?}"
+        );
+        let mut needs = listed(Some((0, 4)), true);
+        needs.needs_recreation = true;
+        assert_eq!(
+            after(&conversation, None, Trigger::Listed(needs)),
+            (State::NeedsRecreation, vec![]),
+            "{state:?}"
+        );
+        assert_eq!(
+            after(
+                &conversation,
+                Some(CommitKind::Member),
+                refused(Refusal::GroupRecreationRequired)
+            ),
+            (State::NeedsRecreation, vec![DropPendingCommit]),
+            "{state:?}"
+        );
+        assert_eq!(
+            after(&conversation, None, Trigger::Alarm),
+            (State::Broken(BrokenCause::Alarm), vec![]),
+            "{state:?}"
+        );
+    }
+    // The read-only flag follows the list, and changes nothing else.
+    let mut read_only = listed(Some((0, 4)), true);
+    read_only.read_only = true;
+    let step = step(
+        &in_state(State::Joined),
+        None,
+        context(),
+        Trigger::Listed(read_only),
+    );
+    assert_eq!(step.conversation.state, State::Joined);
+    assert!(step.conversation.read_only);
+    assert!(step.actions.is_empty());
+    // Broken stays broken; it keeps its cause.
+    let broken = in_state(State::Broken(BrokenCause::ResyncBounds));
+    for trigger in [Trigger::Welcome, Trigger::JoinConversation, Trigger::Gap] {
+        assert_eq!(
+            after(&broken, None, trigger),
+            (State::Broken(BrokenCause::ResyncBounds), vec![])
+        );
+    }
+}
+
+#[test]
+fn a_conversation_without_a_group() {
+    let conversation = in_state(State::NoGroup);
+    assert_eq!(
+        after(&conversation, None, Trigger::Reserved),
+        (State::Creating, vec![Create])
+    );
+    // Created long ago without a group: any device creates it.
+    assert_eq!(
+        after(&conversation, None, Trigger::Listed(listed(None, false))),
+        (State::Creating, vec![Create])
+    );
+    // First seen a minute ago: the reserving device has the time to.
+    let mut recent = conversation.clone();
+    recent.created_at_ms = NOW_MS - 60_000;
+    assert_eq!(
+        after(&recent, None, Trigger::Listed(listed(None, false))),
+        (State::NoGroup, vec![])
+    );
+    // Read-only, or an instance older than minor 9: nothing.
+    let mut read_only = listed(None, false);
+    read_only.read_only = true;
+    assert_eq!(
+        after(&conversation, None, Trigger::Listed(read_only)),
+        (State::NoGroup, vec![])
+    );
+    let old = Context {
+        minor: 8,
+        ..context()
+    };
+    assert_eq!(
+        step(&conversation, None, old, Trigger::Reserved)
+            .conversation
+            .state,
+        State::NoGroup
+    );
+    // A group made elsewhere.
+    let step = step(
+        &conversation,
+        None,
+        context(),
+        Trigger::Listed(listed(Some((2, 1)), true)),
+    );
+    assert_eq!(step.conversation.state, State::AwaitingWelcome);
+    assert_eq!(step.conversation.generation, 2);
+    assert_eq!(
+        after(
+            &conversation,
+            None,
+            Trigger::Listed(listed(Some((0, 1)), false))
+        ),
+        (State::Joining, vec![ExternalCommit(CommitKind::Join)]),
+        "outside: joins at once"
+    );
+    // Review of v2, d: a Welcome in NoGroup is joined.
+    assert_eq!(
+        after(&conversation, None, Trigger::Welcome),
+        (State::NoGroup, vec![JoinByWelcome])
+    );
+}
+
+#[test]
+fn creating_the_group() {
+    let conversation = in_state(State::Creating);
+    let pending = Some(CommitKind::Creation);
+    assert_eq!(
+        after(
+            &conversation,
+            pending,
+            Trigger::CommitAnswered(Answer::Accepted { seq: 1 })
+        ),
+        (
+            State::Joined,
+            vec![MergePendingCommit { seq: 1 }, UpdateDue]
+        )
+    );
+    for trigger in [
+        Trigger::CommitAnswered(Answer::Unknown),
+        Trigger::CommitAnswered(Answer::NotSent),
+        refused(Refusal::RateLimited),
+        refused(Refusal::Other),
+    ] {
+        assert_eq!(
+            after(&conversation, pending, trigger),
+            (State::Creating, vec![ResendPendingCommit])
+        );
+    }
+    assert_eq!(
+        after(&conversation, pending, refused(Refusal::StaleEpoch)),
+        (State::AwaitingWelcome, vec![DropPendingCommit, DeleteGroup])
+    );
+    // Review of v2, a: an invalid creation is made again once, then breaks.
+    let step = step(
+        &conversation,
+        pending,
+        context(),
+        refused(Refusal::InvalidCommit),
+    );
+    assert_eq!(step.conversation.state, State::Creating);
+    assert_eq!(step.actions, [DropPendingCommit, DeleteGroup, Create]);
+    assert_eq!(
+        after(&step.conversation, pending, refused(Refusal::InvalidCommit)),
+        (
+            State::Broken(BrokenCause::CreationRefused),
+            vec![DropPendingCommit, DeleteGroup]
+        )
+    );
+    let step = step_of(&conversation, pending, refused(Refusal::NotFriends));
+    assert_eq!(step.conversation.state, State::NoGroup);
+    assert!(step.conversation.read_only);
+    assert_eq!(step.actions, [DropPendingCommit, DeleteGroup]);
+    // Review of v2, d: a Welcome waits for the creation's answer.
+    assert_eq!(
+        after(&conversation, pending, Trigger::Welcome),
+        (State::Creating, vec![])
+    );
+}
+
+fn step_of(conversation: &Conversation, pending: Option<CommitKind>, trigger: Trigger) -> Step {
+    step(conversation, pending, context(), trigger)
+}
+
+#[test]
+fn awaiting_a_welcome() {
+    let conversation = in_state(State::AwaitingWelcome);
+    assert_eq!(
+        after(&conversation, None, Trigger::Welcome),
+        (State::AwaitingWelcome, vec![JoinByWelcome])
+    );
+    // Joined: the cursor is the commit that added the device.
+    let step = step_of(
+        &conversation,
+        None,
+        Trigger::WelcomeJoined { joined_seq: 4 },
+    );
+    assert_eq!(step.conversation.state, State::Joined);
+    assert_eq!(step.conversation.cursor, 4);
+    assert_eq!(step.conversation.acked_seq, 4);
+    assert_eq!(step.actions, [UpdateDue, Read]);
+    for trigger in [Trigger::WelcomeFailed, Trigger::BarrierPassed] {
+        assert_eq!(
+            after(&conversation, None, trigger),
+            (State::Resyncing, vec![ExternalCommit(CommitKind::Resync)]),
+            "{trigger:?}"
+        );
+    }
+    assert_eq!(
+        after(
+            &conversation,
+            None,
+            Trigger::Listed(listed(Some((0, 3)), false))
+        ),
+        (State::Joining, vec![ExternalCommit(CommitKind::Join)])
+    );
+    assert_eq!(
+        after(
+            &conversation,
+            None,
+            Trigger::Listed(listed(Some((0, 3)), true))
+        ),
+        (State::AwaitingWelcome, vec![])
+    );
+}
+
+#[test]
+fn joined_and_reading() {
+    let conversation = in_state(State::Joined);
+    assert_eq!(
+        after(&conversation, None, Trigger::OutOfSync),
+        (
+            State::Resyncing,
+            vec![RecordResync, ExternalCommit(CommitKind::Resync)]
+        )
+    );
+    // The bounds: a second within 24 hours, a fourth within 30 days.
+    for (day, month) in [(1, 1), (0, 3)] {
+        let bounded = Context {
+            resyncs_day: day,
+            resyncs_month: month,
+            ..context()
+        };
+        assert_eq!(
+            step(&conversation, None, bounded, Trigger::OutOfSync)
+                .conversation
+                .state,
+            State::Broken(BrokenCause::ResyncBounds)
+        );
+    }
+    let within = Context {
+        resyncs_day: 0,
+        resyncs_month: 2,
+        ..context()
+    };
+    assert_eq!(
+        step(&conversation, None, within, Trigger::OutOfSync)
+            .conversation
+            .state,
+        State::Resyncing
+    );
+    // A gap, or no state of the group, resyncs, not counted.
+    for trigger in [Trigger::Gap, Trigger::NoState] {
+        assert_eq!(
+            after(&conversation, Some(CommitKind::Member), trigger),
+            (
+                State::Resyncing,
+                vec![DropPendingCommit, ExternalCommit(CommitKind::Resync)]
+            )
+        );
+    }
+    assert_eq!(
+        after(&conversation, None, Trigger::SelfRemoval { seq: 12 }),
+        (
+            State::BeingRemoved { proposal: 12 },
+            vec![PauseOutbox, Read]
+        )
+    );
+    assert_eq!(
+        after(&conversation, None, Trigger::NotAMember),
+        (State::Joined, vec![PauseOutbox, Read])
+    );
+}
+
+#[test]
+fn joined_and_committing() {
+    let conversation = in_state(State::Joined);
+    let pending = Some(CommitKind::Member);
+    assert_eq!(
+        after(
+            &conversation,
+            pending,
+            Trigger::CommitAnswered(Answer::Accepted { seq: 11 })
+        ),
+        (State::Joined, vec![]),
+        "merged when the cursor reaches it"
+    );
+    for trigger in [
+        Trigger::CommitAnswered(Answer::Unknown),
+        Trigger::CommitAnswered(Answer::NotSent),
+        refused(Refusal::RateLimited),
+    ] {
+        assert_eq!(
+            after(&conversation, pending, trigger),
+            (State::Joined, vec![ResendPendingCommit])
+        );
+    }
+    for code in [Refusal::StaleEpoch, Refusal::RemovalPending] {
+        assert_eq!(
+            after(&conversation, pending, refused(code)),
+            (
+                State::Joined,
+                vec![DropPendingCommit, Read, RebuildPendingCommit]
+            )
+        );
+    }
+    assert_eq!(
+        after(&conversation, pending, refused(Refusal::InvalidCommit)),
+        (
+            State::Resyncing,
+            vec![
+                DropPendingCommit,
+                RecordResync,
+                ExternalCommit(CommitKind::Resync)
+            ]
+        )
+    );
+    assert_eq!(
+        after(&conversation, pending, refused(Refusal::NotAMember)),
+        (State::Joined, vec![DropPendingCommit, PauseOutbox, Read])
+    );
+    let step = step_of(&conversation, pending, refused(Refusal::Blocked));
+    assert!(step.conversation.read_only);
+    assert_eq!(step.actions, [DropPendingCommit, PauseOutbox]);
+}
+
+#[test]
+fn being_removed() {
+    let conversation = in_state(State::BeingRemoved { proposal: 12 });
+    assert_eq!(
+        after(&conversation, None, Trigger::RemovalReached),
+        (State::Joining, vec![ExternalCommit(CommitKind::Join)])
+    );
+    let mut read_only = conversation.clone();
+    read_only.read_only = true;
+    assert_eq!(
+        after(&read_only, None, Trigger::RemovalReached),
+        (State::Outside, vec![])
+    );
+    // It commits nothing, whatever it reads.
+    for trigger in [Trigger::Welcome, Trigger::Gap, Trigger::OutOfSync] {
+        assert_eq!(after(&conversation, None, trigger).1, vec![], "{trigger:?}");
+    }
+}
+
+#[test]
+fn resyncing_and_joining() {
+    for (state, kind) in [
+        (State::Resyncing, CommitKind::Resync),
+        (State::Joining, CommitKind::Join),
+    ] {
+        let mut conversation = in_state(state);
+        conversation.tries = Some((7, 0));
+        let pending = Some(kind);
+        let step = step_of(
+            &conversation,
+            pending,
+            Trigger::CommitAnswered(Answer::Accepted { seq: 20 }),
+        );
+        assert_eq!(step.conversation.state, State::Joined);
+        assert_eq!(step.conversation.tries, None);
+        let expected = if state == State::Resyncing {
+            vec![WriteResyncGap, MergePendingCommit { seq: 20 }, Read]
+        } else {
+            vec![MergePendingCommit { seq: 20 }, Read]
+        };
+        assert_eq!(step.actions, expected, "{state:?}: no update due");
+        assert_eq!(
+            after(
+                &conversation,
+                pending,
+                Trigger::CommitAnswered(Answer::Unknown)
+            ),
+            (state, vec![ResendPendingCommit])
+        );
+        // STALE_EPOCH or RATE_LIMITED: tried again, 3 times per epoch.
+        let first = step_of(&conversation, pending, refused(Refusal::StaleEpoch));
+        assert_eq!(first.actions, [DropPendingCommit, ExternalCommit(kind)]);
+        assert_eq!(first.conversation.tries, Some((7, 1)));
+        let second = step_of(&first.conversation, pending, refused(Refusal::RateLimited));
+        assert_eq!(second.conversation.tries, Some((7, 2)));
+        let third = step_of(&second.conversation, pending, refused(Refusal::StaleEpoch));
+        assert_eq!(
+            third.actions,
+            [DropPendingCommit],
+            "waits for another epoch"
+        );
+        assert_eq!(third.conversation.failed_epoch, Some(7));
+        assert_eq!(third.conversation.state, state);
+        // Review of v2, minor: out of the wait.
+        assert_eq!(
+            after(
+                &third.conversation,
+                None,
+                Trigger::Listed(listed(Some((0, 7)), false))
+            )
+            .1,
+            vec![],
+            "the same epoch"
+        );
+        assert_eq!(
+            after(
+                &third.conversation,
+                None,
+                Trigger::Listed(listed(Some((0, 8)), false))
+            ),
+            (state, vec![ExternalCommit(kind)])
+        );
+        assert_eq!(
+            after(&third.conversation, None, Trigger::JoinConversation),
+            (state, vec![ExternalCommit(kind)])
+        );
+        assert_eq!(
+            after(&third.conversation, None, Trigger::Welcome),
+            (state, vec![JoinByWelcome])
+        );
+        // A Welcome waits while an external commit is pending.
+        assert_eq!(
+            after(&conversation, pending, Trigger::Welcome),
+            (state, vec![])
+        );
+        // Expired or invalid: unjoinable, one report.
+        for trigger in [refused(Refusal::InvalidCommit), Trigger::JoinExpired] {
+            let step = step_of(&conversation, pending, trigger);
+            assert_eq!(step.conversation.state, State::Unjoinable);
+            assert_eq!(step.actions, [DropPendingCommit, DeleteGroup, SendReport]);
+            assert_eq!(step.conversation.report, Report::Sent);
+            assert_eq!(step.conversation.report_sends, 1);
+        }
+        let step = step_of(&conversation, pending, refused(Refusal::NotFriends));
+        assert_eq!(step.conversation.state, State::Outside);
+        assert!(step.conversation.read_only);
+    }
+}
+
+#[test]
+fn outside() {
+    let conversation = in_state(State::Outside);
+    assert_eq!(
+        after(
+            &conversation,
+            None,
+            Trigger::Listed(listed(Some((0, 3)), false))
+        ),
+        (State::Joining, vec![ExternalCommit(CommitKind::Join)])
+    );
+    let mut failed = conversation.clone();
+    failed.failed_epoch = Some(3);
+    assert_eq!(
+        after(&failed, None, Trigger::Listed(listed(Some((0, 3)), false))),
+        (State::Outside, vec![]),
+        "no new try at the epoch that failed"
+    );
+    let mut read_only = listed(Some((0, 3)), false);
+    read_only.read_only = true;
+    assert_eq!(
+        after(&conversation, None, Trigger::Listed(read_only)),
+        (State::Outside, vec![])
+    );
+    assert_eq!(
+        after(&conversation, None, Trigger::JoinConversation),
+        (State::Joining, vec![ExternalCommit(CommitKind::Join)])
+    );
+    assert_eq!(
+        after(&conversation, None, Trigger::Welcome),
+        (State::Outside, vec![JoinByWelcome])
+    );
+    let old = Context {
+        minor: 8,
+        ..context()
+    };
+    assert_eq!(
+        step(&conversation, None, old, Trigger::JoinConversation)
+            .conversation
+            .state,
+        State::Outside,
+        "an instance older than minor 9"
+    );
+}
+
+#[test]
+fn unjoinable_reports_once() {
+    let mut conversation = in_state(State::Unjoinable);
+    conversation.report = Report::Sent;
+    conversation.report_sends = 1;
+    assert_eq!(
+        step_of(
+            &conversation,
+            None,
+            Trigger::Reported(Answer::Accepted { seq: 0 })
+        )
+        .conversation
+        .report,
+        Report::Done
+    );
+    // RATE_LIMITED: one more try after its wait, never a third.
+    let limited = step_of(
+        &conversation,
+        None,
+        Trigger::Reported(Answer::Refused {
+            code: Refusal::RateLimited,
+            retry_after_ms: 5_000,
+        }),
+    );
+    assert_eq!(limited.conversation.report, Report::RetryAt(NOW_MS + 5_000));
+    assert!(
+        step_of(&limited.conversation, None, Trigger::ReportDue)
+            .actions
+            .is_empty(),
+        "too early"
+    );
+    let later = Context {
+        now_ms: NOW_MS + 5_000,
+        ..context()
+    };
+    let retried = step(&limited.conversation, None, later, Trigger::ReportDue);
+    assert_eq!(retried.actions, [SendReport]);
+    assert_eq!(retried.conversation.report_sends, 2);
+    let again = step(
+        &retried.conversation,
+        None,
+        later,
+        Trigger::Reported(Answer::Refused {
+            code: Refusal::RateLimited,
+            retry_after_ms: 5_000,
+        }),
+    );
+    assert_eq!(again.conversation.report, Report::Done);
+    assert!(
+        step(&again.conversation, None, later, Trigger::ReportDue)
+            .actions
+            .is_empty()
+    );
+    // Never sent: not spent.
+    let unsent = step_of(&conversation, None, Trigger::Reported(Answer::NotSent));
+    assert_eq!(unsent.conversation.report, Report::ToSend);
+    assert_eq!(unsent.conversation.report_sends, 0);
+    // An instance older than minor 8: no report.
+    let mut joining = in_state(State::Joining);
+    joining.tries = Some((4, 1));
+    let old = Context {
+        minor: 7,
+        ..context()
+    };
+    let step = step(&joining, Some(CommitKind::Join), old, Trigger::JoinExpired);
+    assert_eq!(step.conversation.state, State::Unjoinable);
+    assert!(!step.actions.contains(&SendReport));
+    assert_eq!(step.conversation.report, Report::Done);
+    assert_eq!(step.conversation.failed_epoch, Some(4));
+    // Out of it: JoinConversation, the list at another epoch, a Welcome.
+    let waiting = step.conversation;
+    assert_eq!(
+        after(&waiting, None, Trigger::JoinConversation),
+        (State::Joining, vec![ExternalCommit(CommitKind::Join)])
+    );
+    assert_eq!(
+        after(&waiting, None, Trigger::Listed(listed(Some((0, 4)), false))),
+        (State::Unjoinable, vec![])
+    );
+    assert_eq!(
+        after(&waiting, None, Trigger::Listed(listed(Some((0, 5)), false))),
+        (State::Joining, vec![ExternalCommit(CommitKind::Join)])
+    );
+    assert_eq!(
+        after(&waiting, None, Trigger::Welcome),
+        (State::Unjoinable, vec![JoinByWelcome])
+    );
+}

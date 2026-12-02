@@ -162,7 +162,8 @@ pub(crate) struct Conversation {
     /// How many reports were sent (at most 2: one, and one more on
     /// `RATE_LIMITED`).
     pub(crate) report_sends: u32,
-    /// When the instance created the conversation.
+    /// When this device first saw the conversation (the list gives no
+    /// creation time).
     pub(crate) created_at_ms: u64,
 }
 
@@ -790,7 +791,8 @@ pub(crate) fn store_unreadable(
 
 /// Writes that the numbers `from..=until` were missed (a gap, or what a
 /// resync skipped), shown as "missed messages". Nothing when the range is
-/// empty.
+/// empty. A gap written at `from` already (when it was found) is widened
+/// (once the resync that follows it is accepted).
 pub(crate) fn store_gap(
     connection: &Connection,
     conversation: Uuid,
@@ -804,7 +806,9 @@ pub(crate) fn store_gap(
     connection
         .execute(
             "INSERT INTO messages (conversation_id, seq, sent_at_ms, body, kind, gap_until) \
-             VALUES (?1, ?2, ?3, x'', 3, ?4)",
+             VALUES (?1, ?2, ?3, x'', 3, ?4) \
+             ON CONFLICT (conversation_id, seq) DO UPDATE \
+             SET gap_until = max(gap_until, excluded.gap_until) WHERE kind = 3",
             params![
                 conversation.as_bytes().as_slice(),
                 int(from),

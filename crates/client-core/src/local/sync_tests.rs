@@ -385,7 +385,10 @@ async fn unreadable_messages_and_gaps_are_rows_of_the_conversation() {
     let id = conversation_id(1);
     let rows = with(&store, move |tx| {
         store_unreadable(tx, id, 3, Some(Uuid::from_u128(7)), NOW_MS)?;
+        store_gap(tx, id, 4, 6, NOW_MS)?;
+        // Widened once the resync that follows it is accepted.
         store_gap(tx, id, 4, 9, NOW_MS)?;
+        store_gap(tx, id, 4, 5, NOW_MS)?;
         store_gap(tx, id, 10, 9, NOW_MS)?;
         store_gap(tx, id, 0, 0, NOW_MS)?;
         let mut statement = tx
