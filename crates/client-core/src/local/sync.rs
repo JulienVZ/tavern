@@ -1,0 +1,996 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! What the sync engine keeps in the local store (ADR 0019, task 10b;
+//! schema version 5): each conversation's state and cursor, its one pending
+//! commit, the dates of its resyncs, the outbox, the inbox of Welcomes, and
+//! the rows of a conversation that are not plain messages (unreadable,
+//! missed). Every function runs in the caller's transaction, so that a
+//! change of state commits with the MLS operation that causes it.
+
+#![cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "used by the sync engine, from commit 3 of task 10b"
+    )
+)]
+
+use rusqlite::{Connection, OptionalExtension, Row, params};
+use uuid::Uuid;
+
+use super::{LocalStoreError, database};
+
+/// At most this many Welcomes wait in the inbox; beyond, the oldest are
+/// dropped and their conversations recovered by a resync.
+pub(crate) const INBOX_LIMIT: usize = 500;
+
+/// Why a conversation is broken (kept, for tasks 10c and 11).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BrokenCause {
+    /// A commit or a Welcome that breaks the rules (`MlsError::is_alarm`).
+    Alarm,
+    /// Too many resyncs caused by `OutOfSync`.
+    ResyncBounds,
+    /// The group's creation refused twice as invalid.
+    CreationRefused,
+}
+
+impl BrokenCause {
+    fn code(self) -> i64 {
+        match self {
+            Self::Alarm => 1,
+            Self::ResyncBounds => 2,
+            Self::CreationRefused => 3,
+        }
+    }
+
+    fn from_code(code: i64) -> Option<Self> {
+        Some(match code {
+            1 => Self::Alarm,
+            2 => Self::ResyncBounds,
+            3 => Self::CreationRefused,
+            _ => return None,
+        })
+    }
+}
+
+/// A conversation's state on this device (the transition table of ADR
+/// 0019, task 10b).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum State {
+    /// The conversation has no group yet.
+    NoGroup,
+    /// This device's creation of the group waits for its outcome.
+    Creating,
+    /// The list says this device is in the group: its Welcome is awaited.
+    AwaitingWelcome,
+    /// A member, reading the sequence.
+    Joined,
+    /// Rejoining by external commit as the same device.
+    Resyncing,
+    /// Joining by external commit, outside the tree.
+    Joining,
+    /// Outside the group.
+    Outside,
+    /// The server asked to remove this device, by the proposal numbered
+    /// `proposal`: read up to it, commit nothing.
+    BeingRemoved {
+        /// The proposal's number in the sequence.
+        proposal: u64,
+    },
+    /// Neither a Welcome nor an external commit can join: reported, waiting.
+    Unjoinable,
+    /// The group must be recreated (task 10c).
+    NeedsRecreation,
+    /// Broken, for this cause.
+    Broken(BrokenCause),
+}
+
+impl State {
+    fn code(self) -> i64 {
+        match self {
+            Self::NoGroup => 1,
+            Self::Creating => 2,
+            Self::AwaitingWelcome => 3,
+            Self::Joined => 4,
+            Self::Resyncing => 5,
+            Self::Joining => 6,
+            Self::Outside => 7,
+            Self::BeingRemoved { .. } => 8,
+            Self::Unjoinable => 9,
+            Self::NeedsRecreation => 10,
+            Self::Broken(_) => 11,
+        }
+    }
+
+    fn from_columns(code: i64, removal: Option<i64>, cause: Option<i64>) -> Option<Self> {
+        Some(match code {
+            1 => Self::NoGroup,
+            2 => Self::Creating,
+            3 => Self::AwaitingWelcome,
+            4 => Self::Joined,
+            5 => Self::Resyncing,
+            6 => Self::Joining,
+            7 => Self::Outside,
+            8 => Self::BeingRemoved {
+                proposal: u64::try_from(removal?).ok()?,
+            },
+            9 => Self::Unjoinable,
+            10 => Self::NeedsRecreation,
+            11 => Self::Broken(BrokenCause::from_code(cause?)?),
+            _ => return None,
+        })
+    }
+}
+
+/// Where the one `ReportUnjoinable` of a conversation stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Report {
+    /// Nothing to report.
+    None,
+    /// To send.
+    ToSend,
+    /// Sent, its answer awaited.
+    Sent,
+    /// Answered `RATE_LIMITED`: to send once more at this time.
+    RetryAt(u64),
+    /// Done: nothing more is sent until the state changes.
+    Done,
+}
+
+/// A conversation as the engine keeps it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Conversation {
+    pub(crate) id: Uuid,
+    pub(crate) state: State,
+    /// The generation of the group this device holds or joins.
+    pub(crate) generation: u64,
+    /// The last number of the sequence processed.
+    pub(crate) cursor: u64,
+    /// The last number acknowledged to the instance (`AckMessages`).
+    pub(crate) acked_seq: u64,
+    pub(crate) read_only: bool,
+    /// The epoch at which a join failed: no new try before another epoch.
+    pub(crate) failed_epoch: Option<u64>,
+    /// External commits tried at this epoch (at most 3).
+    pub(crate) tries: Option<(u64, u32)>,
+    /// Creations refused as invalid (a second one breaks the conversation).
+    pub(crate) creations_refused: u32,
+    /// When this device last committed an update of its leaf.
+    pub(crate) leaf_updated_at_ms: Option<u64>,
+    pub(crate) report: Report,
+    /// How many reports were sent (at most 2: one, and one more on
+    /// `RATE_LIMITED`).
+    pub(crate) report_sends: u32,
+    /// When the instance created the conversation.
+    pub(crate) created_at_ms: u64,
+}
+
+impl Conversation {
+    /// A conversation the engine has not seen before, in `state`.
+    pub(crate) fn new(id: Uuid, state: State, created_at_ms: u64) -> Self {
+        Self {
+            id,
+            state,
+            generation: 0,
+            cursor: 0,
+            acked_seq: 0,
+            read_only: false,
+            failed_epoch: None,
+            tries: None,
+            creations_refused: 0,
+            leaf_updated_at_ms: None,
+            report: Report::None,
+            report_sends: 0,
+            created_at_ms,
+        }
+    }
+}
+
+fn int(value: u64) -> i64 {
+    i64::try_from(value).unwrap_or(i64::MAX)
+}
+
+fn unsigned(value: i64) -> rusqlite::Result<u64> {
+    u64::try_from(value).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(0, value))
+}
+
+fn small(value: i64) -> rusqlite::Result<u32> {
+    u32::try_from(value).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(0, value))
+}
+
+fn uuid(bytes: &[u8]) -> rusqlite::Result<Uuid> {
+    Uuid::from_slice(bytes).map_err(|_| rusqlite::Error::InvalidQuery)
+}
+
+const CONVERSATION_COLUMNS: &str = "conversation_id, state, removal_seq, broken_cause, \
+    generation, cursor, acked_seq, read_only, failed_epoch, tries_epoch, tries, \
+    creations_refused, leaf_updated_at_ms, report, report_sends, report_retry_at_ms, \
+    created_at_ms";
+
+fn conversation_row(row: &Row<'_>) -> rusqlite::Result<Conversation> {
+    let id: Vec<u8> = row.get(0)?;
+    let state = State::from_columns(row.get(1)?, row.get(2)?, row.get(3)?)
+        .ok_or(rusqlite::Error::InvalidQuery)?;
+    let tries_epoch: Option<i64> = row.get(9)?;
+    let tries = match tries_epoch {
+        Some(epoch) => Some((unsigned(epoch)?, small(row.get(10)?)?)),
+        None => None,
+    };
+    let report = match (row.get::<_, i64>(13)?, row.get::<_, Option<i64>>(15)?) {
+        (0, None) => Report::None,
+        (1, None) => Report::ToSend,
+        (2, None) => Report::Sent,
+        (3, Some(at)) => Report::RetryAt(unsigned(at)?),
+        (4, None) => Report::Done,
+        _ => return Err(rusqlite::Error::InvalidQuery),
+    };
+    Ok(Conversation {
+        id: uuid(&id)?,
+        state,
+        generation: unsigned(row.get(4)?)?,
+        cursor: unsigned(row.get(5)?)?,
+        acked_seq: unsigned(row.get(6)?)?,
+        read_only: row.get(7)?,
+        failed_epoch: row.get::<_, Option<i64>>(8)?.map(unsigned).transpose()?,
+        tries,
+        creations_refused: small(row.get(11)?)?,
+        leaf_updated_at_ms: row.get::<_, Option<i64>>(12)?.map(unsigned).transpose()?,
+        report,
+        report_sends: small(row.get(14)?)?,
+        created_at_ms: unsigned(row.get(16)?)?,
+    })
+}
+
+/// The conversation `id`, if the engine keeps it.
+pub(crate) fn conversation(
+    connection: &Connection,
+    id: Uuid,
+) -> Result<Option<Conversation>, LocalStoreError> {
+    connection
+        .query_row(
+            &format!("SELECT {CONVERSATION_COLUMNS} FROM conversations WHERE conversation_id = ?1"),
+            [id.as_bytes().as_slice()],
+            conversation_row,
+        )
+        .optional()
+        .map_err(|error| database(&error))
+}
+
+/// Every conversation the engine keeps.
+pub(crate) fn conversations(connection: &Connection) -> Result<Vec<Conversation>, LocalStoreError> {
+    let mut statement = connection
+        .prepare(&format!(
+            "SELECT {CONVERSATION_COLUMNS} FROM conversations ORDER BY conversation_id"
+        ))
+        .map_err(|error| database(&error))?;
+    statement
+        .query_map([], conversation_row)
+        .map_err(|error| database(&error))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| database(&error))
+}
+
+/// Writes `conversation` as it is (created or replaced).
+pub(crate) fn put_conversation(
+    connection: &Connection,
+    conversation: &Conversation,
+    now_ms: u64,
+) -> Result<(), LocalStoreError> {
+    let removal = match conversation.state {
+        State::BeingRemoved { proposal } => Some(int(proposal)),
+        _ => None,
+    };
+    let cause = match conversation.state {
+        State::Broken(cause) => Some(cause.code()),
+        _ => None,
+    };
+    let (report, retry_at) = match conversation.report {
+        Report::None => (0, None),
+        Report::ToSend => (1, None),
+        Report::Sent => (2, None),
+        Report::RetryAt(at) => (3, Some(int(at))),
+        Report::Done => (4, None),
+    };
+    connection
+        .execute(
+            &format!(
+                "INSERT INTO conversations ({CONVERSATION_COLUMNS}, updated_at_ms) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, \
+                         ?17, ?18) \
+                 ON CONFLICT (conversation_id) DO UPDATE SET \
+                     state = excluded.state, removal_seq = excluded.removal_seq, \
+                     broken_cause = excluded.broken_cause, generation = excluded.generation, \
+                     cursor = excluded.cursor, acked_seq = excluded.acked_seq, \
+                     read_only = excluded.read_only, failed_epoch = excluded.failed_epoch, \
+                     tries_epoch = excluded.tries_epoch, tries = excluded.tries, \
+                     creations_refused = excluded.creations_refused, \
+                     leaf_updated_at_ms = excluded.leaf_updated_at_ms, \
+                     report = excluded.report, report_sends = excluded.report_sends, \
+                     report_retry_at_ms = excluded.report_retry_at_ms, \
+                     created_at_ms = excluded.created_at_ms, \
+                     updated_at_ms = excluded.updated_at_ms"
+            ),
+            params![
+                conversation.id.as_bytes().as_slice(),
+                conversation.state.code(),
+                removal,
+                cause,
+                int(conversation.generation),
+                int(conversation.cursor),
+                int(conversation.acked_seq),
+                conversation.read_only,
+                conversation.failed_epoch.map(int),
+                conversation.tries.map(|(epoch, _)| int(epoch)),
+                conversation.tries.map_or(0, |(_, tries)| i64::from(tries)),
+                i64::from(conversation.creations_refused),
+                conversation.leaf_updated_at_ms.map(int),
+                report,
+                i64::from(conversation.report_sends),
+                retry_at,
+                int(conversation.created_at_ms),
+                int(now_ms),
+            ],
+        )
+        .map(|_| ())
+        .map_err(|error| database(&error))
+}
+
+/// Moves the cursor of `id` from `from` to `to`, only if it is still at
+/// `from` (read again in the caller's transaction: invariant 1). Returns
+/// whether it moved.
+pub(crate) fn advance_cursor(
+    connection: &Connection,
+    id: Uuid,
+    from: u64,
+    to: u64,
+    now_ms: u64,
+) -> Result<bool, LocalStoreError> {
+    if to <= from {
+        return Ok(false);
+    }
+    connection
+        .execute(
+            "UPDATE conversations SET cursor = ?3, updated_at_ms = ?4 \
+             WHERE conversation_id = ?1 AND cursor = ?2",
+            params![id.as_bytes().as_slice(), int(from), int(to), int(now_ms)],
+        )
+        .map(|changed| changed == 1)
+        .map_err(|error| database(&error))
+}
+
+/// The kind of a pending commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CommitKind {
+    /// The group's first commit, at a new generation.
+    Creation,
+    /// A member's commit (removals, an update of its leaf).
+    Member,
+    /// An external commit that joins, the device outside the tree.
+    Join,
+    /// An external commit that resyncs the device, as itself.
+    Resync,
+}
+
+impl CommitKind {
+    fn code(self) -> i64 {
+        match self {
+            Self::Creation => 1,
+            Self::Member => 2,
+            Self::Join => 3,
+            Self::Resync => 4,
+        }
+    }
+
+    fn from_code(code: i64) -> Option<Self> {
+        Some(match code {
+            1 => Self::Creation,
+            2 => Self::Member,
+            3 => Self::Join,
+            4 => Self::Resync,
+            _ => return None,
+        })
+    }
+}
+
+/// The one commit of a conversation waiting for its outcome.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PendingCommit {
+    pub(crate) kind: CommitKind,
+    pub(crate) generation: u64,
+    /// The epoch it was built for.
+    pub(crate) epoch: u64,
+    pub(crate) commit: Vec<u8>,
+    /// SHA-256 of `commit`: its own commit is recognised in the sequence.
+    pub(crate) commit_hash: [u8; 32],
+    pub(crate) welcome: Option<Vec<u8>>,
+    pub(crate) group_info: Vec<u8>,
+    /// Its number in the sequence, once acknowledged.
+    pub(crate) seq: Option<u64>,
+    /// When it was first sent: never sent again past the retention.
+    pub(crate) first_sent_at_ms: Option<u64>,
+}
+
+/// The pending commit of `id`, if any.
+pub(crate) fn pending_commit(
+    connection: &Connection,
+    id: Uuid,
+) -> Result<Option<PendingCommit>, LocalStoreError> {
+    connection
+        .query_row(
+            "SELECT kind, generation, epoch, mls_commit, commit_hash, mls_welcome, \
+                    mls_group_info, seq, first_sent_at_ms \
+             FROM pending_commits WHERE conversation_id = ?1",
+            [id.as_bytes().as_slice()],
+            |row| {
+                let hash: Vec<u8> = row.get(4)?;
+                Ok(PendingCommit {
+                    kind: CommitKind::from_code(row.get(0)?)
+                        .ok_or(rusqlite::Error::InvalidQuery)?,
+                    generation: unsigned(row.get(1)?)?,
+                    epoch: unsigned(row.get(2)?)?,
+                    commit: row.get(3)?,
+                    commit_hash: hash.try_into().map_err(|_| rusqlite::Error::InvalidQuery)?,
+                    welcome: row.get(5)?,
+                    group_info: row.get(6)?,
+                    seq: row.get::<_, Option<i64>>(7)?.map(unsigned).transpose()?,
+                    first_sent_at_ms: row.get::<_, Option<i64>>(8)?.map(unsigned).transpose()?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|error| database(&error))
+}
+
+/// Keeps `commit` as the pending commit of `id`, before it is sent. A
+/// conversation has one at most: keeping a second one fails (invariant 4).
+pub(crate) fn keep_pending_commit(
+    connection: &Connection,
+    id: Uuid,
+    commit: &PendingCommit,
+    now_ms: u64,
+) -> Result<(), LocalStoreError> {
+    connection
+        .execute(
+            "INSERT INTO pending_commits (conversation_id, kind, generation, epoch, mls_commit, \
+                 commit_hash, mls_welcome, mls_group_info, seq, first_sent_at_ms, created_at_ms) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                id.as_bytes().as_slice(),
+                commit.kind.code(),
+                int(commit.generation),
+                int(commit.epoch),
+                commit.commit,
+                commit.commit_hash.as_slice(),
+                commit.welcome,
+                commit.group_info,
+                commit.seq.map(int),
+                commit.first_sent_at_ms.map(int),
+                int(now_ms),
+            ],
+        )
+        .map(|_| ())
+        .map_err(|error| database(&error))
+}
+
+/// Records that the pending commit of `id` was sent, the first time only.
+pub(crate) fn pending_commit_sent(
+    connection: &Connection,
+    id: Uuid,
+    now_ms: u64,
+) -> Result<(), LocalStoreError> {
+    connection
+        .execute(
+            "UPDATE pending_commits SET first_sent_at_ms = coalesce(first_sent_at_ms, ?2) \
+             WHERE conversation_id = ?1",
+            params![id.as_bytes().as_slice(), int(now_ms)],
+        )
+        .map(|_| ())
+        .map_err(|error| database(&error))
+}
+
+/// Records the number the instance gave the pending commit of `id`.
+pub(crate) fn pending_commit_acknowledged(
+    connection: &Connection,
+    id: Uuid,
+    seq: u64,
+) -> Result<(), LocalStoreError> {
+    connection
+        .execute(
+            "UPDATE pending_commits SET seq = ?2 WHERE conversation_id = ?1",
+            params![id.as_bytes().as_slice(), int(seq)],
+        )
+        .map(|_| ())
+        .map_err(|error| database(&error))
+}
+
+/// Drops the pending commit of `id`: merged, settled or abandoned.
+pub(crate) fn drop_pending_commit(
+    connection: &Connection,
+    id: Uuid,
+) -> Result<(), LocalStoreError> {
+    connection
+        .execute(
+            "DELETE FROM pending_commits WHERE conversation_id = ?1",
+            [id.as_bytes().as_slice()],
+        )
+        .map(|_| ())
+        .map_err(|error| database(&error))
+}
+
+/// Records a resync of `id` caused by `OutOfSync`, and forgets those older
+/// than 30 days, which no bound counts.
+pub(crate) fn record_resync(
+    connection: &Connection,
+    id: Uuid,
+    now_ms: u64,
+) -> Result<(), LocalStoreError> {
+    const MONTH_MS: u64 = 30 * 24 * 60 * 60 * 1000;
+    connection
+        .execute(
+            "DELETE FROM resyncs WHERE conversation_id = ?1 AND at_ms <= ?2",
+            params![
+                id.as_bytes().as_slice(),
+                int(now_ms.saturating_sub(MONTH_MS))
+            ],
+        )
+        .map_err(|error| database(&error))?;
+    connection
+        .execute(
+            "INSERT INTO resyncs (conversation_id, at_ms) VALUES (?1, ?2)",
+            params![id.as_bytes().as_slice(), int(now_ms)],
+        )
+        .map(|_| ())
+        .map_err(|error| database(&error))
+}
+
+/// How many resyncs of `id` caused by `OutOfSync` happened after `since_ms`.
+pub(crate) fn resyncs_since(
+    connection: &Connection,
+    id: Uuid,
+    since_ms: u64,
+) -> Result<u32, LocalStoreError> {
+    connection
+        .query_row(
+            "SELECT count(*) FROM resyncs WHERE conversation_id = ?1 AND at_ms > ?2",
+            params![id.as_bytes().as_slice(), int(since_ms)],
+            |row| small(row.get(0)?),
+        )
+        .map_err(|error| database(&error))
+}
+
+/// Where an outbox entry stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OutboxStatus {
+    /// To send, or sent and waiting for its answer.
+    Waiting,
+    /// Refused for good, or three transient failures: "not sent, retry".
+    Failed,
+    /// Past the retention since its first send: never sent again.
+    Expired,
+}
+
+impl OutboxStatus {
+    fn code(self) -> i64 {
+        match self {
+            Self::Waiting => 1,
+            Self::Failed => 2,
+            Self::Expired => 3,
+        }
+    }
+
+    fn from_code(code: i64) -> Option<Self> {
+        Some(match code {
+            1 => Self::Waiting,
+            2 => Self::Failed,
+            3 => Self::Expired,
+            _ => return None,
+        })
+    }
+}
+
+/// A message written on this device, not yet in the sequence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OutboxEntry {
+    /// Its local id and display order.
+    pub(crate) id: i64,
+    pub(crate) conversation: Uuid,
+    pub(crate) client_message_id: Uuid,
+    pub(crate) body: Vec<u8>,
+    /// The ciphertext sent, with its generation and epoch.
+    pub(crate) ciphertext: Option<(Vec<u8>, u64, u64)>,
+    pub(crate) status: OutboxStatus,
+    /// Transient failures counted (at most 3).
+    pub(crate) failures: u32,
+    pub(crate) next_attempt_at_ms: Option<u64>,
+    /// The first send, and the retention the instance announced then.
+    pub(crate) first_sent: Option<(u64, u32)>,
+    pub(crate) created_at_ms: u64,
+}
+
+const OUTBOX_COLUMNS: &str = "id, conversation_id, client_message_id, body, ciphertext, \
+    generation, epoch, status, failures, next_attempt_at_ms, first_sent_at_ms, retention_days, \
+    created_at_ms";
+
+fn outbox_row(row: &Row<'_>) -> rusqlite::Result<OutboxEntry> {
+    let conversation: Vec<u8> = row.get(1)?;
+    let client_message_id: Vec<u8> = row.get(2)?;
+    let ciphertext = match row.get::<_, Option<Vec<u8>>>(4)? {
+        Some(bytes) => Some((bytes, unsigned(row.get(5)?)?, unsigned(row.get(6)?)?)),
+        None => None,
+    };
+    let first_sent = match row.get::<_, Option<i64>>(10)? {
+        Some(at) => Some((unsigned(at)?, small(row.get(11)?)?)),
+        None => None,
+    };
+    Ok(OutboxEntry {
+        id: row.get(0)?,
+        conversation: uuid(&conversation)?,
+        client_message_id: uuid(&client_message_id)?,
+        body: row.get(3)?,
+        ciphertext,
+        status: OutboxStatus::from_code(row.get(7)?).ok_or(rusqlite::Error::InvalidQuery)?,
+        failures: small(row.get(8)?)?,
+        next_attempt_at_ms: row.get::<_, Option<i64>>(9)?.map(unsigned).transpose()?,
+        first_sent,
+        created_at_ms: unsigned(row.get(12)?)?,
+    })
+}
+
+/// Queues `body` for `conversation`: its local id.
+pub(crate) fn queue_message(
+    connection: &Connection,
+    conversation: Uuid,
+    client_message_id: Uuid,
+    body: &[u8],
+    now_ms: u64,
+) -> Result<i64, LocalStoreError> {
+    connection
+        .execute(
+            "INSERT INTO outbox (conversation_id, client_message_id, body, status, failures, \
+                 created_at_ms) VALUES (?1, ?2, ?3, 1, 0, ?4)",
+            params![
+                conversation.as_bytes().as_slice(),
+                client_message_id.as_bytes().as_slice(),
+                body,
+                int(now_ms),
+            ],
+        )
+        .map_err(|error| database(&error))?;
+    Ok(connection.last_insert_rowid())
+}
+
+/// The outbox of `conversation`, in display order.
+pub(crate) fn outbox(
+    connection: &Connection,
+    conversation: Uuid,
+) -> Result<Vec<OutboxEntry>, LocalStoreError> {
+    let mut statement = connection
+        .prepare(&format!(
+            "SELECT {OUTBOX_COLUMNS} FROM outbox WHERE conversation_id = ?1 ORDER BY id"
+        ))
+        .map_err(|error| database(&error))?;
+    statement
+        .query_map([conversation.as_bytes().as_slice()], outbox_row)
+        .map_err(|error| database(&error))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| database(&error))
+}
+
+/// The waiting entry of `conversation` whose ciphertext is `ciphertext`:
+/// this device's own message found in the sequence, its acknowledgement
+/// lost.
+pub(crate) fn outbox_by_ciphertext(
+    connection: &Connection,
+    conversation: Uuid,
+    ciphertext: &[u8],
+) -> Result<Option<OutboxEntry>, LocalStoreError> {
+    connection
+        .query_row(
+            &format!(
+                "SELECT {OUTBOX_COLUMNS} FROM outbox \
+                 WHERE conversation_id = ?1 AND ciphertext = ?2 AND status = 1"
+            ),
+            params![conversation.as_bytes().as_slice(), ciphertext],
+            outbox_row,
+        )
+        .optional()
+        .map_err(|error| database(&error))
+}
+
+/// Writes `entry` back (its ciphertext, status, failures, next attempt and
+/// first send).
+pub(crate) fn update_outbox(
+    connection: &Connection,
+    entry: &OutboxEntry,
+) -> Result<(), LocalStoreError> {
+    let (ciphertext, generation, epoch) = match &entry.ciphertext {
+        Some((bytes, generation, epoch)) => (
+            Some(bytes.as_slice()),
+            Some(int(*generation)),
+            Some(int(*epoch)),
+        ),
+        None => (None, None, None),
+    };
+    connection
+        .execute(
+            "UPDATE outbox SET ciphertext = ?2, generation = ?3, epoch = ?4, status = ?5, \
+                 failures = ?6, next_attempt_at_ms = ?7, first_sent_at_ms = ?8, \
+                 retention_days = ?9 \
+             WHERE id = ?1",
+            params![
+                entry.id,
+                ciphertext,
+                generation,
+                epoch,
+                entry.status.code(),
+                i64::from(entry.failures),
+                entry.next_attempt_at_ms.map(int),
+                entry.first_sent.map(|(at, _)| int(at)),
+                entry.first_sent.map(|(_, days)| i64::from(days)),
+            ],
+        )
+        .map(|_| ())
+        .map_err(|error| database(&error))
+}
+
+/// The entry `id` is in the sequence at `seq`: its text becomes a message
+/// there, with its local id, and leaves the outbox.
+pub(crate) fn deliver_outbox(
+    connection: &Connection,
+    id: i64,
+    seq: u64,
+    sender_device: Uuid,
+    sent_at_ms: u64,
+) -> Result<(), LocalStoreError> {
+    let moved = connection
+        .execute(
+            "INSERT INTO messages (conversation_id, seq, sender_device_id, sent_at_ms, body, \
+                 kind, outbox_id) \
+             SELECT conversation_id, ?2, ?3, ?4, body, 1, id FROM outbox WHERE id = ?1",
+            params![
+                id,
+                int(seq),
+                sender_device.as_bytes().as_slice(),
+                int(sent_at_ms)
+            ],
+        )
+        .map_err(|error| database(&error))?;
+    if moved != 1 {
+        return Err(LocalStoreError::Database(format!("no outbox entry {id}")));
+    }
+    connection
+        .execute("DELETE FROM outbox WHERE id = ?1", [id])
+        .map(|_| ())
+        .map_err(|error| database(&error))
+}
+
+/// Writes that the message numbered `seq` could not be decrypted.
+pub(crate) fn store_unreadable(
+    connection: &Connection,
+    conversation: Uuid,
+    seq: u64,
+    sender_device: Option<Uuid>,
+    sent_at_ms: u64,
+) -> Result<(), LocalStoreError> {
+    connection
+        .execute(
+            "INSERT INTO messages (conversation_id, seq, sender_device_id, sent_at_ms, body, kind) \
+             VALUES (?1, ?2, ?3, ?4, x'', 2)",
+            params![
+                conversation.as_bytes().as_slice(),
+                int(seq),
+                sender_device.map(|device| device.as_bytes().to_vec()),
+                int(sent_at_ms),
+            ],
+        )
+        .map(|_| ())
+        .map_err(|error| database(&error))
+}
+
+/// Writes that the numbers `from..=until` were missed (a gap, or what a
+/// resync skipped), shown as "missed messages". Nothing when the range is
+/// empty.
+pub(crate) fn store_gap(
+    connection: &Connection,
+    conversation: Uuid,
+    from: u64,
+    until: u64,
+    now_ms: u64,
+) -> Result<(), LocalStoreError> {
+    if from == 0 || until < from {
+        return Ok(());
+    }
+    connection
+        .execute(
+            "INSERT INTO messages (conversation_id, seq, sent_at_ms, body, kind, gap_until) \
+             VALUES (?1, ?2, ?3, x'', 3, ?4)",
+            params![
+                conversation.as_bytes().as_slice(),
+                int(from),
+                int(now_ms),
+                int(until)
+            ],
+        )
+        .map(|_| ())
+        .map_err(|error| database(&error))
+}
+
+/// A Welcome in the inbox.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct InboxEntry {
+    pub(crate) welcome_id: Uuid,
+    pub(crate) conversation: Uuid,
+    /// The commit that added this device (gateway minor 9): its cursor.
+    pub(crate) joined_seq: u64,
+    /// The Welcome; `None` once processed, dropped or stale.
+    pub(crate) payload: Option<Vec<u8>>,
+    pub(crate) acked: bool,
+}
+
+/// What putting a Welcome in the inbox did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Received {
+    /// A Welcome not seen before (else: already there, nothing written).
+    pub(crate) new: bool,
+    /// The conversations of the oldest Welcomes dropped to stay within
+    /// [`INBOX_LIMIT`]: to recover by a resync.
+    pub(crate) dropped: Vec<Uuid>,
+}
+
+/// Puts a Welcome in the inbox, deduplicated by its id.
+pub(crate) fn receive_welcome(
+    connection: &Connection,
+    welcome_id: Uuid,
+    conversation: Uuid,
+    joined_seq: u64,
+    payload: &[u8],
+    now_ms: u64,
+) -> Result<Received, LocalStoreError> {
+    let inserted = connection
+        .execute(
+            "INSERT INTO inbox (welcome_id, conversation_id, joined_seq, payload, acked, \
+                 received_at_ms) VALUES (?1, ?2, ?3, ?4, 0, ?5) \
+             ON CONFLICT (welcome_id) DO NOTHING",
+            params![
+                welcome_id.as_bytes().as_slice(),
+                conversation.as_bytes().as_slice(),
+                int(joined_seq),
+                payload,
+                int(now_ms),
+            ],
+        )
+        .map_err(|error| database(&error))?;
+    if inserted == 0 {
+        return Ok(Received {
+            new: false,
+            dropped: Vec::new(),
+        });
+    }
+    let mut statement = connection
+        .prepare(
+            "SELECT welcome_id, conversation_id FROM inbox WHERE payload IS NOT NULL \
+             ORDER BY received_at_ms DESC, rowid DESC LIMIT -1 OFFSET ?1",
+        )
+        .map_err(|error| database(&error))?;
+    let over: Vec<(Vec<u8>, Vec<u8>)> = statement
+        .query_map([i64::try_from(INBOX_LIMIT).unwrap_or(i64::MAX)], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .map_err(|error| database(&error))?
+        .collect::<Result<_, _>>()
+        .map_err(|error| database(&error))?;
+    let mut dropped = Vec::with_capacity(over.len());
+    for (welcome, conversation) in over {
+        settle_welcome_bytes(connection, &welcome)?;
+        let conversation = uuid(&conversation).map_err(|error| database(&error))?;
+        if !dropped.contains(&conversation) {
+            dropped.push(conversation);
+        }
+    }
+    Ok(Received { new: true, dropped })
+}
+
+/// The Welcome `welcome_id`, if the inbox has it.
+pub(crate) fn welcome(
+    connection: &Connection,
+    welcome_id: Uuid,
+) -> Result<Option<InboxEntry>, LocalStoreError> {
+    connection
+        .query_row(
+            "SELECT welcome_id, conversation_id, joined_seq, payload, acked FROM inbox \
+             WHERE welcome_id = ?1",
+            [welcome_id.as_bytes().as_slice()],
+            inbox_row,
+        )
+        .optional()
+        .map_err(|error| database(&error))
+}
+
+fn inbox_row(row: &Row<'_>) -> rusqlite::Result<InboxEntry> {
+    let welcome: Vec<u8> = row.get(0)?;
+    let conversation: Vec<u8> = row.get(1)?;
+    Ok(InboxEntry {
+        welcome_id: uuid(&welcome)?,
+        conversation: uuid(&conversation)?,
+        joined_seq: unsigned(row.get(2)?)?,
+        payload: row.get(3)?,
+        acked: row.get(4)?,
+    })
+}
+
+/// The Welcomes waiting to be processed, oldest first.
+pub(crate) fn waiting_welcomes(
+    connection: &Connection,
+) -> Result<Vec<InboxEntry>, LocalStoreError> {
+    let mut statement = connection
+        .prepare(
+            "SELECT welcome_id, conversation_id, joined_seq, payload, acked FROM inbox \
+             WHERE payload IS NOT NULL ORDER BY received_at_ms, rowid",
+        )
+        .map_err(|error| database(&error))?;
+    statement
+        .query_map([], inbox_row)
+        .map_err(|error| database(&error))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| database(&error))
+}
+
+/// The ids of the Welcomes not acknowledged yet, oldest first.
+pub(crate) fn unacknowledged_welcomes(
+    connection: &Connection,
+) -> Result<Vec<Uuid>, LocalStoreError> {
+    let mut statement = connection
+        .prepare("SELECT welcome_id FROM inbox WHERE acked = 0 ORDER BY received_at_ms, rowid")
+        .map_err(|error| database(&error))?;
+    statement
+        .query_map([], |row| uuid(&row.get::<_, Vec<u8>>(0)?))
+        .map_err(|error| database(&error))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| database(&error))
+}
+
+/// The instance confirmed `AckWelcome` (or answered `NOT_FOUND`): the row
+/// goes once the Welcome is settled too.
+pub(crate) fn welcome_acknowledged(
+    connection: &Connection,
+    welcome_id: Uuid,
+) -> Result<(), LocalStoreError> {
+    let id = welcome_id.as_bytes().as_slice();
+    connection
+        .execute("UPDATE inbox SET acked = 1 WHERE welcome_id = ?1", [id])
+        .map_err(|error| database(&error))?;
+    connection
+        .execute(
+            "DELETE FROM inbox WHERE welcome_id = ?1 AND payload IS NULL",
+            [id],
+        )
+        .map(|_| ())
+        .map_err(|error| database(&error))
+}
+
+/// The Welcome `welcome_id` was processed, dropped or found stale: its
+/// bytes are erased (`secure_delete`; the caller erases the journal after
+/// the transaction), its row kept until acknowledged.
+pub(crate) fn settle_welcome(
+    connection: &Connection,
+    welcome_id: Uuid,
+) -> Result<(), LocalStoreError> {
+    settle_welcome_bytes(connection, welcome_id.as_bytes())
+}
+
+fn settle_welcome_bytes(connection: &Connection, welcome_id: &[u8]) -> Result<(), LocalStoreError> {
+    connection
+        .execute(
+            "DELETE FROM inbox WHERE welcome_id = ?1 AND acked = 1",
+            [welcome_id],
+        )
+        .map_err(|error| database(&error))?;
+    connection
+        .execute(
+            "UPDATE inbox SET payload = NULL WHERE welcome_id = ?1",
+            [welcome_id],
+        )
+        .map(|_| ())
+        .map_err(|error| database(&error))
+}

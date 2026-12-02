@@ -91,11 +91,127 @@ const V4_STORE_SCOPE: &str = "
     ALTER TABLE store_info ADD COLUMN instance TEXT;
 ";
 
+const V5_SYNC: &str = "
+    -- What the sync engine keeps of each conversation (ADR 0019, task 10b;
+    -- local::sync). Each change is written in the transaction of the MLS
+    -- operation that causes it. `state`: 1 no group, 2 creating, 3 awaiting
+    -- a Welcome, 4 joined, 5 resyncing, 6 joining, 7 outside, 8 being
+    -- removed (up to `removal_seq`), 9 unjoinable, 10 needs recreation,
+    -- 11 broken (for `broken_cause`: 1 alarm, 2 resync bounds, 3 creation
+    -- refused). `cursor`: the last number of the sequence processed;
+    -- `acked_seq`: the last one acknowledged to the instance. `report`: 0
+    -- none, 1 to send, 2 sent, 3 to send again at `report_retry_at_ms`, 4
+    -- done.
+    CREATE TABLE conversations (
+        conversation_id    BLOB    PRIMARY KEY CHECK (length(conversation_id) = 16),
+        state              INTEGER NOT NULL CHECK (state BETWEEN 1 AND 11),
+        removal_seq        INTEGER CHECK (removal_seq > 0),
+        broken_cause       INTEGER CHECK (broken_cause BETWEEN 1 AND 3),
+        generation         INTEGER NOT NULL CHECK (generation >= 0),
+        cursor             INTEGER NOT NULL CHECK (cursor >= 0),
+        acked_seq          INTEGER NOT NULL CHECK (acked_seq >= 0 AND acked_seq <= cursor),
+        read_only          INTEGER NOT NULL CHECK (read_only IN (0, 1)),
+        failed_epoch       INTEGER CHECK (failed_epoch >= 0),
+        tries_epoch        INTEGER CHECK (tries_epoch >= 0),
+        tries              INTEGER NOT NULL CHECK (tries >= 0),
+        creations_refused  INTEGER NOT NULL CHECK (creations_refused >= 0),
+        leaf_updated_at_ms INTEGER,
+        report             INTEGER NOT NULL CHECK (report BETWEEN 0 AND 4),
+        report_sends       INTEGER NOT NULL CHECK (report_sends BETWEEN 0 AND 2),
+        report_retry_at_ms INTEGER,
+        created_at_ms      INTEGER NOT NULL,
+        updated_at_ms      INTEGER NOT NULL,
+        CHECK ((state = 8) = (removal_seq IS NOT NULL)),
+        CHECK ((state = 11) = (broken_cause IS NOT NULL)),
+        CHECK ((report = 3) = (report_retry_at_ms IS NOT NULL)),
+        CHECK ((tries_epoch IS NULL) = (tries = 0))
+    ) STRICT;
+
+    -- The one commit of a conversation waiting for its outcome (task 10b,
+    -- invariant 4): sent again as the same bytes until the instance answers.
+    -- `kind`: 1 creation, 2 member's commit, 3 external commit that joins,
+    -- 4 external commit that resyncs. `seq` once acknowledged.
+    CREATE TABLE pending_commits (
+        conversation_id  BLOB    PRIMARY KEY
+                         REFERENCES conversations (conversation_id) ON DELETE CASCADE,
+        kind             INTEGER NOT NULL CHECK (kind BETWEEN 1 AND 4),
+        generation       INTEGER NOT NULL CHECK (generation >= 0),
+        epoch            INTEGER NOT NULL CHECK (epoch >= 0),
+        mls_commit       BLOB    NOT NULL,
+        commit_hash      BLOB    NOT NULL CHECK (length(commit_hash) = 32),
+        mls_welcome      BLOB,
+        mls_group_info   BLOB    NOT NULL,
+        seq              INTEGER CHECK (seq > 0),
+        first_sent_at_ms INTEGER,
+        created_at_ms    INTEGER NOT NULL
+    ) STRICT;
+
+    -- When each resync caused by `OutOfSync` happened: the bounds count
+    -- these alone (a second within 24 hours, a fourth within 30 days).
+    CREATE TABLE resyncs (
+        conversation_id BLOB    NOT NULL
+                        REFERENCES conversations (conversation_id) ON DELETE CASCADE,
+        at_ms           INTEGER NOT NULL
+    ) STRICT;
+    CREATE INDEX resyncs_conversation_idx ON resyncs (conversation_id, at_ms);
+
+    -- Messages written on this device and not yet in the sequence. `id` is
+    -- the message's local id and its display order. The ciphertext, once
+    -- encrypted, is sent again as it is until the instance answers; the
+    -- text stays to be encrypted again for a later epoch or group.
+    -- `status`: 1 waiting, 2 failed (refused for good, or three transient
+    -- failures), 3 not sent (past the retention since its first send,
+    -- counted with the smaller of `retention_days`, announced then, and the
+    -- current one).
+    CREATE TABLE outbox (
+        id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+        conversation_id    BLOB    NOT NULL CHECK (length(conversation_id) = 16),
+        client_message_id  BLOB    NOT NULL UNIQUE CHECK (length(client_message_id) = 16),
+        body               BLOB    NOT NULL,
+        ciphertext         BLOB,
+        generation         INTEGER CHECK (generation >= 0),
+        epoch              INTEGER CHECK (epoch >= 0),
+        status             INTEGER NOT NULL CHECK (status BETWEEN 1 AND 3),
+        failures           INTEGER NOT NULL CHECK (failures BETWEEN 0 AND 3),
+        next_attempt_at_ms INTEGER,
+        first_sent_at_ms   INTEGER,
+        retention_days     INTEGER CHECK (retention_days > 0),
+        created_at_ms      INTEGER NOT NULL,
+        CHECK ((ciphertext IS NULL) = (epoch IS NULL)),
+        CHECK ((epoch IS NULL) = (generation IS NULL)),
+        CHECK ((first_sent_at_ms IS NULL) = (retention_days IS NULL))
+    ) STRICT;
+    CREATE INDEX outbox_conversation_idx ON outbox (conversation_id, id);
+
+    -- Welcomes received, deduplicated by their id (at most 500 waiting).
+    -- `payload` is erased once the Welcome is processed, dropped or stale;
+    -- the row stays until the instance confirmed `AckWelcome`, so that a
+    -- Welcome replayed meanwhile is recognised.
+    CREATE TABLE inbox (
+        welcome_id      BLOB    PRIMARY KEY CHECK (length(welcome_id) = 16),
+        conversation_id BLOB    NOT NULL CHECK (length(conversation_id) = 16),
+        joined_seq      INTEGER NOT NULL CHECK (joined_seq >= 0),
+        payload         BLOB,
+        acked           INTEGER NOT NULL CHECK (acked IN (0, 1)),
+        received_at_ms  INTEGER NOT NULL
+    ) STRICT;
+    CREATE INDEX inbox_waiting_idx ON inbox (received_at_ms) WHERE payload IS NOT NULL;
+
+    -- A row of a conversation is a message (`kind` 1), a message that could
+    -- not be decrypted (2, no body), or numbers missed (3, from `seq` to
+    -- `gap_until`, no body). `outbox_id`: the local id of this device's own
+    -- message, kept from its outbox entry.
+    ALTER TABLE messages ADD COLUMN kind INTEGER NOT NULL DEFAULT 1 CHECK (kind BETWEEN 1 AND 3);
+    ALTER TABLE messages ADD COLUMN gap_until INTEGER CHECK (gap_until > 0);
+    ALTER TABLE messages ADD COLUMN outbox_id INTEGER;
+";
+
 pub(super) const MIGRATIONS: &[&str] = &[
     V1_STORE_INFO,
     V2_MLS,
     V3_KEY_PACKAGE_UPLOADS,
     V4_STORE_SCOPE,
+    V5_SYNC,
 ];
 
 /// The schema version this client writes.
@@ -136,7 +252,13 @@ fn create(
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|error| database(&error))?;
     let tables: i64 = transaction
-        .query_row("SELECT count(*) FROM sqlite_master", [], |row| row.get(0))
+        // SQLite's own tables (`sqlite_sequence`, which outlives the tables
+        // that made it) say nothing of who created the file.
+        .query_row(
+            "SELECT count(*) FROM sqlite_master WHERE name NOT LIKE 'sqlite\\_%' ESCAPE '\\'",
+            [],
+            |row| row.get(0),
+        )
         .map_err(|error| database(&error))?;
     if tables != 0 {
         // Version 0 with tables: not a store this client created.

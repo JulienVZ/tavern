@@ -1,0 +1,616 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Tests of what the sync engine keeps in the store (schema version 5,
+//! ADR 0019, task 10b).
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "tests panic on failure"
+)]
+
+use std::path::Path;
+
+use uuid::Uuid;
+
+use super::sync::*;
+use super::{Binding, DATABASE_FILE, LocalStore, LocalStoreError};
+
+const NOW_MS: u64 = 1_794_000_000_000;
+const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+
+fn binding() -> Binding {
+    Binding {
+        user_id: Uuid::from_u128(0x0000_0000_0000_7000_8000_0000_0000_0001),
+        device_id: Uuid::from_u128(0x0000_0000_0000_7000_8000_0000_0000_00d1),
+    }
+}
+
+fn conversation_id(n: u128) -> Uuid {
+    Uuid::from_u128(0x0000_0000_0000_7000_8000_0000_0000_c000 + n)
+}
+
+/// A store without encryption, to read its file.
+fn store() -> (tempfile::TempDir, LocalStore) {
+    let dir = tempfile::tempdir().unwrap();
+    let store =
+        LocalStore::open_unencrypted(&dir.path().join(DATABASE_FILE), binding(), NOW_MS).unwrap();
+    (dir, store)
+}
+
+async fn with<T: Send + 'static>(
+    store: &LocalStore,
+    work: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, LocalStoreError> + Send + 'static,
+) -> Result<T, LocalStoreError> {
+    store.transaction(work).await
+}
+
+async fn known(store: &LocalStore, id: Uuid) {
+    with(store, move |tx| {
+        put_conversation(tx, &Conversation::new(id, State::Joined, NOW_MS), NOW_MS)
+    })
+    .await
+    .unwrap();
+}
+
+fn file_bytes(path: &Path) -> Vec<u8> {
+    let mut bytes = std::fs::read(path).unwrap();
+    if let Ok(more) = std::fs::read(path.with_file_name(format!("{DATABASE_FILE}-wal"))) {
+        bytes.extend(more);
+    }
+    bytes
+}
+
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack
+        .windows(needle.len())
+        .any(|window| window == needle)
+}
+
+/// Every state, and every value of the other fields, reads back as written;
+/// a conversation is replaced as a whole.
+#[tokio::test]
+async fn a_conversation_reads_back_as_written() {
+    let (_dir, store) = store();
+    let states = [
+        State::NoGroup,
+        State::Creating,
+        State::AwaitingWelcome,
+        State::Joined,
+        State::Resyncing,
+        State::Joining,
+        State::Outside,
+        State::BeingRemoved { proposal: 42 },
+        State::Unjoinable,
+        State::NeedsRecreation,
+        State::Broken(BrokenCause::Alarm),
+        State::Broken(BrokenCause::ResyncBounds),
+        State::Broken(BrokenCause::CreationRefused),
+    ];
+    let reports = [
+        Report::None,
+        Report::ToSend,
+        Report::Sent,
+        Report::RetryAt(NOW_MS + 5),
+        Report::Done,
+    ];
+    let mut written = Vec::new();
+    for (n, state) in states.into_iter().enumerate() {
+        let mut conversation = Conversation::new(conversation_id(n as u128), state, NOW_MS - 7);
+        conversation.generation = n as u64;
+        conversation.cursor = 10 + n as u64;
+        conversation.acked_seq = 9;
+        conversation.read_only = n % 2 == 0;
+        conversation.failed_epoch = (n % 3 == 0).then_some(4);
+        conversation.tries = (n % 2 == 1).then_some((5, 2));
+        conversation.creations_refused = u32::from(n == 2);
+        conversation.leaf_updated_at_ms = Some(NOW_MS - DAY_MS);
+        conversation.report = reports[n % reports.len()];
+        conversation.report_sends = (n % 3) as u32;
+        written.push(conversation);
+    }
+    let all = written.clone();
+    with(&store, move |tx| {
+        for conversation in &all {
+            put_conversation(tx, conversation, NOW_MS)?;
+        }
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let read = with(&store, |tx| conversations(tx)).await.unwrap();
+    assert_eq!(read, written);
+
+    // Replaced as a whole.
+    let mut changed = written[3].clone();
+    changed.state = State::BeingRemoved { proposal: 17 };
+    changed.report = Report::None;
+    let again = changed.clone();
+    let id = changed.id;
+    let read = with(&store, move |tx| {
+        put_conversation(tx, &again, NOW_MS)?;
+        conversation(tx, id)
+    })
+    .await
+    .unwrap();
+    assert_eq!(read, Some(changed));
+    assert_eq!(
+        with(&store, |tx| conversation(tx, conversation_id(99)))
+            .await
+            .unwrap(),
+        None
+    );
+}
+
+/// The schema refuses what the types cannot say: a removal without its
+/// proposal, a broken conversation without its cause, a cursor behind the
+/// acknowledgement, a report to retry without a time.
+#[tokio::test]
+async fn the_schema_refuses_inconsistent_states() {
+    let (_dir, store) = store();
+    let columns = "conversation_id, state, removal_seq, broken_cause, generation, cursor, \
+        acked_seq, read_only, tries, creations_refused, report, report_sends, \
+        report_retry_at_ms, created_at_ms, updated_at_ms";
+    for values in [
+        "8, NULL, NULL, 0, 0, 0, 0, 0, 0, 0, 0, NULL",
+        "4, 3, NULL, 0, 0, 0, 0, 0, 0, 0, 0, NULL",
+        "11, NULL, NULL, 0, 0, 0, 0, 0, 0, 0, 0, NULL",
+        "4, NULL, 2, 0, 0, 0, 0, 0, 0, 0, 0, NULL",
+        "4, NULL, NULL, 0, 3, 4, 0, 0, 0, 0, 0, NULL",
+        "4, NULL, NULL, 0, 0, 0, 0, 0, 0, 3, 0, NULL",
+        "4, NULL, NULL, 0, 0, 0, 0, 0, 0, 0, 3, 5",
+        "12, NULL, NULL, 0, 0, 0, 0, 0, 0, 0, 0, NULL",
+    ] {
+        let sql =
+            format!("INSERT INTO conversations ({columns}) VALUES (zeroblob(16), {values}, 1, 1)");
+        let result = store
+            .run(move |connection| {
+                connection
+                    .execute_batch(&sql)
+                    .map_err(|error| super::database(&error))
+            })
+            .await;
+        assert!(result.is_err(), "accepted: {values}");
+    }
+}
+
+/// The cursor moves only from the value the caller read (invariant 1).
+#[tokio::test]
+async fn the_cursor_moves_only_from_where_it_was_read() {
+    let (_dir, store) = store();
+    let id = conversation_id(1);
+    known(&store, id).await;
+    let moves = with(&store, move |tx| {
+        Ok([
+            advance_cursor(tx, id, 0, 1, NOW_MS)?,
+            advance_cursor(tx, id, 0, 2, NOW_MS)?,
+            advance_cursor(tx, id, 1, 1, NOW_MS)?,
+            advance_cursor(tx, id, 1, 3, NOW_MS)?,
+        ])
+    })
+    .await
+    .unwrap();
+    assert_eq!(moves, [true, false, false, true]);
+    let cursor = with(&store, move |tx| conversation(tx, id)).await.unwrap();
+    assert_eq!(cursor.unwrap().cursor, 3);
+}
+
+fn a_commit(kind: CommitKind) -> PendingCommit {
+    PendingCommit {
+        kind,
+        generation: 1,
+        epoch: 4,
+        commit: vec![1, 2, 3],
+        commit_hash: [9; 32],
+        welcome: (kind == CommitKind::Creation).then(|| vec![4]),
+        group_info: vec![5, 6],
+        seq: None,
+        first_sent_at_ms: None,
+    }
+}
+
+/// One pending commit per conversation (invariant 4): kept, sent (its
+/// first time kept), acknowledged, dropped; a second one is refused.
+#[tokio::test]
+async fn a_conversation_has_one_pending_commit_at_most() {
+    let (_dir, store) = store();
+    let id = conversation_id(1);
+    known(&store, id).await;
+    for kind in [
+        CommitKind::Creation,
+        CommitKind::Member,
+        CommitKind::Join,
+        CommitKind::Resync,
+    ] {
+        let commit = a_commit(kind);
+        let kept = commit.clone();
+        let read = with(&store, move |tx| {
+            keep_pending_commit(tx, id, &kept, NOW_MS)?;
+            pending_commit(tx, id)
+        })
+        .await
+        .unwrap();
+        assert_eq!(read, Some(commit.clone()));
+
+        let second = with(&store, move |tx| {
+            keep_pending_commit(tx, id, &a_commit(CommitKind::Member), NOW_MS)
+        })
+        .await;
+        assert!(second.is_err(), "a second pending commit");
+
+        let read = with(&store, move |tx| {
+            pending_commit_sent(tx, id, NOW_MS)?;
+            pending_commit_sent(tx, id, NOW_MS + 1000)?;
+            pending_commit_acknowledged(tx, id, 12)?;
+            pending_commit(tx, id)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(read.first_sent_at_ms, Some(NOW_MS), "the first send kept");
+        assert_eq!(read.seq, Some(12));
+        let read = with(&store, move |tx| {
+            drop_pending_commit(tx, id)?;
+            pending_commit(tx, id)
+        })
+        .await
+        .unwrap();
+        assert_eq!(read, None);
+    }
+}
+
+/// The resyncs caused by `OutOfSync` are counted over a window; those older
+/// than 30 days are forgotten.
+#[tokio::test]
+async fn resyncs_are_counted_over_a_window() {
+    let (_dir, store) = store();
+    let (id, other) = (conversation_id(1), conversation_id(2));
+    known(&store, id).await;
+    known(&store, other).await;
+    let counts = with(&store, move |tx| {
+        record_resync(tx, id, NOW_MS - 40 * DAY_MS)?;
+        record_resync(tx, id, NOW_MS - 20 * DAY_MS)?;
+        record_resync(tx, other, NOW_MS - DAY_MS / 2)?;
+        record_resync(tx, id, NOW_MS - DAY_MS / 2)?;
+        Ok((
+            resyncs_since(tx, id, NOW_MS - DAY_MS)?,
+            resyncs_since(tx, id, NOW_MS - 30 * DAY_MS)?,
+            resyncs_since(tx, id, 0)?,
+        ))
+    })
+    .await
+    .unwrap();
+    // The one of 40 days ago was forgotten at the next record.
+    assert_eq!(counts, (1, 2, 2));
+}
+
+/// The outbox keeps its order; an entry's ciphertext, failures, next try and
+/// first send are written back; found by its ciphertext while waiting; once
+/// in the sequence its text becomes a message with its local id.
+#[tokio::test]
+async fn the_outbox_moves_a_message_into_the_sequence() {
+    let (_dir, store) = store();
+    let id = conversation_id(1);
+    let sender = binding().device_id;
+    let entries = with(&store, move |tx| {
+        let first = queue_message(tx, id, Uuid::from_u128(1), b"first", NOW_MS)?;
+        let second = queue_message(tx, id, Uuid::from_u128(2), b"second", NOW_MS)?;
+        queue_message(
+            tx,
+            conversation_id(2),
+            Uuid::from_u128(3),
+            b"elsewhere",
+            NOW_MS,
+        )?;
+        assert!(first < second);
+        outbox(tx, id)
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        entries
+            .iter()
+            .map(|entry| entry.body.as_slice())
+            .collect::<Vec<_>>(),
+        [b"first".as_slice(), b"second"]
+    );
+    assert!(
+        entries
+            .iter()
+            .all(|entry| entry.status == OutboxStatus::Waiting
+                && entry.ciphertext.is_none()
+                && entry.failures == 0)
+    );
+
+    let mut sent = entries[0].clone();
+    sent.ciphertext = Some((vec![0xc1; 40], 1, 7));
+    sent.failures = 2;
+    sent.next_attempt_at_ms = Some(NOW_MS + 4000);
+    sent.first_sent = Some((NOW_MS, 30));
+    let written = sent.clone();
+    let (found, unknown) = with(&store, move |tx| {
+        update_outbox(tx, &written)?;
+        Ok((
+            outbox_by_ciphertext(tx, id, &[0xc1; 40])?,
+            outbox_by_ciphertext(tx, id, &[0xc2; 40])?,
+        ))
+    })
+    .await
+    .unwrap();
+    assert_eq!(found, Some(sent.clone()));
+    assert_eq!(unknown, None);
+
+    // A failed entry is not looked for in the sequence.
+    let mut failed = sent.clone();
+    failed.status = OutboxStatus::Failed;
+    let written = failed.clone();
+    let found = with(&store, move |tx| {
+        update_outbox(tx, &written)?;
+        outbox_by_ciphertext(tx, id, &[0xc1; 40])
+    })
+    .await
+    .unwrap();
+    assert_eq!(found, None);
+
+    let local = sent.id;
+    let (left, row) = with(&store, move |tx| {
+        update_outbox(tx, &sent)?;
+        deliver_outbox(tx, local, 5, sender, NOW_MS + 10)?;
+        let row: (Vec<u8>, i64, Option<i64>) = tx
+            .query_row(
+                "SELECT body, kind, outbox_id FROM messages WHERE conversation_id = ?1 AND seq = 5",
+                [id.as_bytes().as_slice()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .map_err(|error| super::database(&error))?;
+        Ok((outbox(tx, id)?, row))
+    })
+    .await
+    .unwrap();
+    assert_eq!(row, (b"first".to_vec(), 1, Some(local)));
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].body, b"second");
+    let again = with(&store, move |tx| {
+        deliver_outbox(tx, local, 6, sender, NOW_MS)
+    })
+    .await;
+    assert!(again.is_err(), "delivered twice");
+}
+
+/// A message that cannot be decrypted, and numbers missed, are rows of the
+/// conversation without a body; an empty range writes nothing.
+#[tokio::test]
+async fn unreadable_messages_and_gaps_are_rows_of_the_conversation() {
+    let (_dir, store) = store();
+    let id = conversation_id(1);
+    let rows = with(&store, move |tx| {
+        store_unreadable(tx, id, 3, Some(Uuid::from_u128(7)), NOW_MS)?;
+        store_gap(tx, id, 4, 9, NOW_MS)?;
+        store_gap(tx, id, 10, 9, NOW_MS)?;
+        store_gap(tx, id, 0, 0, NOW_MS)?;
+        let mut statement = tx
+            .prepare(
+                "SELECT seq, kind, gap_until, length(body) FROM messages \
+                 WHERE conversation_id = ?1 ORDER BY seq",
+            )
+            .map_err(|error| super::database(&error))?;
+        let rows = statement
+            .query_map([id.as_bytes().as_slice()], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, Option<i64>>(2)?,
+                    row.get::<_, i64>(3)?,
+                ))
+            })
+            .map_err(|error| super::database(&error))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| super::database(&error))?;
+        Ok(rows)
+    })
+    .await
+    .unwrap();
+    assert_eq!(rows, [(3, 2, None, 0), (4, 3, Some(9), 0)]);
+}
+
+/// The inbox: a Welcome is kept once whatever the replays; settled, its
+/// bytes leave the file and its row stays until acknowledged, so that a
+/// replay is still recognised; acknowledged first, it goes once settled.
+#[tokio::test]
+async fn the_inbox_keeps_a_welcome_once_and_erases_it() {
+    let (dir, store) = store();
+    let (first, second) = (Uuid::from_u128(0xa1), Uuid::from_u128(0xa2));
+    let conversation = conversation_id(1);
+    let payload: Vec<u8> = (0..64).map(|i| 0x80 ^ i).collect();
+    let bytes = payload.clone();
+    let received = with(&store, move |tx| {
+        Ok([
+            receive_welcome(tx, first, conversation, 7, &bytes, NOW_MS)?,
+            receive_welcome(tx, first, conversation, 7, &bytes, NOW_MS + 1)?,
+            receive_welcome(tx, second, conversation, 9, &bytes, NOW_MS + 2)?,
+        ])
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        received.each_ref().map(|received| received.new),
+        [true, false, true]
+    );
+    assert!(received.iter().all(|received| received.dropped.is_empty()));
+    store.erase_journal().await.unwrap();
+    let path = dir.path().join(DATABASE_FILE);
+    assert!(
+        contains(&file_bytes(&path), &payload),
+        "written in the file"
+    );
+
+    let waiting = with(&store, |tx| waiting_welcomes(tx)).await.unwrap();
+    assert_eq!(waiting.len(), 2);
+    assert_eq!(
+        (
+            waiting[0].welcome_id,
+            waiting[0].joined_seq,
+            waiting[0].acked
+        ),
+        (first, 7, false)
+    );
+
+    // Settled before its acknowledgement: kept, without its bytes; a replay
+    // is still known.
+    let (entry, replay) = with(&store, move |tx| {
+        settle_welcome(tx, first)?;
+        settle_welcome(tx, second)?;
+        Ok((
+            welcome(tx, first)?,
+            receive_welcome(tx, first, conversation, 7, &[1; 64], NOW_MS + 3)?,
+        ))
+    })
+    .await
+    .unwrap();
+    assert_eq!(entry.unwrap().payload, None);
+    assert!(!replay.new);
+    store.erase_journal().await.unwrap();
+    assert!(
+        !contains(&file_bytes(&path), &payload),
+        "a settled Welcome left the file"
+    );
+    assert_eq!(
+        with(&store, |tx| unacknowledged_welcomes(tx))
+            .await
+            .unwrap(),
+        [first, second]
+    );
+
+    // Acknowledged: gone.
+    let left = with(&store, move |tx| {
+        welcome_acknowledged(tx, first)?;
+        welcome_acknowledged(tx, second)?;
+        Ok((welcome(tx, first)?, unacknowledged_welcomes(tx)?))
+    })
+    .await
+    .unwrap();
+    assert_eq!(left, (None, Vec::new()));
+
+    // Acknowledged first, then settled: gone too.
+    let third = Uuid::from_u128(0xa3);
+    let left = with(&store, move |tx| {
+        receive_welcome(tx, third, conversation, 11, &[2; 64], NOW_MS + 4)?;
+        welcome_acknowledged(tx, third)?;
+        let kept = welcome(tx, third)?.map(|entry| (entry.acked, entry.payload.is_some()));
+        settle_welcome(tx, third)?;
+        Ok((kept, welcome(tx, third)?))
+    })
+    .await
+    .unwrap();
+    assert_eq!(left, (Some((true, true)), None));
+}
+
+/// At most [`INBOX_LIMIT`] Welcomes wait: beyond, the oldest are dropped,
+/// their bytes erased, and their conversations returned, each once, to be
+/// recovered by a resync.
+#[tokio::test]
+async fn the_inbox_drops_its_oldest_welcomes_beyond_its_limit() {
+    assert_eq!(INBOX_LIMIT, 500, "the plan of task 10b");
+    let (_dir, store) = store();
+    let limit = INBOX_LIMIT as u128;
+    let dropped = with(&store, move |tx| {
+        let mut dropped = Vec::new();
+        for n in 0..limit + 3 {
+            // The two oldest are of one conversation, the third of another.
+            let conversation = conversation_id(match n {
+                0 | 1 => 1,
+                2 => 2,
+                _ => 3,
+            });
+            let received = receive_welcome(
+                tx,
+                Uuid::from_u128(0xb000 + n),
+                conversation,
+                1,
+                &[3; 32],
+                NOW_MS + n as u64,
+            )?;
+            dropped.extend(received.dropped);
+        }
+        Ok(dropped)
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        dropped,
+        [conversation_id(1), conversation_id(1), conversation_id(2)]
+    );
+    let waiting = with(&store, |tx| waiting_welcomes(tx)).await.unwrap();
+    assert_eq!(waiting.len(), INBOX_LIMIT);
+    assert_eq!(
+        waiting[0].welcome_id,
+        Uuid::from_u128(0xb003),
+        "the oldest went"
+    );
+    // Dropped, they are still acknowledged.
+    let unacknowledged = with(&store, |tx| unacknowledged_welcomes(tx))
+        .await
+        .unwrap();
+    assert_eq!(unacknowledged.len(), INBOX_LIMIT + 3);
+}
+
+/// A store of version 4 is brought to version 5 with its messages, which
+/// become plain messages, and runs the engine's writes.
+#[tokio::test]
+async fn a_store_of_version_4_keeps_its_messages() {
+    use super::migrations::{MIGRATIONS, upgrade};
+    let (_dir, store) = store();
+    let id = conversation_id(1);
+    let kinds = store
+        .run(move |connection| {
+            let tables: Vec<String> = connection
+                .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
+                .and_then(|mut statement| {
+                    statement
+                        .query_map([], |row| row.get(0))?
+                        .collect::<Result<_, _>>()
+                })
+                .map_err(|error| super::database(&error))?;
+            connection
+                .execute_batch("PRAGMA foreign_keys = OFF")
+                .map_err(|error| super::database(&error))?;
+            for table in tables {
+                connection
+                    .execute_batch(&format!("DROP TABLE \"{table}\""))
+                    .map_err(|error| super::database(&error))?;
+            }
+            connection
+                .execute_batch("PRAGMA foreign_keys = ON")
+                .map_err(|error| super::database(&error))?;
+            connection
+                .execute_batch(MIGRATIONS[0])
+                .map_err(|error| super::database(&error))?;
+            connection
+                .pragma_update(None, "user_version", 1)
+                .map_err(|error| super::database(&error))?;
+            upgrade(connection, 1, 4)?;
+            connection
+                .execute(
+                    "INSERT INTO messages (conversation_id, seq, sent_at_ms, body) \
+                     VALUES (?1, 1, 5, x'68656c6c6f')",
+                    [id.as_bytes().as_slice()],
+                )
+                .map_err(|error| super::database(&error))?;
+            upgrade(connection, 4, 5)?;
+            let row: (i64, Option<i64>, Option<i64>, Vec<u8>) = connection
+                .query_row(
+                    "SELECT kind, gap_until, outbox_id, body FROM messages WHERE seq = 1",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .map_err(|error| super::database(&error))?;
+            Ok(row)
+        })
+        .await
+        .unwrap();
+    assert_eq!(kinds, (1, None, None, b"hello".to_vec()));
+    known(&store, id).await;
+    with(&store, move |tx| store_gap(tx, id, 2, 3, NOW_MS))
+        .await
+        .unwrap();
+}

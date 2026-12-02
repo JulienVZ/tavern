@@ -32,6 +32,7 @@
 
 mod migrations;
 pub mod mls;
+pub(crate) mod sync;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -812,5 +813,7 @@ fn create_private_dir(path: &Path) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod mls_tests;
+#[cfg(test)]
+mod sync_tests;
 #[cfg(test)]
 mod tests;
