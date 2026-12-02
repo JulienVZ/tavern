@@ -350,7 +350,7 @@ async fn every_earlier_schema_version_is_brought_up_to_date() {
 /// Replaces the content of `connection` by the schema of version `version`.
 fn rebuild_at(connection: &mut Connection, version: u32) {
     let tables: Vec<String> = connection
-        .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
         .unwrap()
         .query_map([], |row| row.get(0))
         .unwrap()
@@ -880,8 +880,10 @@ fn a_store_opens_only_in_the_profile_held() {
         LocalStore::open(&path, &key(1), binding(), NOW_MS, other_instance),
         Err(LocalStoreError::WrongProfile)
     ));
-    // The data directory moved, the profile with it: it opens.
+    // The data directory moved, the profile with it: it opens. (Windows
+    // renames no directory with a file open in it: every lock released.)
     drop(alice);
+    drop(bob);
     let moved = root.path().join("moved");
     std::fs::rename(&data, &moved).unwrap();
     let alice = ProfileLock::acquire(&moved, Some("alice")).unwrap();
@@ -894,5 +896,4 @@ fn a_store_opens_only_in_the_profile_held() {
     )
     .unwrap()
     .close();
-    drop(bob);
 }
