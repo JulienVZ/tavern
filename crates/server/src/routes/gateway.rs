@@ -339,6 +339,7 @@ async fn serve(state: AppState, socket: WebSocket, translate: Translate) {
                 .unwrap_or(u32::MAX),
             max_upload_bytes: MAX_UPLOAD_BYTES,
             heartbeat_interval_ms: GATEWAY_HEARTBEAT_INTERVAL_MS,
+            message_retention_days: state.settings.message_retention_days,
         }),
         mls_external_sender_key: state.secrets.external_sender.public_bytes().to_vec(),
         key_packages_remaining,

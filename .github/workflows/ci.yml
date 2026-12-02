@@ -167,6 +167,11 @@ jobs:
         with:
           command: check
           arguments: --all-features
+      # deny.toml ignores RUSTSEC-2026-0620 for curve25519-dalek 4.1.3 on the
+      # grounds that the affected backend is never built. The script keeps
+      # that claim true, and keeps the fixed 5.x in the lock file.
+      - name: curve25519-dalek's affected backend is never selected
+        run: .github/scripts/curve25519-dalek-checks.sh
 
   ui:
     name: UI (check, tests)

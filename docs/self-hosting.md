@@ -134,6 +134,8 @@ curl --insecure https://localhost/health
 
 To run the server from your checkout instead of a published image, build it with `./scripts/build.sh` before `docker compose up -d`: the script records the commit, and `curl http://localhost:8080/version` then shows it as `commit` (with a `-dirty` suffix if the checkout had uncommitted changes). This is how to make sure a running server matches the code you are looking at.
 
+If you build the server (or the client) yourself, with or without Docker, use the toolchain that `rust-toolchain.toml` pins and the build settings of the repository as they are. Never build on a nightly toolchain, and never with `-C target-cpu=native`, AVX-512 target features or a `curve25519_dalek_backend` setting, in `RUSTFLAGS` or in a Cargo configuration file: these select a backend of `curve25519-dalek` that can compute wrong results on points chosen by an attacker (RUSTSEC-2026-0620), which the server receives during every login. The published images and the CI never use them.
+
 Caddy uses its own local certificate authority for `localhost`, hence `--insecure`. The desktop client refuses such a certificate. `--dev` therefore also enables `docker-compose.dev.yml` (through `COMPOSE_FILE` in `.env`), which publishes the server on `http://localhost:8080`, on the loopback interface only: enter that address in the client. Never use `--dev` on a real instance.
 
 ## 5. Updating

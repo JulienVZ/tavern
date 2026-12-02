@@ -49,8 +49,11 @@ pub const GATEWAY_MAJOR_VERSION: u32 = 1;
 ///   `INSTANCE_RESTORED` with the date of the backup, the recreation of a
 ///   group and `GROUP_RECREATION_REQUIRED` (M2, ADR 0019);
 /// - 8: a group without a member that can commit: `RecreateConversation`,
-///   `ReportUnjoinable` (M2, ADR 0019).
-pub const GATEWAY_MINOR_VERSION: u32 = 8;
+///   `ReportUnjoinable` (M2, ADR 0019);
+/// - 9: `SubmitCommit` idempotent (the original `CommitAck` for the same
+///   bytes from the same device), `Limits.message_retention_days` and
+///   `WelcomeEvent.joined_seq` (M2, ADR 0019, task 10b).
+pub const GATEWAY_MINOR_VERSION: u32 = 9;
 
 /// Largest number of notices one `AckSecurityNotices` frame may name.
 pub const MAX_SECURITY_NOTICE_ACKS: usize = 64;

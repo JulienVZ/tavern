@@ -194,6 +194,12 @@ pub enum GatewayEvent {
         /// The instance's clock at the connection, in milliseconds since the
         /// Unix epoch.
         server_time_ms: u64,
+        /// The gateway minor version the instance speaks: what it can do
+        /// (9: idempotent commits; 8: `ReportUnjoinable`).
+        protocol_minor: u32,
+        /// `TAVERN_MESSAGE_RETENTION_DAYS` of the instance, 0 when it does
+        /// not say (minor below 9): nothing is sent again past it.
+        message_retention_days: u32,
     },
     /// This device's clock is off by more than an hour from the instance's,
     /// which refuses its KeyPackages: the user must set the clock right.
@@ -753,6 +759,11 @@ async fn connection(
             instance_generation: ready.instance_generation,
             key_packages_remaining: ready.key_packages_remaining,
             server_time_ms: ready.server_time_ms,
+            protocol_minor: ready.protocol_minor,
+            message_retention_days: ready
+                .limits
+                .as_ref()
+                .map_or(0, |limits| limits.message_retention_days),
         },
         &mut missed,
     ) {

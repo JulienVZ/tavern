@@ -491,7 +491,9 @@ impl Group {
     /// removed (OpenMLS then removes its earlier leaf, which is the only
     /// removal an external commit may carry). The group is checked like a
     /// Welcome's; the commit is to be submitted, and the group dropped with
-    /// [`Group::delete`] if the server refuses it.
+    /// [`Group::delete`] if the server refuses it. Refused with
+    /// [`MlsError::GroupExists`] while a local state of the group remains:
+    /// the caller deletes it first, in the same transaction.
     pub fn join_by_external_commit<P: OpenMlsProvider>(
         provider: &P,
         signer: &DeviceSigner<'_>,
@@ -505,6 +507,12 @@ impl Group {
             return Err(MlsError::Malformed);
         };
         check_group_context(group_info.group_context(), expected, external_sender)?;
+        if MlsGroup::load(provider.storage(), group_info.group_context().group_id())
+            .map_err(library)?
+            .is_some()
+        {
+            return Err(MlsError::GroupExists);
+        }
         let (inner, bundle) = MlsGroup::external_commit_builder()
             .with_config(join_config())
             .build_group(provider, group_info, credential)

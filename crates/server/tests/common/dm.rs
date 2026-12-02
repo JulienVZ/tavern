@@ -423,8 +423,9 @@ impl Member {
         .await
     }
 
-    /// Joins by the next Welcome, and acknowledges it.
-    pub async fn join(&mut self, dm: &Dm) {
+    /// Joins by the next Welcome, and acknowledges it: the sequence number
+    /// of the commit that added this device.
+    pub async fn join(&mut self, dm: &Dm) -> u64 {
         let ServerPayload::WelcomeEvent(welcome) = self.event().await else {
             panic!("expected a Welcome");
         };
@@ -445,6 +446,7 @@ impl Member {
             .await;
         assert!(matches!(ack, ServerPayload::Ack(_)), "{ack:?}");
         self.acked_welcomes.insert(welcome.welcome_id);
+        welcome.joined_seq
     }
 
     /// The next application message, decrypted: its sequence number and
@@ -498,6 +500,14 @@ impl Member {
     /// Joins the group by external commit, dropping the group it held if
     /// any (a resync, or a return), and submits the commit: its answer.
     pub async fn join_externally(&mut self, dm: &Dm) -> ServerPayload {
+        let (epoch, commit) = self.external_commit(dm).await;
+        let id = self.submit(dm, epoch, commit, true).await;
+        self.answer(id).await
+    }
+
+    /// Builds an external commit to join the group, dropping the group it
+    /// held if any, without submitting it: the epoch it is for, and it.
+    pub async fn external_commit(&mut self, dm: &Dm) -> (u64, Commit) {
         if let Some(group) = self.group.take() {
             group.delete(&self.device.provider).unwrap();
         }
@@ -515,8 +525,7 @@ impl Member {
         )
         .unwrap();
         self.group = Some(group);
-        let id = self.submit(dm, info.epoch, commit, true).await;
-        self.answer(id).await
+        (info.epoch, commit)
     }
 
     pub async fn ack(&mut self, dm: &Dm, up_to_seq: u64) {

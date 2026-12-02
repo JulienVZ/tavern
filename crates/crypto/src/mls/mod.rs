@@ -142,6 +142,15 @@ pub enum MlsError {
     /// `JoinConversation`, never trying again in a loop.
     #[error("a leaf of the group has outlived its KeyPackage")]
     Expired,
+    /// This device already holds a local state for the group it was asked
+    /// to join by external commit: an earlier leaf's, or a stale state.
+    /// OpenMLS would write the new state over it and keep the rest (queued
+    /// proposals, the earlier leaf's epoch keys), so the caller first deletes
+    /// it with [`Group::delete`](super::mls::Group::delete), in the
+    /// transaction that builds and persists the external commit (ADR 0019,
+    /// task 10b).
+    #[error("a local state of this group already exists")]
+    GroupExists,
     /// OpenMLS refused or failed. Its errors carry no secret.
     #[error("MLS: {0}")]
     Library(String),

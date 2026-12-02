@@ -210,7 +210,7 @@ impl InstanceClient {
                     self.records.scope(),
                     user_id.as_bytes(),
                 )),
-            self.profile.profile().map(str::to_owned),
+            self.api.instance().as_str().to_owned(),
         )
     }
 

@@ -343,6 +343,21 @@ CREATE TABLE sent_messages (
 );
 CREATE INDEX sent_messages_expiry_idx ON sent_messages (expires_at);
 
+-- The commits each device had accepted, by the SHA-256 of their bytes
+-- (migration 0018, gateway minor 9): the same bytes sent again by the same
+-- device get the original acknowledgement, whatever the commit.
+CREATE TABLE submitted_commits (
+    device_id       uuid NOT NULL REFERENCES devices(id) ON DELETE CASCADE, -- META
+    commit_hash     bytea NOT NULL,                          -- PUB   SHA-256 of the commit (a PublicMessage)
+    conversation_id uuid NOT NULL REFERENCES conversations(id) ON DELETE CASCADE, -- META
+    seq             bigint NOT NULL,                         -- META
+    new_epoch       bigint NOT NULL,                         -- META
+    accepted_at     timestamptz NOT NULL,                    -- META  the acknowledgement's time
+    expires_at      timestamptz NOT NULL,                    -- META  twice the retention
+    PRIMARY KEY (device_id, commit_hash)
+);
+CREATE INDEX submitted_commits_expiry_idx ON submitted_commits (expires_at);
+
 CREATE TABLE welcomes (
     id                  uuid PRIMARY KEY DEFAULT uuidv7(),   -- META
     conversation_id     uuid NOT NULL REFERENCES conversations(id) ON DELETE CASCADE, -- META
@@ -350,7 +365,9 @@ CREATE TABLE welcomes (
     payload             bytea NOT NULL,                      -- E2EE  MLS Welcome, encrypted to the recipient's KeyPackage
     created_at          timestamptz NOT NULL DEFAULT now(),  -- META
     expires_at          timestamptz NOT NULL,                -- META  the retention
-    acked_at            timestamptz                          -- META  sent again at each connection until set
+    acked_at            timestamptz,                         -- META  sent again at each connection until set
+    joined_seq          bigint NOT NULL,                     -- META  the commit that added the recipient (migration 0019)
+    CHECK (joined_seq >= 1)
 );
 CREATE INDEX welcomes_recipient_idx ON welcomes (recipient_device_id) WHERE acked_at IS NULL;
 

@@ -269,6 +269,11 @@ message Limits {
   uint32 max_application_message_bytes = 2;
   uint64 max_upload_bytes = 3;
   uint32 heartbeat_interval_ms = 4;
+  // TAVERN_MESSAGE_RETENTION_DAYS: how long a message waits for its devices,
+  // and twice that, how long a resend of a message or a commit gets its
+  // original acknowledgement. A client sends nothing again past it. Since
+  // minor 9; 0 from an older server.
+  uint32 message_retention_days = 5;
 }
 
 message Heartbeat {}
@@ -343,6 +348,9 @@ message SendMessageAck {
 // generation the conversation does not have yet, its recreation (since minor
 // 7): the next generation, or any later one when the conversation must be
 // recreated after a restore.
+// Idempotent since minor 9: the same commit bytes sent again by the same
+// device get the original CommitAck (for twice the retention), whatever the
+// commit, so that a device whose answer was lost learns its commit won.
 message SubmitCommit {
   bytes conversation_id = 1;
   uint64 epoch = 2;
@@ -427,4 +435,8 @@ message WelcomeEvent {
   bytes welcome_id = 1;
   bytes conversation_id = 2;
   bytes mls_welcome = 3;
+  // Since minor 9: the sequence number of the commit that added this device.
+  // The device writes it as its cursor in the transaction that joins, and
+  // reads the sequence after it.
+  uint64 joined_seq = 4;
 }

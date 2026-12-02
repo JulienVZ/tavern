@@ -106,8 +106,8 @@ async fn the_purge_deletes_what_is_no_longer_needed_and_keeps_the_rest() {
     let welcomes = "SELECT count(*) FROM welcomes WHERE conversation_id = $1";
     assert_eq!(count(&app, welcomes, dm.conversation).await, 0);
     let pending: Uuid = sqlx::query_scalar(
-        "INSERT INTO welcomes (conversation_id, recipient_device_id, payload, expires_at) \
-         VALUES ($1, $2, '\\x00', now() + interval '1 day') RETURNING id",
+        "INSERT INTO welcomes (conversation_id, recipient_device_id, payload, expires_at, joined_seq) \
+         VALUES ($1, $2, '\\x00', now() + interval '1 day', 1) RETURNING id",
     )
     .bind(dm.conversation)
     .bind(bob1.device.device_id)

@@ -104,7 +104,7 @@ async fn the_cipher_parameters_are_frozen() {
         &key(1),
         binding(),
         NOW_MS,
-        super::test_lock(),
+        super::test_scope(),
     )
     .unwrap();
 
@@ -133,7 +133,7 @@ async fn the_crypto_comes_from_the_expected_library() {
         &key(1),
         binding(),
         NOW_MS,
-        super::test_lock(),
+        super::test_scope(),
     )
     .unwrap();
     let provider = pragma(&store, "cipher_provider").await;
@@ -153,7 +153,7 @@ async fn the_crypto_comes_from_the_expected_library() {
 async fn a_store_reopens_with_its_key_and_refuses_any_other() {
     let dir = tempfile::tempdir().unwrap();
     let path = store_path(&dir);
-    let store = LocalStore::open(&path, &key(1), binding(), NOW_MS, super::test_lock()).unwrap();
+    let store = LocalStore::open(&path, &key(1), binding(), NOW_MS, super::test_scope()).unwrap();
     exec(
         &store,
         "CREATE TABLE probe (body TEXT); INSERT INTO probe VALUES ('kept');",
@@ -165,7 +165,7 @@ async fn a_store_reopens_with_its_key_and_refuses_any_other() {
     assert!(matches!(store.info().await, Err(LocalStoreError::Closed)));
 
     let again =
-        LocalStore::open(&path, &key(1), binding(), NOW_MS + 1, super::test_lock()).unwrap();
+        LocalStore::open(&path, &key(1), binding(), NOW_MS + 1, super::test_scope()).unwrap();
     assert_eq!(again.info().await.unwrap(), created);
     let body = again
         .run(|connection| {
@@ -180,12 +180,12 @@ async fn a_store_reopens_with_its_key_and_refuses_any_other() {
 
     for wrong in [key(2), key(0)] {
         assert!(matches!(
-            LocalStore::open(&path, &wrong, binding(), NOW_MS, super::test_lock()),
+            LocalStore::open(&path, &wrong, binding(), NOW_MS, super::test_scope()),
             Err(LocalStoreError::Unreadable)
         ));
     }
     // The refusals changed nothing: the right key still opens it.
-    LocalStore::open(&path, &key(1), binding(), NOW_MS, super::test_lock())
+    LocalStore::open(&path, &key(1), binding(), NOW_MS, super::test_scope())
         .unwrap()
         .close();
 }
@@ -204,7 +204,7 @@ fn a_plain_or_foreign_file_is_never_opened() {
     assert!(before.starts_with(b"SQLite format 3\0"));
 
     assert!(matches!(
-        LocalStore::open(&path, &key(1), binding(), NOW_MS, super::test_lock()),
+        LocalStore::open(&path, &key(1), binding(), NOW_MS, super::test_scope()),
         Err(LocalStoreError::Unreadable)
     ));
     assert_eq!(std::fs::read(&path).unwrap(), before);
@@ -212,7 +212,7 @@ fn a_plain_or_foreign_file_is_never_opened() {
     let garbage = dir.path().join("garbage.db");
     std::fs::write(&garbage, [0x5a_u8; 8192]).unwrap();
     assert!(matches!(
-        LocalStore::open(&garbage, &key(1), binding(), NOW_MS, super::test_lock()),
+        LocalStore::open(&garbage, &key(1), binding(), NOW_MS, super::test_scope()),
         Err(LocalStoreError::Unreadable)
     ));
 }
@@ -231,7 +231,7 @@ async fn nothing_is_written_in_clear() {
         &key(1),
         binding(),
         NOW_MS,
-        super::test_lock(),
+        super::test_scope(),
     )
     .unwrap();
     exec(
@@ -296,7 +296,7 @@ async fn full_text_search_ignores_accents_and_case() {
         &key(1),
         binding(),
         NOW_MS,
-        super::test_lock(),
+        super::test_scope(),
     )
     .unwrap();
     exec(
@@ -327,7 +327,7 @@ async fn every_earlier_schema_version_is_brought_up_to_date() {
         let path = store_path(&dir);
         // A store as an older client left it: migrations up to `from`.
         let store =
-            LocalStore::open(&path, &key(1), binding(), NOW_MS, super::test_lock()).unwrap();
+            LocalStore::open(&path, &key(1), binding(), NOW_MS, super::test_scope()).unwrap();
         if from < LATEST_VERSION {
             store
                 .run(move |connection| {
@@ -340,7 +340,7 @@ async fn every_earlier_schema_version_is_brought_up_to_date() {
         store.close();
 
         let store =
-            LocalStore::open(&path, &key(1), binding(), NOW_MS, super::test_lock()).unwrap();
+            LocalStore::open(&path, &key(1), binding(), NOW_MS, super::test_scope()).unwrap();
         let info = store.info().await.unwrap();
         assert_eq!(info.schema_version, LATEST_VERSION, "from version {from}");
         assert_eq!(info.binding, binding());
@@ -384,7 +384,7 @@ fn rebuild_at(connection: &mut Connection, version: u32) {
 async fn a_store_from_a_newer_client_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let path = store_path(&dir);
-    let store = LocalStore::open(&path, &key(1), binding(), NOW_MS, super::test_lock()).unwrap();
+    let store = LocalStore::open(&path, &key(1), binding(), NOW_MS, super::test_scope()).unwrap();
     store
         .run(|connection| {
             connection
@@ -396,7 +396,7 @@ async fn a_store_from_a_newer_client_is_refused() {
     store.close();
 
     assert!(matches!(
-        LocalStore::open(&path, &key(1), binding(), NOW_MS, super::test_lock()),
+        LocalStore::open(&path, &key(1), binding(), NOW_MS, super::test_scope()),
         Err(LocalStoreError::TooNew { found, known }) if found == LATEST_VERSION + 1 && known == LATEST_VERSION
     ));
 }
@@ -405,7 +405,7 @@ async fn a_store_from_a_newer_client_is_refused() {
 fn a_store_of_another_device_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let path = store_path(&dir);
-    LocalStore::open(&path, &key(1), binding(), NOW_MS, super::test_lock())
+    LocalStore::open(&path, &key(1), binding(), NOW_MS, super::test_scope())
         .unwrap()
         .close();
     let other = Binding {
@@ -413,7 +413,7 @@ fn a_store_of_another_device_is_refused() {
         ..binding()
     };
     assert!(matches!(
-        LocalStore::open(&path, &key(1), other, NOW_MS, super::test_lock()),
+        LocalStore::open(&path, &key(1), other, NOW_MS, super::test_scope()),
         Err(LocalStoreError::OtherDevice)
     ));
 }
@@ -442,11 +442,17 @@ async fn the_format_of_the_first_release_still_opens() {
     std::fs::copy(fixture_path(), &copy).unwrap();
 
     assert!(matches!(
-        LocalStore::open(&copy, &key(1), binding(), NOW_MS, super::test_lock()),
+        LocalStore::open(&copy, &key(1), binding(), NOW_MS, super::test_scope()),
         Err(LocalStoreError::Unreadable)
     ));
-    let store =
-        LocalStore::open(&copy, &fixture_key(), binding(), NOW_MS, super::test_lock()).unwrap();
+    let store = LocalStore::open(
+        &copy,
+        &fixture_key(),
+        binding(),
+        NOW_MS,
+        super::test_scope(),
+    )
+    .unwrap();
     let info = store.info().await.unwrap();
     assert_eq!(info.binding, binding());
     assert_eq!(info.created_at_ms, FIXTURE_CREATED_AT_MS);
@@ -479,7 +485,7 @@ async fn write_the_fixture_of_the_first_release() {
         &fixture_key(),
         binding(),
         FIXTURE_CREATED_AT_MS,
-        super::test_lock(),
+        super::test_scope(),
     )
     .unwrap();
     exec(
@@ -603,7 +609,7 @@ async fn commits_are_durable() {
         &key(1),
         binding(),
         NOW_MS,
-        super::test_lock(),
+        super::test_scope(),
     )
     .unwrap();
     // 2 is FULL.
@@ -629,7 +635,7 @@ async fn measure_durable_commits() {
             &key(1),
             binding(),
             NOW_MS,
-            super::test_lock(),
+            super::test_scope(),
         )
         .unwrap();
         let elapsed = store
@@ -679,7 +685,7 @@ async fn an_upgraded_store_runs_mls_operations() {
         let dir = tempfile::tempdir().unwrap();
         let path = store_path(&dir);
         let store =
-            LocalStore::open(&path, &key(1), binding(), NOW_MS, super::test_lock()).unwrap();
+            LocalStore::open(&path, &key(1), binding(), NOW_MS, super::test_scope()).unwrap();
         store
             .run(move |connection| {
                 rebuild_at(connection, from);
@@ -689,7 +695,7 @@ async fn an_upgraded_store_runs_mls_operations() {
             .unwrap();
         store.close();
         let store =
-            LocalStore::open(&path, &key(1), binding(), NOW_MS, super::test_lock()).unwrap();
+            LocalStore::open(&path, &key(1), binding(), NOW_MS, super::test_scope()).unwrap();
 
         let device_key = DeviceKey::generate();
         let certificate = AccountRootSecret::generate()
@@ -813,43 +819,80 @@ fn a_profile_is_held_by_one_window_at_a_time() {
 
 /// An account's directory under `root`, in the tests' profile.
 fn directory_in(root: &tempfile::TempDir, name: &str) -> AccountDirectory {
-    AccountDirectory(
-        root.path().join(name),
-        super::test_lock().profile().map(str::to_owned),
-    )
+    AccountDirectory(root.path().join(name), super::TEST_INSTANCE.to_owned())
 }
 
-/// The review of e96c16f, minor 3: a store opens only with the lock of its
-/// profile: one outside the lock's data directory, or an account directory
-/// of another profile, is refused.
+/// A store opens only within the profile this window holds (decided
+/// 2026-12-01, task 10b): under the lock's data directory, resolved at the
+/// opening (a path with `..` is judged by where it leads), and for the
+/// profile and instance recorded at its first opening. A store moved with
+/// its profile's data directory opens.
 #[test]
 fn a_store_opens_only_in_the_profile_held() {
+    use super::StoreScope;
     let root = tempfile::tempdir().unwrap();
-    let lock = ProfileLock::acquire(&root.path().join("data"), Some("alice")).unwrap();
+    let data = root.path().join("data");
+    let alice = ProfileLock::acquire(&data, Some("alice")).unwrap();
+    fn scope(profile: &ProfileLock) -> StoreScope<'_> {
+        StoreScope {
+            profile,
+            instance: "https://one.test/",
+        }
+    }
+    let accounts = data.join("accounts").join("one");
+    std::fs::create_dir_all(&accounts).unwrap();
+    let path = accounts.join(DATABASE_FILE);
+
+    // Outside the data directory, plainly or through `..`.
     let elsewhere = tempfile::tempdir().unwrap();
+    for outside in [
+        store_path(&elsewhere),
+        accounts
+            .join("..")
+            .join("..")
+            .join("..")
+            .join(DATABASE_FILE),
+    ] {
+        assert!(
+            matches!(
+                LocalStore::open(&outside, &key(1), binding(), NOW_MS, scope(&alice)),
+                Err(LocalStoreError::WrongProfile)
+            ),
+            "{outside:?}"
+        );
+    }
+    // Recorded at the first opening.
+    LocalStore::open(&path, &key(1), binding(), NOW_MS, scope(&alice))
+        .unwrap()
+        .close();
+    // Another profile, holding the same data directory.
+    let bob = ProfileLock::acquire(&data, Some("bob")).unwrap();
     assert!(matches!(
-        LocalStore::open(&store_path(&elsewhere), &key(1), binding(), NOW_MS, &lock),
+        LocalStore::open(&path, &key(1), binding(), NOW_MS, scope(&bob)),
         Err(LocalStoreError::WrongProfile)
     ));
-    let inside = root.path().join("data").join("accounts").join("one");
-    std::fs::create_dir_all(&inside).unwrap();
+    // Another instance.
+    let other_instance = StoreScope {
+        profile: &alice,
+        instance: "https://two.test/",
+    };
+    assert!(matches!(
+        LocalStore::open(&path, &key(1), binding(), NOW_MS, other_instance),
+        Err(LocalStoreError::WrongProfile)
+    ));
+    // The data directory moved, the profile with it: it opens.
+    drop(alice);
+    let moved = root.path().join("moved");
+    std::fs::rename(&data, &moved).unwrap();
+    let alice = ProfileLock::acquire(&moved, Some("alice")).unwrap();
     LocalStore::open(
-        &inside.join(DATABASE_FILE),
+        &moved.join("accounts").join("one").join(DATABASE_FILE),
         &key(1),
         binding(),
         NOW_MS,
-        &lock,
+        scope(&alice),
     )
     .unwrap()
     .close();
-    let other_profile = AccountDirectory(inside.clone(), Some("bob".to_owned()));
-    assert!(matches!(
-        other_profile.open(&key(1), binding(), false, true, NOW_MS, &lock),
-        Err(LocalStoreError::WrongProfile)
-    ));
-    let same = AccountDirectory(inside, Some("alice".to_owned()));
-    same.open(&key(1), binding(), false, true, NOW_MS, &lock)
-        .unwrap()
-        .store
-        .close();
+    drop(bob);
 }

@@ -177,6 +177,69 @@ impl ProfileLock {
     }
 }
 
+/// What a store belongs to besides its account and device: the profile this
+/// window holds (its name, and the data directory the store must lie under)
+/// and the instance. Recorded in `store_info` at the first opening, checked
+/// at every opening after.
+#[derive(Debug, Clone, Copy)]
+pub struct StoreScope<'a> {
+    /// This window's hold of its profile.
+    pub profile: &'a ProfileLock,
+    /// The instance, as its URL.
+    pub instance: &'a str,
+}
+
+/// Whether the file at `path` lies under `root`, both resolved now: a path
+/// with `..` or links is judged by where it leads.
+fn lies_under(path: &Path, root: &Path) -> Result<bool, LocalStoreError> {
+    let directory = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let directory = std::fs::canonicalize(directory)?;
+    let root = std::fs::canonicalize(root)?;
+    Ok(directory.starts_with(root))
+}
+
+/// Records the store's profile and instance at its first opening (also for
+/// a store created before schema 4), and checks them at every one after.
+fn check_scope(connection: &Connection, scope: StoreScope<'_>) -> Result<(), LocalStoreError> {
+    let (recorded, profile, instance): (bool, Option<String>, Option<String>) = connection
+        .query_row(
+            "SELECT scope_recorded, profile, instance FROM store_info WHERE id = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .map_err(|error| database(&error))?;
+    if !recorded {
+        connection
+            .execute(
+                "UPDATE store_info SET scope_recorded = 1, profile = ?1, instance = ?2 WHERE id = 1",
+                (scope.profile.profile(), scope.instance),
+            )
+            .map_err(|error| database(&error))?;
+        return Ok(());
+    }
+    if profile.as_deref() != scope.profile.profile() || instance.as_deref() != Some(scope.instance)
+    {
+        return Err(LocalStoreError::WrongProfile);
+    }
+    Ok(())
+}
+
+/// The instance the tests' stores belong to.
+#[cfg(test)]
+pub(crate) const TEST_INSTANCE: &str = "https://tavern.test/";
+
+/// The scope of the tests' stores: [`test_lock`] and [`TEST_INSTANCE`].
+#[cfg(test)]
+pub(crate) fn test_scope() -> StoreScope<'static> {
+    StoreScope {
+        profile: test_lock(),
+        instance: TEST_INSTANCE,
+    }
+}
+
 /// A profile lock for the tests of this crate, held for the whole run.
 #[cfg(test)]
 pub(crate) fn test_lock() -> &'static ProfileLock {
@@ -261,10 +324,11 @@ impl LocalStore {
         key: &Secret<32>,
         binding: Binding,
         now_ms: u64,
-        profile: &ProfileLock,
+        scope: StoreScope<'_>,
     ) -> Result<Self, LocalStoreError> {
-        // The lock covers this store: it lies in the lock's data directory.
-        if !path.starts_with(profile.local_data()) {
+        // The lock covers this store: it lies under the lock's data
+        // directory, both paths resolved now (`..`, links).
+        if !lies_under(path, scope.profile.local_data())? {
             return Err(LocalStoreError::WrongProfile);
         }
         let mut connection = connect(path, key)?;
@@ -273,6 +337,7 @@ impl LocalStore {
         if info.binding != binding {
             return Err(LocalStoreError::OtherDevice);
         }
+        check_scope(&connection, scope)?;
         Ok(Self {
             inner: Arc::new(Inner {
                 journal_to_erase: std::sync::atomic::AtomicBool::new(false),
@@ -635,8 +700,8 @@ pub(crate) struct Opened {
 #[derive(Debug, Clone)]
 pub(crate) struct AccountDirectory(
     pub(crate) PathBuf,
-    /// The profile it belongs to (`None`: the default one).
-    pub(crate) Option<String>,
+    /// The instance the account is on.
+    pub(crate) String,
 );
 
 impl AccountDirectory {
@@ -665,22 +730,23 @@ impl AccountDirectory {
         now_ms: u64,
         profile: &ProfileLock,
     ) -> Result<Opened, LocalStoreError> {
-        if self.1.as_deref() != profile.profile() {
-            return Err(LocalStoreError::WrongProfile);
-        }
+        let scope = StoreScope {
+            profile,
+            instance: &self.1,
+        };
         if fresh {
             self.remove()?;
         }
         create_private_dir(&self.0)?;
         let database = self.database();
         if !database.exists() {
-            let store = LocalStore::open(&database, key, binding, now_ms, profile)?;
+            let store = LocalStore::open(&database, key, binding, now_ms, scope)?;
             return Ok(Opened {
                 store,
                 reset: existed && !fresh,
             });
         }
-        match LocalStore::open(&database, key, binding, now_ms, profile) {
+        match LocalStore::open(&database, key, binding, now_ms, scope) {
             Ok(store) => Ok(Opened {
                 store,
                 reset: false,
@@ -688,7 +754,7 @@ impl AccountDirectory {
             Err(LocalStoreError::Unreadable | LocalStoreError::OtherDevice) => {
                 tracing::warn!("the local store could not be opened; starting an empty one");
                 self.set_aside()?;
-                let store = LocalStore::open(&database, key, binding, now_ms, profile)?;
+                let store = LocalStore::open(&database, key, binding, now_ms, scope)?;
                 Ok(Opened { store, reset: true })
             }
             Err(error) => Err(error),

@@ -176,6 +176,7 @@ fn commit_refused(error: MlsError, current_epoch: u64) -> Refused {
         | MlsError::Malformed
         | MlsError::Parameters
         | MlsError::Expired
+        | MlsError::GroupExists
         | MlsError::UnexpectedGroup => Refused::invalid_commit(),
     }
 }
@@ -803,6 +804,29 @@ pub async fn submit_commit(
     let dm = lock(&mut tx, conversation, me).await?;
     // First: a device that may no longer act learns nothing else.
     sender_active(&mut tx, session).await?;
+    // The same commit sent again by the same device, its answer lost: the
+    // original acknowledgement, before any check of generation or epoch,
+    // which its own acceptance would now fail (`already_created`,
+    // `STALE_EPOCH`).
+    let commit_hash = tavern_crypto::token::hash(&request.mls_commit);
+    let submitted: Option<(Uuid, i64, i64, i64)> = sqlx::query_as(
+        "SELECT conversation_id, seq, new_epoch, \
+                (extract(epoch FROM accepted_at) * 1000)::bigint \
+         FROM submitted_commits WHERE device_id = $1 AND commit_hash = $2",
+    )
+    .bind(session.device_id)
+    .bind(commit_hash.as_slice())
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some((submitted_in, seq, new_epoch, at_ms)) = submitted
+        && submitted_in == conversation
+    {
+        return Ok(proto::CommitAck {
+            seq: u64::try_from(seq).unwrap_or_default(),
+            new_epoch: u64::try_from(new_epoch).unwrap_or_default(),
+            server_time_ms: u64::try_from(at_ms).unwrap_or_default(),
+        });
+    }
     let current = group_of(&mut tx, conversation).await?;
     let recreation = recreation(&mut tx, conversation).await?;
     // A group's first commit: its creation, or its recreation (section
@@ -1060,14 +1084,16 @@ pub async fn submit_commit(
     settle_removals(&mut tx, conversation, &still_pending, &moved).await?;
     sync_leaves(&mut tx, conversation, &leaves, &expiring, commit.seq).await?;
     let welcomes: Vec<(Uuid, Uuid)> = sqlx::query_as(
-        "INSERT INTO welcomes (conversation_id, recipient_device_id, payload, expires_at) \
-         SELECT $1, device, $3, now() + make_interval(days => $4) FROM unnest($2::uuid[]) AS device \
+        "INSERT INTO welcomes (conversation_id, recipient_device_id, payload, expires_at, joined_seq) \
+         SELECT $1, device, $3, now() + make_interval(days => $4), $5 \
+         FROM unnest($2::uuid[]) AS device \
          RETURNING id, recipient_device_id",
     )
     .bind(conversation)
     .bind(&welcomed)
     .bind(&request.mls_welcome)
     .bind(i32::try_from(retention).unwrap_or(i32::MAX))
+    .bind(commit.seq)
     .fetch_all(&mut *tx)
     .await?;
     let after = members(&mut tx, conversation).await?;
@@ -1076,6 +1102,22 @@ pub async fn submit_commit(
     } else {
         Vec::new()
     };
+    sqlx::query(
+        "INSERT INTO submitted_commits \
+             (device_id, commit_hash, conversation_id, seq, new_epoch, accepted_at, expires_at) \
+         VALUES ($1, $2, $3, $4, $5, to_timestamp($6::double precision / 1000), \
+                 now() + make_interval(days => $7)) \
+         ON CONFLICT (device_id, commit_hash) DO NOTHING",
+    )
+    .bind(session.device_id)
+    .bind(commit_hash.as_slice())
+    .bind(conversation)
+    .bind(commit.seq)
+    .bind(i64::try_from(new_epoch).unwrap_or(i64::MAX))
+    .bind(commit.at_ms)
+    .bind(i32::try_from(retention.saturating_mul(2)).unwrap_or(i32::MAX))
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
 
     // The devices that held the group before the commit process it; all of
@@ -1105,6 +1147,7 @@ pub async fn submit_commit(
             welcome_id: welcome_id.as_bytes().to_vec(),
             conversation_id: conversation.as_bytes().to_vec(),
             mls_welcome: request.mls_welcome.clone(),
+            joined_seq: u64::try_from(commit.seq).unwrap_or_default(),
         });
         state.gateway.notify_device(device, Event::Welcome(welcome));
     }
@@ -1486,8 +1529,8 @@ pub async fn pending_welcomes(
     state: &AppState,
     session: &Session,
 ) -> std::result::Result<Vec<proto::WelcomeEvent>, sqlx::Error> {
-    let rows: Vec<(Uuid, Uuid, Vec<u8>)> = sqlx::query_as(
-        "SELECT id, conversation_id, payload FROM welcomes \
+    let rows: Vec<(Uuid, Uuid, Vec<u8>, i64)> = sqlx::query_as(
+        "SELECT id, conversation_id, payload, joined_seq FROM welcomes \
          WHERE recipient_device_id = $1 AND acked_at IS NULL AND expires_at > now() \
          ORDER BY created_at, id",
     )
@@ -1496,10 +1539,13 @@ pub async fn pending_welcomes(
     .await?;
     Ok(rows
         .into_iter()
-        .map(|(id, conversation, payload)| proto::WelcomeEvent {
-            welcome_id: id.as_bytes().to_vec(),
-            conversation_id: conversation.as_bytes().to_vec(),
-            mls_welcome: payload,
-        })
+        .map(
+            |(id, conversation, payload, joined_seq)| proto::WelcomeEvent {
+                welcome_id: id.as_bytes().to_vec(),
+                conversation_id: conversation.as_bytes().to_vec(),
+                mls_welcome: payload,
+                joined_seq: u64::try_from(joined_seq).unwrap_or_default(),
+            },
+        )
         .collect())
 }

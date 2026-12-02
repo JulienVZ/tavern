@@ -502,6 +502,121 @@ Rules for task 10b (no code yet):
 - A device that is a leaf of a group but has no usable state for it, for any reason (a Welcome that fails, `Expired` or not, a store reset, a device out of sync), tries a resync by external commit at once. If that fails, it reports it once (`ReportUnjoinable`), and the conversation shows it; then it waits for `JoinConversation` or `RecreateConversation`, never trying again in a loop (replaces, 2026-11-28, the rule of waiting for `JoinConversation`, which the server sends only to devices outside the tree).
 - `ReportUnjoinable` is sent only to an instance whose `Ready` announces gateway minor 8 or more; to an older one, the device shows the conversation as broken and waits.
 
+### Task 10b: the sync engine (plan validated on 2026-12-01)
+
+The engine (`client-core/src/sync/`) makes each conversation live on a device: ordered reading, sending, commits, joins and resyncs. It owns the gateway and replaces the relay of `connect_gateway`; one actor per conversation. Task 10c does the recreations (section 17) on the client, `NOT_FRIENDS` on a recreation, the work after a restore, the leaf check every 24 hours and the update after 100 messages; in 10b, `NeedsRecreation` is only set and kept. This section is the plan, kept up to date commit after commit; the corrections of the reviews are folded in.
+
+Decisions of the maintainer (2026-11-30 and 2026-12-01):
+
+1. `AckWelcome` is sent once the Welcome is written in the device's inbox, with the lowest priority.
+2. Pacing: at most 25 requests per 10 seconds (the server allows 30), `retry_after_ms` respected; priority to commits and sends, then reads, then `AckMessages`, then `AckWelcome`.
+3. The outbox has three classes of refusal: definitive (`INVALID_ARGUMENT`, `PAYLOAD_TOO_LARGE`: failed at once), of state (`STALE_EPOCH`, `REMOVAL_PENDING`, `NOT_A_MEMBER`, `GROUP_RECREATION_REQUIRED`, `NOT_FRIENDS`, `BLOCKED`: the conversation pauses, nothing counted) and transient (`RATE_LIMITED`, `INTERNAL`: backoff from 1 to 60 seconds; only these count towards the 3 failures). `NotSent` counts nothing; `TimedOut` and `Disconnected` send the same id again without counting.
+4. The bounds of resyncs count only resyncs caused by `OutOfSync` (a second within 24 hours, or a fourth within 30 days: `Broken(ResyncBounds)`), not those of a leaf without state, of the barrier or of a gap.
+5. The store records the profile and the instance it belongs to, without an absolute path (ADR 0018, version 4).
+6. Below gateway minor 9 the engine commits and sends nothing: read-only, "instance too old", no degraded mode. Joining by external commit never depends on an action of the user.
+
+**State kept per conversation** (store, commit 2): `state`, `cause` (of `Broken`), `generation`, `cursor`, `pending_commit` (the commit's bytes, its Welcome and GroupInfo, its kind: creation, member, join, resync; its epoch; its `seq` once acknowledged; when it was first sent), `failed_epoch`, `resyncs` (the dates of resyncs caused by `OutOfSync`), `report` (to send, sent, retry at, done; how many sent), `leaf_updated_at`, `read_only`. Each transition is written in the transaction of the MLS operation that causes it. The table is a pure function (`sync::state`), tested row by row.
+
+**Global transitions**, before any other: `RecreateConversation`, `GROUP_RECREATION_REQUIRED` or `needs_recreation: true` → `NeedsRecreation` (the pending commit abandoned, the outbox kept); an alarm (`MlsError::is_alarm`) → `Broken(Alarm)`; `read_only` changing is a flag only, which blocks the outbox and joins, never reading.
+
+| State | Trigger | Next |
+|---|---|---|
+| `NoGroup` (epoch null) | the device that reserved the conversation, at once; or a pass of `Connected`, the epoch still null 10 minutes after `created_at` | KeyPackages claimed, first commit kept → `Creating` |
+| | a Welcome of the current generation (review of v2, d) | joined → `Joined` |
+| | the list shows a group, `joined: true` | → `AwaitingWelcome` |
+| | the list shows a group, `joined: false` | → `Outside` |
+| `Creating` | `CommitAck` (original or replayed) | merged at once, `cursor` = the acknowledgement's number → `Joined`, update due |
+| | `STALE_EPOCH` (another device's creation, which idempotency proves real) | local group deleted → `AwaitingWelcome` or `Outside` as the list says |
+| | a Welcome of the current generation (review of v2, d) | kept in the inbox until the creation's answer: on `STALE_EPOCH`, local group deleted and joined by it → `Joined` |
+| | `INVALID_COMMIT` (review of v2, a) | local group deleted, the claimed KeyPackages dropped → `NoGroup`, one new creation with new packages; a second refusal → `Broken(CreationRefused)` |
+| | `NOT_FRIENDS`, `BLOCKED` | local group deleted → `NoGroup` (read-only) |
+| | transient, `NotSent` | the same bytes again (pacing, backoff) |
+| `AwaitingWelcome` | a Welcome of this generation in the inbox, joined | `cursor` = its `joined_seq`, in the join's transaction → `Joined`, update due; KeyPackage upkeep if the last resort served |
+| | the join fails, whatever the cause | → `Resyncing` (not counted) |
+| | the barrier passed without a Welcome; entered while connected, the state sends its own barrier (review of v2, e) | → `Resyncing` (not counted) |
+| `Joined` | number `n = cursor + 1`, an application message of the local epoch | decrypted and written; one that cannot be decrypted is written as "unreadable message" with its number, and the batch goes on |
+| | `n`, an application message of another epoch than the local one (review of v2, b) | `OutOfSync` (the server only sequences messages of the current epoch) → `Resyncing` (counted) |
+| | `n`, the device's own application message | matched to its outbox entry by its number, or by its ciphertext if the acknowledgement was lost |
+| | `n`, another device's commit | processed |
+| | `n = pending_commit.seq` | the pending commit merged, in the transaction that moves `cursor` to `n` |
+| | `n`, the device's own commit, the hash of `pending_commit` (acknowledgement lost) | merged there, in the transaction that moves `cursor` to `n`; the pending commit settled, not sent again |
+| | `n`, the device's own commit, another hash | `OutOfSync` → `Resyncing` (counted) |
+| | `n`, another device's commit for the pending commit's epoch | the pending commit abandoned at once, rebuilt in the same step once the sequence is read up to the server's epoch (review of v2, c), without waiting for the server's refusal |
+| | `n`, the server's `Remove` of another leaf | kept; a pending commit planned after a random delay of 0 to 2 seconds |
+| | `n`, the server's `Remove` of this device | → `BeingRemoved(p = n)` |
+| | a commit that cannot be processed (`OutOfSync`) | what precedes committed → `Resyncing` (counted) |
+| | a gap: the first number received above `cursor + 1` | the gap written and shown → `Resyncing` (not counted) |
+| | after any successful resync (`OutOfSync`, a leaf without state, the barrier, a gap) | the numbers between the earlier cursor and the resync's commit written as a visible gap ("missed messages") |
+| | `NOT_A_MEMBER` | read up to the proposal (the server bounds it), then → `Joining` if the conversation is not read-only, else `Outside` |
+| | the pending commit refused, `STALE_EPOCH` | abandoned, the sequence read, rebuilt in the same step |
+| | the pending commit refused, `REMOVAL_PENDING` | the proposals read, rebuilt with them |
+| `Resyncing` (external commit, as the same device) | `CommitAck` | merged at once, `cursor` = the acknowledgement's number → `Joined` (a leaf from a commit: no update due) |
+| | `STALE_EPOCH`, `RATE_LIMITED` | a new GroupInfo, rebuilt; at most 3 tries per epoch, then a wait for a new epoch |
+| | `Expired`, `INVALID_COMMIT` | → `Unjoinable` |
+| | `NOT_FRIENDS`, `BLOCKED` | → `Outside` (read-only) |
+| | waiting for a new epoch (review of v2, minor): `JoinConversation`, the list with another epoch, or a Welcome of the current generation | tried again, or joined by the Welcome |
+| | a resync caused by `OutOfSync` beyond the bounds | → `Broken(ResyncBounds)` |
+| `Joining` (external commit, the device outside the tree) | as `Resyncing` | success → `Joined`; `Expired` or `INVALID_COMMIT` → `Unjoinable` |
+| `Outside` | the conversation not read-only, no failure at this epoch (`failed_epoch` differs) | → `Joining` by itself, at the engine's pace, never waiting for the user |
+| | a Welcome of the current generation | joined → `Joined` |
+| `BeingRemoved(p)` | read up to `p` | not read-only → `Joining`; else → `Outside`. Commits nothing; the outbox paused |
+| `Unjoinable` | the report (minor 8 or more): sent once; `RATE_LIMITED` → one more try after `retry_after_ms` | waits |
+| | `JoinConversation`, or the list at `joined: false` with an epoch changed since the failure | → `Joining` |
+| | a Welcome of the current generation | joined |
+| `NeedsRecreation` | | task 10c |
+| `Broken(cause)` | | tasks 10c and 11; the cause is kept |
+
+**The inbox.** Welcomes only, deduplicated by id. A Welcome of a generation already joined is acknowledged and dropped; during `Joining` or `Resyncing`, one of the same generation waits for the external commit's outcome; an older or unreadable one is dropped. A Welcome processed, dropped or stale is deleted, and the journal erased. At most 500: beyond, the oldest are dropped, and recovered by a resync. `AckWelcome` answered `NOT_FOUND` counts as done.
+
+**Invariants.**
+
+1. Order: `n = cursor + 1` is checked in the transaction, the cursor read again; one actor per conversation. A live `Sequenced` is processed at once if `n = cursor + 1`; `FetchMessages(after = cursor)` serves gaps and catching up. An acknowledgement whose number is beyond `cursor + 1` makes the actor fetch the sequence up to it (review of v2, minor), never waiting for its events.
+2. Only the device's own application messages are skipped; its commits follow the pending commit's rule.
+3. Durability: one batch is one transaction (MLS state, text, state, `cursor`), durable with `synchronous = FULL`. `AckMessages` does not wait for the checkpoint, and is grouped over one second or sent when idle. A message is sent once its ciphertext is kept, a commit once `pending_commit` is kept, `AckWelcome` once the inbox holds the Welcome. A join by Welcome writes `cursor = joined_seq` (gateway minor 9) in the join's transaction (review of v2, critical point).
+4. One pending commit per conversation, carrying both the pending removals and the leaf's update when due; the outbox pauses while it waits. A member's commit: at the acknowledgement only `pending_commit.seq = n` is written, and the merge happens when the cursor reaches `n − 1`. A creation and an external commit merge at the acknowledgement (nothing precedes them for this device). An unknown outcome (`TimedOut`, `Disconnected`, a crash) sends the same bytes again: the server gives the original acknowledgement or the real refusal (minor 9). A pending commit older than the announced retention (review of v2, minor) is never sent again: the server may have purged its record; it is abandoned, and the sequence read (found there, it is merged by the rule above; else the device resyncs, not counted).
+5. Connection: its state is read from `RequestError` and `is_connected()`, never from events. Each `Connected` opens a full pass, in this order: `GET /v1/conversations`, then a `Heartbeat` as barrier, then the inbox, the sequences, the pending commits and the outbox; even without a `Disconnected` before. `EventsMissed` opens the same pass for the sequences.
+6. Outbox: each message has a local id, a display order and a `client_message_id`; the three classes of decision 3. Nothing is sent again past the retention counted from the first send; the retention used is the smaller of the one announced at the first send, kept with the entry, and the current one (review of v2, minor). The outbox survives a removal and a new join: messages are encrypted again for the new group, except those past the retention. `PendingProposal` from OpenMLS (proposals waiting in the queue) pauses the outbox like a state refusal, until the pending commit that carries them is merged (review of v2, minor).
+7. The leaf's update is due at the first pass after a join by Welcome or a creation (`leaves::leaf_update_due`), in the single pending commit.
+8. A leaf without state: an external commit to resync at once; on `Expired` or `INVALID_COMMIT`, one `ReportUnjoinable` (minor 8 or more); on `RATE_LIMITED`, one more try after `retry_after_ms` (2 sends at most, kept); then a wait, never a loop.
+9. Before any external commit (`Resyncing`, `BeingRemoved` → `Joining`, `Outside`), the earlier local state of the group is deleted (`Group::delete`) in the transaction that builds and keeps the external commit (review of v2, f): `Group::join_by_external_commit` refuses with `MlsError::GroupExists` otherwise, since OpenMLS would write the new state over the earlier one and keep the earlier leaf's epoch keys.
+10. Local errors (review of v2, minor): an error of the store (`Failure::Local`: I/O, a full disk) is neither a refusal nor a counted failure, and never makes a conversation broken: the actor's step is dropped, its transaction rolled back, and tried again with backoff; the conversation shows the error.
+11. Lifecycle: the engine stops and waits for its task before the store closes, before "sign out and erase this device", and on `SessionEnded`.
+12. KeyPackages claimed then lost in a crash before the creation is kept are spent for nothing; accepted.
+
+**Progress when a connection brings more events than the queues hold.** The reader of events never does network work: it drains what is available and writes each batch in one transaction (Welcomes in the inbox, conversations to read marked). `AckWelcome` goes once written, with the lowest priority: what is acknowledged is not replayed, so each connection makes what it received permanent and the next replay is strictly smaller; the number of reconnections is bounded, a loop impossible. The barrier comes after every replayed Welcome. Test: an instance that replays 500 Welcomes: all written and acknowledged, a few reconnections at most, never a 4007.
+
+**Crash points.** Simulated with the `test-faults` feature (tests only, its absence from builds checked in CI): the engine stops right after the durable write, before the effect; the test restarts the client on the same store against the real server. At least one real kill (`kill -9` of a child process, the test binary itself in a client's role) at "a member's commit accepted, not merged".
+
+| Durable write | Effect cut | Expected after the restart |
+|---|---|---|
+| a batch processed (`cursor`) | `AckMessages` | read again from the server's acknowledgement, what is ≤ `cursor` skipped; no text twice |
+| a Welcome in the inbox | `AckWelcome` | replayed, deduplicated, acknowledged; one join |
+| a join by Welcome (`cursor = joined_seq`) | everything after it | no false gap, no resync; the update due, made once |
+| a ciphertext in the outbox | `SendMessage` | the same bytes and id; one message at the peer |
+| a message accepted | the acknowledgement's write | sent again; the original acknowledgement; matched; no duplicate |
+| a first commit (creation) | `SubmitCommit` | sent again; the original acknowledgement if accepted; never `already_created` for its own commit; one group |
+| a creation accepted | the local merge | sent again, the original acknowledgement, merged; no resync |
+| a member's commit (removals, update) | `SubmitCommit` | sent again; the original acknowledgement or the real refusal |
+| a member's commit accepted, its acknowledgement lost | `seq` and merge; at restart the sequence is read before the resend | its own commit found in the sequence, the same hash: merged at `n`, the pending commit settled, not sent again |
+| a member's commit accepted (`kill -9`) | `seq` and merge | the original acknowledgement; merged at `n − 1 → n`; the peer's message numbered `n − 1` read |
+| an external commit that joins | `SubmitCommit` | sent again; the original acknowledgement; one leaf; no report |
+| an external commit that resyncs, accepted | the merge | as above; the removal of the earlier leaf settled; no state of the earlier group left, the device encrypts |
+| a report "to send" | `ReportUnjoinable` | one send, and at most one more on `RATE_LIMITED` |
+
+**Commits.** 1: protocol, server and profile (below). 2: the store, version 5 (conversations, outbox, inbox, messages unreadable or matched to the outbox, the cause of `Broken`). 3: reading (actors, the transition table, the reader, the inbox and the barrier, pacing, ordered processing live too, gaps and unreadable messages, grouped acknowledgements, the passes of `Connected`, the lifecycle). 4: commits and sending. 5: joins. 6: the desktop client on the engine, the end-to-end and crash tests, the documentation. A review of `a19dd6d` to commit 3 comes before commits 4 to 6.
+
+#### Commit 1: protocol, server and profile
+
+- **Idempotent `SubmitCommit`** (gateway minor 9, migration 0018 `submitted_commits`): under the conversation's lock, after the check that the device may still act (a revoked device learns nothing, review of v2, minor), the server looks for (device, SHA-256 of the commit's bytes, through `tavern_crypto::token::hash`) before any check of generation or epoch, and gives the original `CommitAck`; the record is written in the commit's transaction, kept twice the retention, and purged every hour. Tests on PostgreSQL: each kind of commit sent again (a creation, a member's commit, an external commit that joins, one that resyncs) gets its original acknowledgement and is stored once; after the purge, `STALE_EPOCH`.
+- **`Ready.limits.message_retention_days`** (minor 9). Test: minor 9, retention 10.
+- **`WelcomeEvent.joined_seq`** (minor 9, migration 0019, review of v2, critical point): the number of the commit that added the device, written with the Welcome in the commit's transaction, the same when sent again at a connection; Welcomes stored before take it from `conversation_devices`, where that commit set it. Test: live and sent again, the number of the creation's acknowledgement; a device that reads after it gets the next message, decrypted, no gap.
+- **A resync settles the removal of the earlier leaf**: no `REMOVAL_PENDING` left, no removal asked for the new leaf, and the next member's commit accepted. Test on PostgreSQL.
+- **`MlsError::GroupExists`** (review of v2, f): `Group::join_by_external_commit` refuses while a local state of the group exists. Test (`client-core`): a device whose removal by the server was committed rejoins; over its earlier state, refused and nothing written; deleted in the same transaction, no row of the earlier state left (its queue, its earlier leaf's epoch keys), nothing of it in the file; it encrypts, and its next commit passes the server's checks and the peer's processing.
+- **The profile bound to the store** (ADR 0018, version 4). Tests: a path outside the data directory, plain or through `..`, refused; another profile and another instance refused; a data directory moved whole opens.
+- **RUSTSEC-2026-0620** (curve25519-dalek, the AVX-512 backend; decided 2026-12-02): 5.0.0 updated to 5.1.0; 4.1.3 (ed25519-dalek 2, opaque-ke 4, voprf 0.5, x25519-dalek 2), which has no fixed release, ignored in `deny.toml` on the grounds that its affected backend is never built. CI keeps these grounds true (`.github/scripts/curve25519-dalek-checks.sh`): it fails on a backend cfg, AVX-512 target features or a native target CPU in `.cargo`, the workflows, a Dockerfile, a manifest or the toolchain file, on a nightly toolchain outside the Miri job and the fuzzing workflow, and on a 5.x older than 5.1 in `Cargo.lock`. `docs/self-hosting.md` asks never to build that way. To remove with the stable opaque-ke 5 migration.
+
+Mutations, each made by hand and each failing a test, then undone: the record's lookup removed, or moved after the epoch check (the replays answered `already_created` or `STALE_EPOCH`); the record not written; `joined_seq` not sent again at a connection, or set to the creation's number minus one; the `GroupExists` check removed (and, with it, the earlier state not deleted: the earlier leaf's epoch keys left); a store path through `..` accepted; a moved directory refused; the scope not checked (another instance accepted); each setting of the CI check (a native target CPU, a backend cfg, AVX-512 features, a nightly toolchain file, nightly in another job, curve25519-dalek 5.0.0 in the lock file) and each of its witnesses.
+
 ### Corrections after the review of tasks 5 to 7 (2026-11-18)
 
 The review of `65130d7..c8b8401` found two important points and five minor ones, all corrected:

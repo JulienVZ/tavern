@@ -41,6 +41,8 @@ pub struct Counts {
     pub welcomes: u64,
     /// Idempotency records of sent messages.
     pub sent_messages: u64,
+    /// Expired records of accepted commits (`submitted_commits`).
+    pub submitted_commits: u64,
     /// KeyPackages.
     pub key_packages: u64,
     /// Rows of devices that left a group.
@@ -77,6 +79,10 @@ pub async fn purge(db: &PgPool) -> Result<Counts, sqlx::Error> {
         .execute(db)
         .await?
         .rows_affected();
+    let submitted_commits = sqlx::query("DELETE FROM submitted_commits WHERE expires_at <= now()")
+        .execute(db)
+        .await?
+        .rows_affected();
     let key_packages = sqlx::query("DELETE FROM key_packages WHERE expires_at <= now()")
         .execute(db)
         .await?
@@ -98,6 +104,7 @@ pub async fn purge(db: &PgPool) -> Result<Counts, sqlx::Error> {
         messages,
         welcomes,
         sent_messages,
+        submitted_commits,
         key_packages,
         departed_devices,
     })
@@ -110,6 +117,7 @@ pub async fn run_once(state: &AppState) {
             messages = counts.messages,
             welcomes = counts.welcomes,
             sent_messages = counts.sent_messages,
+            submitted_commits = counts.submitted_commits,
             key_packages = counts.key_packages,
             departed_devices = counts.departed_devices,
             "purge done"

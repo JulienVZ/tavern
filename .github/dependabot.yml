@@ -15,7 +15,9 @@ updates:
       # The next generation of RustCrypto (digest 0.11, rand 0.10) does not
       # build with opaque-ke 4, whose primitives ours are aligned on (ADR
       # 0011). Remove these entries once a stable opaque-ke 5 is out, and
-      # migrate them all at once, with an ADR.
+      # migrate them all at once, with an ADR. That migration also removes
+      # curve25519-dalek 4.1.3, and with it the RUSTSEC-2026-0620 entry of
+      # deny.toml.
       #
       # These are the semver-major updates in Cargo's sense. Dependabot
       # calls 0.5 -> 0.6 a minor update, so `update-types:

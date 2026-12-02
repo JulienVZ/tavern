@@ -217,6 +217,9 @@ message Limits {
   uint32 max_application_message_bytes = 2;
   uint64 max_upload_bytes = 3;
   uint32 heartbeat_interval_ms = 4;
+  // TAVERN_MESSAGE_RETENTION_DAYS: the client never resends a message, nor
+  // a commit, older than this. Since minor 9.
+  uint32 message_retention_days = 5;
 }
 
 message Heartbeat {}
@@ -323,7 +326,9 @@ message SendMessageAck {
 // An MLS commit (PublicMessage). Accepted only if `epoch` is the group's
 // current epoch; exactly one commit is accepted per epoch. With epoch 0 and
 // a generation the conversation does not have yet: the group's first commit
-// (its creation, or its recreation, since minor 7).
+// (its creation, or its recreation, since minor 7). Idempotent since minor
+// 9: the same bytes sent again by the same device get the original
+// CommitAck.
 message SubmitCommit {
   bytes conversation_id = 1;
   uint64 epoch = 2;
@@ -384,6 +389,7 @@ message WelcomeEvent {
   bytes welcome_id = 1;
   bytes conversation_id = 2;
   bytes mls_welcome = 3;
+  uint64 joined_seq = 4;      // since minor 9: the commit that added this device
 }
 
 // To the connected devices of the conversation's members. Since minor 4.
@@ -428,6 +434,10 @@ Delivery rules (implemented in tasks 8, 9 and 9b of M2, gateway minors 5, 6 and 
 - A commit is validated against the public group state: it is the submitting device's own, its signature is valid, the clients' policy holds (proposals allowed for the sender, no group context change, new leaves active devices of participants with valid device certificates and the very key and certificate each device enrolled with), and the GroupInfo submitted with it is the new epoch's (same group context and confirmation tag, with the ratchet tree and `ExternalPub`), signed by the committer. A member's commit that leaves out a pending removal is refused with `REMOVAL_PENDING`; after an external commit, which cannot carry them, the server appends its removals again for the new epoch. The epoch update is atomic ([ADR 0019](adr/0019-mls-direct-messages.md), sections 5, 6 and 14).
 - External proposals issued by the server are always `Remove`. Clients reject any other type from an external sender.
 - `SendMessage` is idempotent on (`device`, `client_message_id`): a retry returns the original acknowledgement, and a message already accepted is never stored or delivered twice, even re-encrypted. The idempotency record outlives the message, for twice the retention period; a client never resends a message older than the retention period.
+- `SubmitCommit` is idempotent too (minor 9, ADR 0019, task 10b): the same commit bytes sent again by the same device get the original `CommitAck`, whatever the commit (a creation, a recreation, a member's commit, an external commit that joins or resyncs), so that a device whose answer was lost (`TimedOut`, a closed connection, a crash after the commit was written locally) sends the same bytes again and learns that its commit won, instead of `already_created` or `STALE_EPOCH`. Under the conversation's lock the server checks, in this order: that the device may still act (`UNAUTHENTICATED`, so that a revoked device learns nothing more), then the record, keyed by the device and the SHA-256 of the bytes, before any check of generation, epoch, membership or friendship; a record of another conversation is ignored. The record is written in the commit's transaction and kept for twice the retention, as `SendMessage`'s; once it is purged, the same bytes are judged as any commit (`STALE_EPOCH`). A client never sends again a commit older than the retention period: past it, it abandons the commit and reads the sequence.
+- `Ready.limits.message_retention_days` (minor 9) announces the retention, which bounds the client's resends.
+- The client's sync engine (task 10b) commits and sends only to an instance of minor 9 or more: with an older one, its conversations are read-only and shown as "instance too old", with no degraded mode (decided 2026-12-01; no M2 instance was published before minor 9). `ReportUnjoinable` still needs minor 8.
+- `WelcomeEvent.joined_seq` (minor 9) is the sequence number of the commit that added the device, the same live and when the Welcome is sent again at a connection. The device writes it as its cursor in the transaction that joins, and reads the sequence after it: no gap is reported for the numbers before it, and no resync follows a join by Welcome. It is also the device's cursor on the server (its `acked_seq` starts there).
 - A leaf still as its KeyPackage made it, never updated, is removed by the server's `Remove` 7 days before its lifetime ends, by the path of every removal (checked at start-up, then every hour): once that lifetime is over, OpenMLS refuses to join the group. The device removed, if active, is told `JoinConversation` and rejoins by external commit.
 - **A dead group** (minor 8, decided 2026-11-28): when every leaf of a group is being removed, no member can commit, and the server declares the group dead: with each removal, at each sweep, and on `ReportUnjoinable` (a device with no usable state for the group, whose resync by external commit failed: a Welcome never processed, a store reset, a leaf that outlived its KeyPackage; if it is a leaf of the group, the server asks to remove that leaf, its own and never another, then asks for the removals due in that conversation, then checks; one report accepted per device and conversation in any hour, the others `RATE_LIMITED` with no effect). Only the recreation of its group is then accepted, at the next generation, without the hourly limit; everything else is `GROUP_RECREATION_REQUIRED`. The active devices of both users are told `RecreateConversation`; `GET /v1/conversations` says `needs_recreation: true` (also after a restore). The first recreation wins; the others get `STALE_EPOCH`.
 - The server deletes a stored message once every device it was for has acknowledged it (every device of the group that reads the sequence at its number, the sender and revoked devices excepted), or after the retention limit (`TAVERN_MESSAGE_RETENTION_DAYS`, default and maximum 30 days), whichever comes first. A welcome is deleted when acknowledged or expired; an idempotency record and a KeyPackage when expired. This purge runs at start-up, then every hour.

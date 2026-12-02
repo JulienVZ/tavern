@@ -600,7 +600,7 @@ mod tests {
                     device_id: device,
                 },
                 NOW_MS,
-                crate::local::test_lock(),
+                crate::local::test_scope(),
             )
             .unwrap();
             Self {
@@ -623,7 +623,7 @@ mod tests {
                 &Secret::from_slice(&[3; 32]).unwrap(),
                 self.binding,
                 NOW_MS,
-                crate::local::test_lock(),
+                crate::local::test_scope(),
             )
             .unwrap();
         }

@@ -80,7 +80,23 @@ const V3_KEY_PACKAGE_UPLOADS: &str = "
     ) STRICT;
 ";
 
-pub(super) const MIGRATIONS: &[&str] = &[V1_STORE_INFO, V2_MLS, V3_KEY_PACKAGE_UPLOADS];
+const V4_STORE_SCOPE: &str = "
+    -- The identity of the profile the store belongs to: the profile's name
+    -- (NULL for the default one) and the instance; with the account and the
+    -- device above. Recorded at the first opening, checked at every one
+    -- after (ADR 0018). No path: the store may move with its profile.
+    ALTER TABLE store_info ADD COLUMN scope_recorded INTEGER NOT NULL DEFAULT 0
+        CHECK (scope_recorded IN (0, 1));
+    ALTER TABLE store_info ADD COLUMN profile TEXT;
+    ALTER TABLE store_info ADD COLUMN instance TEXT;
+";
+
+pub(super) const MIGRATIONS: &[&str] = &[
+    V1_STORE_INFO,
+    V2_MLS,
+    V3_KEY_PACKAGE_UPLOADS,
+    V4_STORE_SCOPE,
+];
 
 /// The schema version this client writes.
 pub const LATEST_VERSION: u32 = MIGRATIONS.len() as u32;

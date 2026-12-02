@@ -99,7 +99,7 @@ impl Device {
                 &Secret::from_slice(&[7; 32]).unwrap(),
                 binding,
                 NOW_MS,
-                super::test_lock(),
+                super::test_scope(),
             )
         } else {
             LocalStore::open_unencrypted(&path, binding, NOW_MS)
@@ -177,7 +177,7 @@ impl Device {
                 device_id: self.device_id,
             },
             NOW_MS,
-            super::test_lock(),
+            super::test_scope(),
         )
         .unwrap();
     }
@@ -766,7 +766,7 @@ async fn the_mls_state_of_the_first_release_still_reads() {
             device_id: Uuid::from_u128(0x0000_0000_0000_7000_8000_0000_0000_0d01),
         },
         NOW_MS,
-        super::test_lock(),
+        super::test_scope(),
     )
     .unwrap();
     let text = store
@@ -809,7 +809,7 @@ async fn write_the_mls_state_of_the_first_release() {
             device_id: bob1.device_id,
         },
         NOW_MS,
-        super::test_lock(),
+        super::test_scope(),
     )
     .unwrap();
     let bob1 = Device {
@@ -1012,6 +1012,235 @@ async fn a_deleted_group_leaves_nothing_behind() {
             .await
             .unwrap()
     );
+}
+
+/// The rows of a device's MLS state that belong to a group, as (label,
+/// key, value).
+async fn group_rows(device: &Device) -> Vec<(String, Vec<u8>, Vec<u8>)> {
+    device
+        .store
+        .run(|connection| {
+            let mut statement = connection
+                .prepare("SELECT label, key, value FROM mls_state ORDER BY label, key")
+                .map_err(|error| super::database(&error))?;
+            let rows = statement
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+                .map_err(|error| super::database(&error))?
+                .collect::<Result<Vec<(String, Vec<u8>, Vec<u8>)>, _>>()
+                .map_err(|error| super::database(&error))?;
+            Ok(rows)
+        })
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|(label, _, _)| GROUP_LABELS.contains(&label.as_str()))
+        .collect()
+}
+
+/// Review of the plan of task 10b, point f: a device the server removed
+/// (`BeingRemoved`, its own `Remove` in its queue of proposals, the removal
+/// committed by Alice before it read it) rejoins by external commit. Over
+/// its earlier state that is refused (`GroupExists`), and nothing is
+/// written; deleting that state in the transaction that builds and keeps
+/// the external commit leaves no row of it (its queue, its earlier leaf,
+/// its epoch's keys) and nothing of it in the file. The device then
+/// encrypts, and its next commit is accepted by the server's checks and
+/// processed by the other member.
+#[tokio::test]
+async fn a_device_rejoins_without_its_earlier_state() {
+    use tavern_crypto::mls::{MlsError, PublicState, ServerSigner};
+    fn accept(
+        state: &mut PublicState,
+        dm: &Dm,
+        from: &Device,
+        commit: &tavern_crypto::mls::Commit,
+        server: &ExternalSenderKey,
+    ) -> usize {
+        let validated = state
+            .validate_commit(
+                &commit.commit,
+                &commit.group_info,
+                from.leaf(),
+                &expected(dm),
+                &dm.keys,
+            )
+            .unwrap();
+        state
+            .merge(validated, &ServerSigner::new(server))
+            .unwrap()
+            .reissued
+            .len()
+    }
+    let (alice, bob) = (Account::new(1), Account::new(2));
+    let mut dm = Dm::new(&alice, &bob);
+    let server = ExternalSenderKey::generate();
+    dm.external_sender = server.public_bytes();
+    let alice1 = Device::new(&alice, 1, false);
+    let bob1 = Device::new(&bob, 1, false);
+    let added = vec![bob1.claimed(&dm.keys).await];
+    let for_create = dm.clone();
+    let creation = alice1
+        .mls(move |provider, signer, _, credential| {
+            let (mut group, commit) = Group::create(
+                provider,
+                signer,
+                credential,
+                &expected(&for_create),
+                &for_create.external_sender,
+                &added,
+                &for_create.keys,
+            )?;
+            group.merge_pending_commit(provider)?;
+            Ok(commit)
+        })
+        .await
+        .unwrap();
+    join(&bob1, &dm, creation.welcome.clone().unwrap()).await;
+    let (mut state, _) = PublicState::create(
+        &creation.group_info,
+        &expected(&dm),
+        alice1.leaf(),
+        &dm.keys,
+        &dm.external_sender,
+    )
+    .unwrap();
+
+    // The server removes Bob's device; both read the proposal, and Alice
+    // commits it.
+    let leaf = state.leaf_of(bob1.leaf()).unwrap();
+    let proposal = state
+        .remove(leaf, &ServerSigner::new(&server))
+        .unwrap()
+        .expect("a new removal");
+    for device in [&alice1, &bob1] {
+        assert!(matches!(
+            process(device, &dm, proposal.clone()).await.unwrap(),
+            Incoming::Proposal
+        ));
+    }
+    assert!(queued(&bob1).await > 0, "its own removal is queued");
+    let keys = dm.keys.clone();
+    let removal = alice1
+        .mls(move |provider, signer, _, _| {
+            let mut group = load(provider)?;
+            let commit = group
+                .commit_pending_proposals(provider, signer, &keys)?
+                .expect("the removal to commit");
+            group.merge_pending_commit(provider)?;
+            Ok(commit)
+        })
+        .await
+        .unwrap();
+    assert_eq!(accept(&mut state, &dm, &alice1, &removal, &server), 0);
+
+    // Over the earlier state, the external commit is refused, and nothing
+    // is written.
+    let earlier = group_rows(&bob1).await;
+    assert!(!earlier.is_empty());
+    let rows = mls_rows(&bob1).await;
+    let (info, for_join) = (state.group_info().to_vec(), dm.clone());
+    let refused = bob1
+        .mls(move |provider, signer, _, credential| {
+            match Group::join_by_external_commit(
+                provider,
+                signer,
+                credential,
+                &info,
+                &expected(&for_join),
+                &for_join.keys,
+                &for_join.external_sender,
+            ) {
+                Err(MlsError::GroupExists) => Ok(true),
+                Err(other) => Err(other.into()),
+                Ok(_) => Ok(false),
+            }
+        })
+        .await
+        .unwrap();
+    assert!(refused, "an external commit over the earlier state");
+    assert_eq!(mls_rows(&bob1).await, rows);
+
+    // Deleted in the transaction that builds and keeps the external commit.
+    let joined = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let kept = std::sync::Arc::clone(&joined);
+    let (info, for_join, joiner) = (state.group_info().to_vec(), dm.clone(), &bob1);
+    erased_after(
+        &bob1,
+        "the earlier state of a rejoining device",
+        || async move {
+            let commit = joiner
+                .mls(move |provider, signer, _, credential| {
+                    load(provider)?.delete(provider)?;
+                    let (group, commit, _) = Group::join_by_external_commit(
+                        provider,
+                        signer,
+                        credential,
+                        &info,
+                        &expected(&for_join),
+                        &for_join.keys,
+                        &for_join.external_sender,
+                    )?;
+                    drop(group);
+                    Ok(commit)
+                })
+                .await
+                .unwrap();
+            *kept.lock().unwrap() = Some(commit);
+        },
+    )
+    .await;
+    let rejoin = joined.lock().unwrap().take().unwrap();
+    // Before the server's answer (the external commit pending), and after.
+    for moment in ["pending", "merged"] {
+        let now = group_rows(&bob1).await;
+        let left: Vec<_> = earlier
+            .iter()
+            // Values the new state writes the same: the configuration, the
+            // group's state (operational, or a pending commit), the index of
+            // its leaf (the earlier one, freed).
+            .filter(|(label, _, _)| {
+                !["MlsGroupJoinConfig", "GroupState", "OwnLeafNodeIndex"].contains(&label.as_str())
+            })
+            .filter(|row| now.contains(row))
+            .map(|(label, _, _)| label.as_str())
+            .collect();
+        assert!(
+            left.is_empty(),
+            "{moment}: rows of the earlier state left: {left:?}"
+        );
+        assert_eq!(
+            queued(&bob1).await,
+            0,
+            "{moment}: no proposal of the earlier state"
+        );
+        if moment == "pending" {
+            bob1.mls(|provider, _, _, _| Ok(load(provider)?.merge_pending_commit(provider)?))
+                .await
+                .unwrap();
+        }
+    }
+
+    // The server accepts it (the removal of the earlier leaf was already
+    // committed: nothing to sign again), and Alice processes it.
+    assert_eq!(accept(&mut state, &dm, &bob1, &rejoin, &server), 0);
+    assert!(matches!(
+        process(&alice1, &dm, rejoin.commit).await.unwrap(),
+        Incoming::Commit { .. }
+    ));
+
+    // Bob encrypts, and his next commit is accepted.
+    let message = encrypt(&bob1, b"back again").await;
+    assert_eq!(
+        text_of(process(&alice1, &dm, message).await.unwrap()),
+        b"back again"
+    );
+    let update = self_update(&bob1, &dm).await;
+    assert_eq!(accept(&mut state, &dm, &bob1, &update, &server), 0);
+    assert!(matches!(
+        process(&alice1, &dm, update.commit).await.unwrap(),
+        Incoming::Commit { .. }
+    ));
+    assert_eq!(epoch(&alice1).await, epoch(&bob1).await);
 }
 
 /// Point 1 of the check of the review of task 10a: a leaf made from a
