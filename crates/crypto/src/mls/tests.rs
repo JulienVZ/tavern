@@ -4593,3 +4593,42 @@ fn no_message_while_the_server_s_removals_wait() {
     group.merge_pending_commit(provider).unwrap();
     assert!(group.encrypt(provider, &signer, b"hello").is_ok());
 }
+
+/// The group a Welcome is for is read before anything is verified, so that
+/// the device decides whether to process it at all (ADR 0019, task 10b,
+/// review of a19dd6d..a8b802d, 5); reading it spends a one-time package's
+/// key, which the caller's rolled-back transaction keeps.
+#[test]
+fn the_group_of_a_welcome_is_read_before_it_is_processed() {
+    let alice = Account::new(1);
+    let bob = Account::new(2);
+    let server = ExternalSenderKey::generate();
+    let pins = Pins::of(&[&alice, &bob]);
+    let joiner = bob.device(0xb1);
+    let creator = alice.device(0xa1);
+    let (_, commit) = Group::create(
+        &creator.provider,
+        &creator.signer(),
+        creator.credential(),
+        &expected(),
+        &server.public_bytes(),
+        &[joiner.claimed(&pins)],
+        &pins,
+    )
+    .unwrap();
+    let welcome = commit.welcome.unwrap();
+    assert_eq!(
+        Group::welcome_identity(&joiner.provider, &welcome).unwrap(),
+        expected().identity
+    );
+    assert!(matches!(
+        Group::welcome_identity(&joiner.provider, b"not a welcome"),
+        Err(MlsError::Malformed)
+    ));
+    // A stranger's device holds no package it is for.
+    let stranger = bob.device(0xb2);
+    assert!(matches!(
+        Group::welcome_identity(&stranger.provider, &welcome),
+        Err(MlsError::UnexpectedGroup)
+    ));
+}

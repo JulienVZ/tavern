@@ -144,9 +144,14 @@ impl Device {
 
     /// A KeyPackage of this device, claimed by a device that trusts `keys`.
     pub(crate) async fn claimed(&self, keys: &Keys) -> ClaimedKeyPackage {
+        self.claimed_as(keys, false).await
+    }
+
+    /// The same, its last-resort one if `last_resort`.
+    pub(crate) async fn claimed_as(&self, keys: &Keys, last_resort: bool) -> ClaimedKeyPackage {
         let bytes = self
-            .mls(|provider, signer, credential| {
-                let package = key_package::build(provider, signer, credential, false)?;
+            .mls(move |provider, signer, credential| {
+                let package = key_package::build(provider, signer, credential, last_resort)?;
                 Ok(key_package::to_bytes(&package)?)
             })
             .await
@@ -330,6 +335,62 @@ impl Dm {
         message
     }
 
+    /// Bob creates the group of another conversation with Alice's device:
+    /// the Welcome for her (the creation is its number 1).
+    pub(crate) async fn welcome_from_bob(&self, conversation: Uuid) -> Vec<u8> {
+        self.welcome_from_bob_at(conversation, 0, false).await
+    }
+
+    /// The same, at `generation`, with Alice's last-resort KeyPackage if
+    /// `last_resort`.
+    pub(crate) async fn welcome_from_bob_at(
+        &self,
+        conversation: Uuid,
+        generation: u32,
+        last_resort: bool,
+    ) -> Vec<u8> {
+        let claimed = vec![self.alice.claimed_as(&self.keys, last_resort).await];
+        let (participants, keys, sender) = (
+            self.participants.clone(),
+            self.keys.clone(),
+            self.external_sender,
+        );
+        self.bob
+            .mls(move |provider, signer, credential| {
+                let expected = ExpectedGroup {
+                    identity: GroupIdentity {
+                        conversation_id: *conversation.as_bytes(),
+                        generation,
+                    },
+                    participants: &participants,
+                };
+                let (mut group, commit) = Group::create(
+                    provider, signer, credential, &expected, &sender, &claimed, &keys,
+                )?;
+                group.merge_pending_commit(provider)?;
+                Ok(commit.welcome.unwrap())
+            })
+            .await
+            .unwrap()
+    }
+
+    /// Another conversation of theirs, as the list shows it to Alice: its
+    /// group at generation 0, epoch 1, Alice's device in it.
+    pub(crate) async fn listed_other(&self, conversation: Uuid) -> rest::Conversation {
+        let mut listed = self.listed().await;
+        listed.conversation_id = conversation;
+        (listed.generation, listed.epoch, listed.last_seq) = (Some(0), Some(1), 1);
+        listed
+    }
+
+    /// The GroupInfo of the creation's epoch (1), as the instance serves it.
+    pub(crate) fn creation_group_info(&self) -> proto::GroupInfo {
+        proto::GroupInfo {
+            epoch: 1,
+            mls_group_info: self.group_info.clone(),
+        }
+    }
+
     /// Bob processes `bytes` of the conversation's sequence.
     pub(crate) async fn bob_reads(&self, bytes: &[u8]) -> tavern_crypto::mls::Incoming {
         let (keys, bytes) = (self.keys.clone(), bytes.to_vec());
@@ -492,6 +553,12 @@ pub(crate) struct FakeInstance {
     pub(crate) lose_ack: AtomicBool,
     /// Each commit accepted, by its hash: sent again, its acknowledgement.
     pub(crate) acks: Mutex<HashMap<[u8; 32], proto::CommitAck>>,
+    /// How many times the engine asked for the upkeep of KeyPackages.
+    pub(crate) upkeeps: AtomicUsize,
+    /// The GroupInfo it serves (`FetchGroupInfo`), with its epoch.
+    pub(crate) group_info: Mutex<Option<proto::GroupInfo>>,
+    /// Answers to `ReportUnjoinable` before the default (`Ack`), in turn.
+    pub(crate) reports: Mutex<std::collections::VecDeque<Result<ServerPayload, RequestError>>>,
 }
 
 impl FakeInstance {
@@ -528,7 +595,9 @@ impl FakeInstance {
             message.seq = sequence
                 .iter()
                 .filter(|kept| kept.conversation_id == conversation)
-                .count() as u64
+                .map(|kept| kept.seq)
+                .max()
+                .unwrap_or(0)
                 + 1;
             sequence.push(message);
         }
@@ -548,7 +617,9 @@ impl FakeInstance {
             seq: sequence
                 .iter()
                 .filter(|kept| kept.conversation_id == conversation)
-                .count() as u64
+                .map(|kept| kept.seq)
+                .max()
+                .unwrap_or(0)
                 + 1,
             epoch,
             kind: kind as i32,
@@ -683,6 +754,20 @@ impl Instance for FakeInstance {
                     server_time_ms: NOW_MS,
                 }))
             }
+            ClientPayload::FetchGroupInfo(_) => match self.group_info.lock().unwrap().clone() {
+                Some(group_info) => Ok(ServerPayload::GroupInfo(group_info)),
+                None => Err(RequestError::Refused {
+                    code: proto::ErrorCode::NotFound,
+                    retry_after_ms: 0,
+                    current_epoch: 0,
+                }),
+            },
+            ClientPayload::ReportUnjoinable(_) => self
+                .reports
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(Ok(ServerPayload::Ack(proto::Ack {}))),
             _ => Err(RequestError::Unexpected),
         }
     }
@@ -703,6 +788,10 @@ impl Instance for FakeInstance {
             Some(turns) if !turns.is_empty() => turns.remove(0),
             _ => Vec::new(),
         })
+    }
+
+    fn upkeep_key_packages(&self) {
+        self.upkeeps.fetch_add(1, Ordering::AcqRel);
     }
 
     fn replay(&self) {

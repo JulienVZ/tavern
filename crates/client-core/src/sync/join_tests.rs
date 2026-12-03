@@ -1,0 +1,410 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Joins (ADR 0019, task 10b, commit 5), against a fake instance: by
+//! Welcome (the group read before anything is deleted, dropped untouched or
+//! joined in one transaction rolled back whole), by external commit (the
+//! earlier state deleted with it), the gap a resync writes, the tries of an
+//! epoch, and the report of an unjoinable conversation.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "tests panic on failure"
+)]
+
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use tavern_crypto::mls::Group;
+use tavern_crypto::mls::group_id::GroupIdentity;
+use tavern_protocol::gateway::v1 as proto;
+use tavern_protocol::gateway::v1::client_frame::Payload as ClientPayload;
+use uuid::Uuid;
+
+use super::engine_tests::{Running, connected, kept_conversation, start, stop, until};
+use super::testing::{CONVERSATION, Dm, FakeInstance, NOW_MS};
+use super::*;
+use crate::local::sync::{self as kept, Conversation, State};
+
+/// Another conversation, whose group Bob creates with Alice's device.
+const OTHER: Uuid = Uuid::from_u128(0x0f);
+
+fn welcome_event(conversation: Uuid, welcome: Vec<u8>, joined_seq: u64) -> GatewayEvent {
+    GatewayEvent::Welcome(proto::WelcomeEvent {
+        welcome_id: Uuid::new_v4().as_bytes().to_vec(),
+        conversation_id: conversation.as_bytes().to_vec(),
+        mls_welcome: welcome,
+        joined_seq,
+    })
+}
+
+async fn kept_other(dm: &Dm, id: Uuid) -> Option<Conversation> {
+    dm.alice
+        .store
+        .transaction(move |transaction| kept::conversation(transaction, id))
+        .await
+        .unwrap()
+}
+
+async fn put(dm: &Dm, conversation: Conversation) {
+    dm.alice
+        .store
+        .transaction(move |transaction| kept::put_conversation(transaction, &conversation, NOW_MS))
+        .await
+        .unwrap();
+}
+
+/// Alice's KeyPackages, private parts included, as her store keeps them.
+async fn key_packages(dm: &Dm) -> i64 {
+    dm.alice
+        .store
+        .transaction(|transaction| {
+            transaction
+                .query_row("SELECT count(*) FROM mls_state", [], |row| row.get(0))
+                .map_err(|error| LocalStoreError::Database(error.to_string()))
+        })
+        .await
+        .unwrap()
+}
+
+async fn has_group(dm: &Dm, id: Uuid, generation: u32) -> bool {
+    dm.alice
+        .mls(move |provider, _, _| {
+            Ok(Group::load(
+                provider,
+                GroupIdentity {
+                    conversation_id: *id.as_bytes(),
+                    generation,
+                },
+            )?
+            .is_some())
+        })
+        .await
+        .unwrap()
+}
+
+/// The engine started, connected, the instance taking commits.
+async fn running(
+    dm: &Dm,
+    listed: Vec<tavern_protocol::rest::Conversation>,
+) -> (Running, Arc<FakeInstance>) {
+    let instance = FakeInstance::of(dm);
+    instance.takes_commits.store(true, Ordering::Release);
+    *instance.conversations.lock().unwrap() = listed;
+    let running = start(dm, &instance);
+    running.gateway.send(connected(9)).await.unwrap();
+    (running, instance)
+}
+
+fn submitted(instance: &FakeInstance) -> Vec<proto::SubmitCommit> {
+    instance.submitted.lock().unwrap().clone()
+}
+
+/// A Welcome is joined: its cursor is its `joined_seq`, in the join's
+/// transaction (review of v2, critical point), and the leaf, its
+/// KeyPackage's, is updated at once (invariant 7). The last-resort
+/// KeyPackage it used calls for the upkeep of KeyPackages.
+#[tokio::test(start_paused = true)]
+async fn a_welcome_is_joined_and_its_leaf_updated() {
+    let dm = Dm::new().await;
+    let welcome = dm.welcome_from_bob_at(OTHER, 0, true).await;
+    let (running, instance) = running(&dm, vec![dm.listed_other(OTHER).await]).await;
+    // Bob's creation, number 1 of that conversation.
+    instance.sequenced(
+        OTHER.as_bytes(),
+        0,
+        proto::MessageKind::Commit,
+        b"the creation",
+    );
+    running
+        .gateway
+        .send(welcome_event(OTHER, welcome, 1))
+        .await
+        .unwrap();
+    until("joined, its leaf updated", || async {
+        kept_other(&dm, OTHER)
+            .await
+            .is_some_and(|other| other.state == State::Joined && other.cursor == 2)
+    })
+    .await;
+    let update = submitted(&instance);
+    assert_eq!(update.len(), 1);
+    assert_eq!((update[0].epoch, update[0].external), (1, false));
+    assert_eq!(instance.upkeeps.load(Ordering::Acquire), 1);
+    let waiting = dm
+        .alice
+        .store
+        .transaction(|transaction| kept::waiting_welcomes(transaction))
+        .await
+        .unwrap();
+    assert!(waiting.is_empty(), "the Welcome settled");
+    stop(running.engine).await;
+}
+
+/// Review of a19dd6d..a8b802d, 5 (b) and (c): a Welcome of a later
+/// generation than the list shows yet is joined over the earlier group,
+/// deleted in the join's transaction; then a Welcome of an older
+/// generation, which could be joined, is dropped, the storage untouched
+/// (its KeyPackage's key still there, no group of that generation).
+#[tokio::test(start_paused = true)]
+async fn generations_decide_which_welcome_is_joined() {
+    let dm = Dm::new().await;
+    super::engine_tests::joined(&dm).await;
+    let later = dm.welcome_from_bob_at(OTHER, 1, false).await;
+    let older = dm.welcome_from_bob_at(OTHER, 0, false).await;
+    let mut joined = Conversation::new(OTHER, State::Joined, NOW_MS);
+    joined.cursor = 1;
+    put(&dm, joined).await;
+    // Alice holds a group of generation 0 for it.
+    let (participants, keys, sender) =
+        (dm.participants.clone(), dm.keys.clone(), dm.external_sender);
+    dm.alice
+        .mls(move |provider, signer, credential| {
+            let expected = tavern_crypto::mls::ExpectedGroup {
+                identity: GroupIdentity {
+                    conversation_id: *OTHER.as_bytes(),
+                    generation: 0,
+                },
+                participants: &participants,
+            };
+            let (mut group, _) =
+                Group::create(provider, signer, credential, &expected, &sender, &[], &keys)?;
+            group.merge_pending_commit(provider)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    // The list still shows generation 0.
+    let (running, _instance) = running(&dm, vec![dm.listed_other(OTHER).await]).await;
+    running
+        .gateway
+        .send(welcome_event(OTHER, later, 7))
+        .await
+        .unwrap();
+    until("joined at generation 1", || async {
+        kept_other(&dm, OTHER)
+            .await
+            .is_some_and(|kept| kept.state == State::Joined && kept.generation == 1)
+    })
+    .await;
+    assert!(!has_group(&dm, OTHER, 0).await, "the earlier group deleted");
+    assert!(has_group(&dm, OTHER, 1).await);
+
+    let before = key_packages(&dm).await;
+    running
+        .gateway
+        .send(welcome_event(OTHER, older, 1))
+        .await
+        .unwrap();
+    until("dropped", || async {
+        dm.alice
+            .store
+            .transaction(|transaction| kept::waiting_welcomes(transaction))
+            .await
+            .unwrap()
+            .is_empty()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let after = kept_other(&dm, OTHER).await.unwrap();
+    assert_eq!((after.state, after.generation), (State::Joined, 1));
+    assert!(!has_group(&dm, OTHER, 0).await, "never joined");
+    assert_eq!(key_packages(&dm).await, before, "the storage untouched");
+    stop(running.engine).await;
+}
+
+/// Review of a19dd6d..a8b802d, 5 (c): a join refused is rolled back whole:
+/// nothing of it is kept, the KeyPackage's key included. Here the
+/// Welcome's group has a participant the list does not have: an alarm.
+#[tokio::test(start_paused = true)]
+async fn a_refused_join_is_rolled_back_whole() {
+    let dm = Dm::new().await;
+    let welcome = dm.welcome_from_bob(OTHER).await;
+    let mut listed = dm.listed_other(OTHER).await;
+    listed.members = vec![dm.alice.user_id, Uuid::from_u128(0x5eed)];
+    let (running, instance) = running(&dm, vec![listed]).await;
+    until("awaiting its Welcome", || async {
+        kept_other(&dm, OTHER).await.is_some()
+            && !instance
+                .sent(|payload| matches!(payload, ClientPayload::Heartbeat(_)))
+                .is_empty()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let before = key_packages(&dm).await;
+    running
+        .gateway
+        .send(welcome_event(OTHER, welcome, 1))
+        .await
+        .unwrap();
+    until("the alarm", || async {
+        kept_other(&dm, OTHER)
+            .await
+            .is_some_and(|kept| kept.state == State::Broken(kept::BrokenCause::Alarm))
+    })
+    .await;
+    assert_eq!(key_packages(&dm).await, before, "nothing of the join kept");
+    assert!(!has_group(&dm, OTHER, 0).await);
+    stop(running.engine).await;
+}
+
+/// `Outside` (its earlier group still in the store), told to join: an
+/// external commit, the earlier state deleted in its transaction (review of
+/// v2, f), accepted and merged, the cursor its number; the device encrypts.
+#[tokio::test(start_paused = true)]
+async fn an_external_commit_joins_without_the_earlier_state() {
+    let dm = Dm::new().await;
+    put(&dm, Conversation::new(CONVERSATION, State::Outside, NOW_MS)).await;
+    let mut listed = dm.listed().await;
+    listed.joined = false;
+    let instance = FakeInstance::of(&dm);
+    instance.takes_commits.store(true, Ordering::Release);
+    *instance.group_info.lock().unwrap() = Some(dm.creation_group_info());
+    *instance.conversations.lock().unwrap() = vec![listed];
+    let running = start(&dm, &instance);
+    running.gateway.send(connected(9)).await.unwrap();
+    until("joined", || async {
+        kept_conversation(&dm)
+            .await
+            .is_some_and(|kept| kept.state == State::Joined)
+    })
+    .await;
+    let commits = submitted(&instance);
+    assert_eq!((commits[0].epoch, commits[0].external), (1, true));
+    assert_eq!(kept_conversation(&dm).await.unwrap().cursor, 2);
+    running
+        .engine
+        .send_text(CONVERSATION, b"back".to_vec())
+        .await
+        .unwrap();
+    until("sent", || async {
+        !instance
+            .sent(|payload| matches!(payload, ClientPayload::SendMessage(_)))
+            .is_empty()
+    })
+    .await;
+    stop(running.engine).await;
+}
+
+/// A gap resyncs: once the external commit is accepted, the numbers
+/// between the earlier cursor and it are written as a visible gap.
+#[tokio::test(start_paused = true)]
+async fn a_resync_writes_the_numbers_missed_as_a_gap() {
+    let mut dm = Dm::new().await;
+    super::engine_tests::joined(&dm).await;
+    dm.bob_sends(b"lost").await;
+    dm.bob_sends(b"after").await;
+    let instance = FakeInstance::of(&dm);
+    instance.sequence.lock().unwrap().remove(1);
+    instance.takes_commits.store(true, Ordering::Release);
+    *instance.group_info.lock().unwrap() = Some(dm.creation_group_info());
+    *instance.conversations.lock().unwrap() = vec![dm.listed().await];
+    let running = start(&dm, &instance);
+    running.gateway.send(connected(9)).await.unwrap();
+    until("resynced", || async {
+        kept_conversation(&dm)
+            .await
+            .is_some_and(|kept| kept.state == State::Joined && kept.cursor > 3)
+    })
+    .await;
+    let cursor = kept_conversation(&dm).await.unwrap().cursor;
+    let rows = running
+        .engine
+        .messages(CONVERSATION, None, 10)
+        .await
+        .unwrap();
+    assert_eq!(rows[0].seq, 2);
+    assert_eq!(rows[0].kind, kept::MessageKind::Gap { until: cursor - 1 });
+    stop(running.engine).await;
+}
+
+/// `STALE_EPOCH` three times at one epoch: the external commit waits for
+/// another epoch, and is tried again once one shows.
+#[tokio::test(start_paused = true)]
+async fn an_external_commit_waits_after_three_tries_at_one_epoch() {
+    let dm = Dm::new().await;
+    put(&dm, Conversation::new(CONVERSATION, State::Outside, NOW_MS)).await;
+    let mut listed = dm.listed().await;
+    listed.joined = false;
+    let instance = FakeInstance::of(&dm);
+    instance.takes_commits.store(true, Ordering::Release);
+    *instance.group_info.lock().unwrap() = Some(dm.creation_group_info());
+    instance
+        .answers
+        .lock()
+        .unwrap()
+        .extend([Err(stale()), Err(stale()), Err(stale())]);
+    *instance.conversations.lock().unwrap() = vec![listed.clone()];
+    let running = start(&dm, &instance);
+    running.gateway.send(connected(9)).await.unwrap();
+    until("waiting for another epoch", || async {
+        kept_conversation(&dm)
+            .await
+            .is_some_and(|kept| kept.failed_epoch == Some(1))
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    assert_eq!(submitted(&instance).len(), 3, "no fourth at that epoch");
+    // The list at another epoch: tried again.
+    listed.epoch = Some(2);
+    *instance.conversations.lock().unwrap() = vec![listed];
+    running.gateway.send(connected(9)).await.unwrap();
+    until("tried again", || async { submitted(&instance).len() == 4 }).await;
+    stop(running.engine).await;
+}
+
+fn stale() -> RequestError {
+    RequestError::Refused {
+        code: proto::ErrorCode::StaleEpoch,
+        retry_after_ms: 0,
+        current_epoch: 0,
+    }
+}
+
+/// An external commit refused as invalid: unjoinable, reported once; a
+/// report refused `RATE_LIMITED` is sent once more after its wait, and no
+/// more.
+#[tokio::test(start_paused = true)]
+async fn an_unjoinable_conversation_is_reported_once() {
+    let dm = Dm::new().await;
+    put(&dm, Conversation::new(CONVERSATION, State::Outside, NOW_MS)).await;
+    let mut listed = dm.listed().await;
+    listed.joined = false;
+    let instance = FakeInstance::of(&dm);
+    instance.takes_commits.store(true, Ordering::Release);
+    *instance.group_info.lock().unwrap() = Some(dm.creation_group_info());
+    instance
+        .answers
+        .lock()
+        .unwrap()
+        .push_back(Err(RequestError::Refused {
+            code: proto::ErrorCode::InvalidCommit,
+            retry_after_ms: 0,
+            current_epoch: 0,
+        }));
+    instance
+        .reports
+        .lock()
+        .unwrap()
+        .push_back(Err(RequestError::Refused {
+            code: proto::ErrorCode::RateLimited,
+            retry_after_ms: 5_000,
+            current_epoch: 0,
+        }));
+    *instance.conversations.lock().unwrap() = vec![listed];
+    let running = start(&dm, &instance);
+    running.gateway.send(connected(9)).await.unwrap();
+    let reports = || {
+        instance
+            .sent(|payload| matches!(payload, ClientPayload::ReportUnjoinable(_)))
+            .len()
+    };
+    until("reported again after the wait", || async { reports() == 2 }).await;
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert_eq!(reports(), 2, "no more");
+    let kept_now = kept_conversation(&dm).await.unwrap();
+    assert_eq!(kept_now.state, State::Unjoinable);
+    assert_eq!(kept_now.report, kept::Report::Done);
+    stop(running.engine).await;
+}

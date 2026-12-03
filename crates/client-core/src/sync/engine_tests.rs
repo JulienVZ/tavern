@@ -227,39 +227,54 @@ async fn the_barrier_tells_a_missing_welcome() {
     for with_welcome in [false, true] {
         let dm = Dm::new().await;
         let instance = FakeInstance::of(&dm);
-        *instance.conversations.lock().unwrap() = vec![dm.listed().await];
+        *instance.conversations.lock().unwrap() = vec![dm.listed_other(OTHER).await];
         let running = start(&dm, &instance);
         if with_welcome {
-            running
-                .gateway
-                .send(GatewayEvent::Welcome(proto::WelcomeEvent {
-                    welcome_id: Uuid::from_u128(0xee).as_bytes().to_vec(),
-                    conversation_id: CONVERSATION.as_bytes().to_vec(),
-                    mls_welcome: vec![1; 32],
-                    joined_seq: 1,
-                }))
-                .await
-                .unwrap();
+            running.gateway.send(welcome(&dm).await).await.unwrap();
         }
         running.gateway.send(connected(9)).await.unwrap();
-        until("past the barrier", || async {
-            !instance
-                .sent(|payload| matches!(payload, ClientPayload::Heartbeat(_)))
-                .is_empty()
-                && kept_conversation(&dm).await.is_some()
-        })
-        .await;
         let expected = if with_welcome {
-            State::AwaitingWelcome
+            State::Joined
         } else {
             State::Resyncing
         };
         until("the barrier's outcome", || async {
-            kept_conversation(&dm).await.unwrap().state == expected
+            other(&dm)
+                .await
+                .is_some_and(|other| other.state == expected)
         })
         .await;
+        assert_eq!(group_infos(&instance) > 0, !with_welcome, "a resync");
         stop(running.engine).await;
     }
+}
+
+/// Another conversation, whose group Bob creates with Alice's device.
+const OTHER: Uuid = Uuid::from_u128(0x0e);
+
+/// The Welcome of Bob's creation of [`OTHER`], as the gateway delivers it.
+async fn welcome(dm: &Dm) -> GatewayEvent {
+    GatewayEvent::Welcome(proto::WelcomeEvent {
+        welcome_id: Uuid::from_u128(0xee).as_bytes().to_vec(),
+        conversation_id: OTHER.as_bytes().to_vec(),
+        mls_welcome: dm.welcome_from_bob(OTHER).await,
+        joined_seq: 1,
+    })
+}
+
+async fn other(dm: &Dm) -> Option<Conversation> {
+    dm.alice
+        .store
+        .transaction(|transaction| kept::conversation(transaction, OTHER))
+        .await
+        .unwrap()
+}
+
+/// How many times the GroupInfo was asked for: a resync.
+fn group_infos(instance: &FakeInstance) -> usize {
+    instance
+        .sent(|payload| matches!(payload, ClientPayload::FetchGroupInfo(_)))
+        .len()
 }
 
 /// Many Welcomes replayed at a connection: all kept and acknowledged, each
@@ -798,23 +813,11 @@ async fn an_alarm_is_recorded_and_holds() {
     stop(running.engine).await;
 }
 
-fn a_welcome() -> GatewayEvent {
-    GatewayEvent::Welcome(proto::WelcomeEvent {
-        welcome_id: Uuid::from_u128(0xee).as_bytes().to_vec(),
-        conversation_id: CONVERSATION.as_bytes().to_vec(),
-        mls_welcome: vec![1; 32],
-        joined_seq: 1,
-    })
-}
-
+/// The conversation [`OTHER`] joined by its Welcome.
 async fn welcome_kept(dm: &Dm) -> bool {
-    dm.alice
-        .store
-        .transaction(|transaction| kept::waiting_welcomes(transaction))
+    other(dm)
         .await
-        .unwrap()
-        .iter()
-        .any(|welcome| welcome.conversation == CONVERSATION)
+        .is_some_and(|other| other.state == State::Joined)
 }
 
 /// Review of a19dd6d..a8b802d, 3: the reader of events concludes a barrier
@@ -824,18 +827,23 @@ async fn welcome_kept(dm: &Dm) -> bool {
 async fn a_slow_reader_writes_the_welcome_before_the_barrier_concludes() {
     let dm = Dm::new().await;
     let instance = FakeInstance::of(&dm);
-    *instance.conversations.lock().unwrap() = vec![dm.listed().await];
+    *instance.conversations.lock().unwrap() = vec![dm.listed_other(OTHER).await];
     let running = start(&dm, &instance);
     *instance.gateway.lock().unwrap() = Some(running.gateway.clone());
-    *instance.before_heartbeat.lock().unwrap() =
-        vec![GatewayEvent::DeviceAdded(Uuid::from_u128(5)), a_welcome()];
+    *instance.before_heartbeat.lock().unwrap() = vec![
+        GatewayEvent::DeviceAdded(Uuid::from_u128(5)),
+        welcome(&dm).await,
+    ];
     *lock(&running.engine.shared.reader_delay) = Duration::from_secs(2);
     running.gateway.send(connected(9)).await.unwrap();
-    until("the Welcome kept", || async { welcome_kept(&dm).await }).await;
+    until("joined by the Welcome", || async {
+        welcome_kept(&dm).await
+    })
+    .await;
     tokio::time::sleep(Duration::from_secs(10)).await;
     assert_eq!(
-        kept_conversation(&dm).await.unwrap().state,
-        State::AwaitingWelcome,
+        group_infos(&instance),
+        0,
         "never resynced over a Welcome on its way"
     );
     stop(running.engine).await;
@@ -849,21 +857,21 @@ async fn a_slow_reader_writes_the_welcome_before_the_barrier_concludes() {
 async fn the_reader_never_waits_for_the_application() {
     let dm = Dm::new().await;
     let instance = FakeInstance::of(&dm);
-    *instance.conversations.lock().unwrap() = vec![dm.listed().await];
+    *instance.conversations.lock().unwrap() = vec![dm.listed_other(OTHER).await];
     let running = start(&dm, &instance);
     *instance.gateway.lock().unwrap() = Some(running.gateway.clone());
     let mut queued: Vec<GatewayEvent> = (0..300)
         .map(|n| GatewayEvent::DeviceAdded(Uuid::from_u128(n)))
         .collect();
-    queued.push(a_welcome());
+    queued.push(welcome(&dm).await);
     *instance.before_heartbeat.lock().unwrap() = queued;
     running.gateway.send(connected(9)).await.unwrap();
-    until("the Welcome kept", || async { welcome_kept(&dm).await }).await;
+    until("joined by the Welcome", || async {
+        welcome_kept(&dm).await
+    })
+    .await;
     tokio::time::sleep(Duration::from_secs(10)).await;
-    assert_eq!(
-        kept_conversation(&dm).await.unwrap().state,
-        State::AwaitingWelcome
-    );
+    assert_eq!(group_infos(&instance), 0, "never resynced");
     assert_eq!(instance.replays.load(Ordering::Acquire), 0);
     for n in 0..1100 {
         running

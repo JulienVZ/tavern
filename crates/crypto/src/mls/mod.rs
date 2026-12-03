@@ -227,13 +227,22 @@ pub(crate) fn library(error: impl std::fmt::Display) -> MlsError {
 pub(crate) fn tree_error<S: std::fmt::Display>(
     error: openmls::prelude::CreationFromExternalError<S>,
 ) -> MlsError {
-    use openmls::prelude::CreationFromExternalError;
+    use openmls::prelude::CreationFromExternalError as C;
     use openmls::treesync::errors::LeafNodeValidationError;
     match error {
-        CreationFromExternalError::LeafNodeValidation(LeafNodeValidationError::Lifetime(_)) => {
-            MlsError::Expired
-        }
-        other => library(other),
+        C::LibraryError(_) | C::WriteToStorageError(_) => library(error),
+        C::LeafNodeValidation(LeafNodeValidationError::Lifetime(_)) => MlsError::Expired,
+        C::TreeSyncError(_)
+        | C::UnknownSender
+        | C::InvalidGroupInfoSignature
+        | C::TreeHashMismatch
+        | C::UnsupportedMlsVersion
+        | C::UnsupportedCiphersuite(_)
+        | C::LeafNodeValidation(_)
+        | C::UnmergedLeafNotADescendant
+        | C::IntermediateNodeMissingUnmergedLeaf
+        | C::DuplicateEncryptionKey
+        | C::DuplicateSignatureKey => MlsError::Refused(Refusal::Invalid),
     }
 }
 

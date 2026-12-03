@@ -4,8 +4,9 @@
 //! this device. Ordered reading of each conversation's sequence, the inbox
 //! of Welcomes and its barrier, the pace of requests, grouped
 //! acknowledgements, the passes of each connection, the group's creation,
-//! the one pending commit of each conversation, the outbox, and the
-//! engine's lifecycle; joins follow in commit 5 of the task.
+//! the one pending commit of each conversation, the outbox, joins by
+//! Welcome and by external commit, resyncs and reports, and the engine's
+//! lifecycle.
 
 pub(crate) mod pace;
 pub(crate) mod state;
@@ -164,6 +165,9 @@ pub(crate) trait Instance: Send + Sync + 'static {
         user: Uuid,
         roster: Keys,
     ) -> impl Future<Output = Result<Vec<ClaimedKeyPackage>, ClientError>> + Send;
+    /// A Welcome used this device's last-resort KeyPackage, now deleted: the
+    /// upkeep of KeyPackages uploads a new one (ADR 0019, section 3).
+    fn upkeep_key_packages(&self);
 }
 
 /// What this device signs with, and the instance's external sender.
@@ -226,6 +230,12 @@ enum Input {
     /// The member's pending commit past the retention, once the sequence
     /// was read: abandoned if still there.
     ExpirePending,
+    /// Processes the Welcomes of the conversation waiting in the inbox.
+    JoinByWelcome,
+    /// Builds an external commit of this kind and sends it.
+    External(CommitKind),
+    /// Sends `ReportUnjoinable`.
+    Report,
 }
 
 impl Input {
@@ -298,9 +308,6 @@ struct Shared<I: Instance> {
     /// Tests: the reader of events takes this long before writing a batch.
     #[cfg(test)]
     reader_delay: Mutex<Duration>,
-    /// Tests: the actions left to commits 4 and 5, as asked.
-    #[cfg(test)]
-    performed: Mutex<Vec<Action>>,
 }
 
 /// The running engine. [`Engine::stop`] ends it, and waits for its tasks:
@@ -349,8 +356,6 @@ impl<I: Instance> Engine<I> {
             now,
             #[cfg(test)]
             reader_delay: Mutex::new(Duration::ZERO),
-            #[cfg(test)]
-            performed: Mutex::new(Vec::new()),
         });
         spawn(
             &shared,
@@ -508,8 +513,18 @@ fn transition(
     let current = kept::conversation(transaction, id)?
         .unwrap_or_else(|| Conversation::new(id, State::NoGroup, now_ms));
     let pending = kept::pending_commit(transaction, id)?;
+    // An external commit refused: its tries are counted at the epoch it was
+    // built for (3 per epoch).
+    let mut counted = current.clone();
+    if let (Trigger::CommitAnswered(state::Answer::Refused { .. }), Some(pending)) =
+        (trigger, &pending)
+        && matches!(pending.kind, CommitKind::Join | CommitKind::Resync)
+        && counted.tries.map(|(epoch, _)| epoch) != Some(pending.epoch)
+    {
+        counted.tries = Some((pending.epoch, 0));
+    }
     let step = state::step(
-        &current,
+        &counted,
         pending.as_ref().map(|pending| pending.kind),
         context,
         trigger,
@@ -544,6 +559,14 @@ fn transition(
             }
             Action::AcknowledgePending { seq } => {
                 kept::pending_commit_acknowledged(transaction, id, seq)?;
+            }
+            // The numbers between the earlier cursor and the resync's commit
+            // were never read: a visible gap.
+            Action::WriteResyncGap => {
+                let seq = step.conversation.cursor;
+                if seq > current.cursor + 1 {
+                    kept::store_gap(transaction, id, current.cursor + 1, seq - 1, now_ms)?;
+                }
             }
             Action::RecordResync => kept::record_resync(transaction, id, now_ms)?,
             Action::RecordAlarm { cause, device } => kept::record_alarm(
@@ -1167,6 +1190,9 @@ async fn handle<I: Instance>(
         }
         Input::Flush => flush(shared, id).await,
         Input::ExpirePending => expire_pending(shared, id).await,
+        Input::JoinByWelcome => join_by_welcome(shared, id).await,
+        Input::External(kind) => external_commit(shared, id, *kind).await,
+        Input::Report => report(shared, id).await,
     }
 }
 
@@ -1368,7 +1394,7 @@ fn perform<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid, before: &Conversation
         let last = shared.barriers.load(Ordering::Acquire);
         lock(&shared.awaiting).insert(id, last);
     }
-    for action in step.actions {
+    for action in step.actions.iter().copied() {
         match action {
             Action::Read => shared.send(id, Input::Read),
             Action::Create => shared.send(id, Input::Create),
@@ -1402,8 +1428,12 @@ fn perform<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid, before: &Conversation
                     again.barrier(Some(id)).await;
                 });
             }
+            Action::JoinByWelcome => shared.send(id, Input::JoinByWelcome),
+            Action::ExternalCommit(kind) => shared.send(id, Input::External(kind)),
+            Action::SendReport => shared.send(id, Input::Report),
             // Written in the transition's transaction.
             Action::DropPendingCommit
+            | Action::WriteResyncGap
             | Action::DeleteGroup
             | Action::AcknowledgePending { .. }
             | Action::RecordResync
@@ -1412,18 +1442,14 @@ fn perform<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid, before: &Conversation
             // The outbox sends only in `Joined` without a pending commit:
             // the state is the pause.
             Action::PauseOutbox => {}
-            // Joining by Welcome or by external commit, the report and the
-            // gap a resync writes: commit 5 of task 10b (ADR 0019, section
-            // "Task 10b"). The state is written; the action is done by the
-            // pass that follows it.
-            Action::JoinByWelcome
-            | Action::ExternalCommit(_)
-            | Action::WriteResyncGap
-            | Action::SendReport => {
-                #[cfg(test)]
-                lock(&shared.performed).push(action);
-            }
         }
+    }
+    // A report to send again later (`RATE_LIMITED`): when its time comes.
+    if let kept::Report::RetryAt(at) = step.conversation.report
+        && before.report != step.conversation.report
+    {
+        let wait = Duration::from_millis(at.saturating_sub((shared.now)()));
+        later(shared, id, Input::Trigger(Trigger::ReportDue), wait);
     }
 }
 
@@ -1714,9 +1740,38 @@ async fn flush<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid) -> Result<(), Fai
     let Some(current) = current else {
         return Ok(());
     };
+    // A Welcome waits: the rules of the inbox say what to do with it.
+    let waiting = shared
+        .store
+        .transaction(move |transaction| welcome_waits(transaction, id))
+        .await?;
+    if waiting && !matches!(current.state, State::Creating) {
+        shared.send(id, Input::Trigger(Trigger::Welcome));
+    }
     match pending {
         Some(pending) => send_pending(shared, id, pending).await,
         None if current.state == State::Creating => create(shared, id).await,
+        // An external commit to build (after a restart, or a Welcome that
+        // failed), unless it waits for another epoch.
+        None if matches!(current.state, State::Resyncing | State::Joining)
+            && current.failed_epoch.is_none() =>
+        {
+            let kind = if current.state == State::Resyncing {
+                CommitKind::Resync
+            } else {
+                CommitKind::Join
+            };
+            Box::pin(external_commit(shared, id, kind)).await
+        }
+        // A report still to send.
+        None if current.state == State::Unjoinable
+            && matches!(
+                current.report,
+                kept::Report::ToSend | kept::Report::RetryAt(_)
+            ) =>
+        {
+            apply(shared, id, Trigger::ReportDue).await
+        }
         None if current.state == State::Joined => {
             if build(shared, id).await? {
                 return Box::pin(flush(shared, id)).await;
@@ -2064,6 +2119,375 @@ async fn update<I: Instance>(shared: &Arc<Shared<I>>, entry: OutboxEntry) -> Res
         .await?)
 }
 
+/// What processing a Welcome came to, in its transaction.
+enum Welcomed {
+    /// Joined.
+    Joined { last_resort_used: bool },
+    /// Dropped, the storage untouched (an older generation, or the one
+    /// joined; another conversation's; unreadable).
+    Dropped,
+    /// Waits for an outcome (its own creation, an external commit).
+    Waits,
+}
+
+/// Why processing a Welcome failed: rolled back whole.
+enum JoinFailure {
+    Local(Failure),
+    Refused(MlsError),
+}
+
+impl From<LocalStoreError> for JoinFailure {
+    fn from(error: LocalStoreError) -> Self {
+        Self::Local(Failure::Store(error))
+    }
+}
+
+impl From<Failure> for JoinFailure {
+    fn from(failure: Failure) -> Self {
+        Self::Local(failure)
+    }
+}
+
+/// Processes the Welcomes of `id` waiting in the inbox, by the rules of the
+/// inbox (review of v2, d; review of a19dd6d..a8b802d, 5): (a) the group it
+/// is for read before anything is deleted, in a transaction rolled back
+/// (OpenMLS spends a one-time KeyPackage's key reading it); (b) the
+/// generation joined or an older one, or another conversation's: dropped,
+/// the storage untouched; (c) a later one, or the same in a state that
+/// waits for it: the earlier local group deleted, the Welcome staged and
+/// the group made in one transaction with the transition (the cursor is
+/// its `joined_seq`), rolled back whole on any failure; (d) the group
+/// joined must be the one read first.
+async fn join_by_welcome<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid) -> Result<(), Failure> {
+    let members = lock(&shared.members).get(&id).cloned().unwrap_or_default();
+    let Some(roster) = shared.roster(&members).await else {
+        return Ok(());
+    };
+    let waiting: Vec<kept::InboxEntry> = shared
+        .store
+        .transaction(move |transaction| {
+            Ok::<_, LocalStoreError>(
+                kept::waiting_welcomes(transaction)?
+                    .into_iter()
+                    .filter(|welcome| welcome.conversation == id)
+                    .collect(),
+            )
+        })
+        .await?;
+    for welcome in waiting {
+        let Some(payload) = welcome.payload.clone() else {
+            continue;
+        };
+        let read = payload.clone();
+        let peeked = shared
+            .store
+            .run(move |connection| {
+                let transaction = connection
+                    .transaction()
+                    .map_err(|error| LocalStoreError::Database(error.to_string()))?;
+                let identity = {
+                    let provider = Provider::new(SqlStorage::new(&transaction));
+                    Group::welcome_identity(&provider, &read)
+                };
+                // Rolled back: the KeyPackage's key is still there.
+                transaction
+                    .rollback()
+                    .map_err(|error| LocalStoreError::Database(error.to_string()))?;
+                Ok(identity)
+            })
+            .await?;
+        let peeked = match peeked {
+            Ok(identity) if identity.conversation_id == *id.as_bytes() => Some(identity),
+            Ok(_) => None,
+            Err(error) => match classify(error) {
+                MlsOutcome::Local(failure) => return Err(failure),
+                _ => None,
+            },
+        };
+        let (again, members, roster) = (Arc::clone(shared), members.clone(), roster.clone());
+        let (now_ms, minor, welcome_id, joined_seq) = (
+            (shared.now)(),
+            shared.minor(),
+            welcome.welcome_id,
+            welcome.joined_seq,
+        );
+        let outcome = shared
+            .store
+            .transaction(move |transaction| {
+                let current = kept::conversation(transaction, id)?
+                    .unwrap_or_else(|| Conversation::new(id, State::NoGroup, now_ms));
+                let pending = kept::pending_commit(transaction, id)?;
+                match current.state {
+                    State::Creating => return Ok((Welcomed::Waits, None)),
+                    State::Resyncing | State::Joining if pending.is_some() => {
+                        return Ok((Welcomed::Waits, None));
+                    }
+                    _ => {}
+                }
+                let drop_it = |transaction: &rusqlite::Transaction<'_>| {
+                    kept::settle_welcome(transaction, welcome_id)?;
+                    Ok::<_, JoinFailure>((Welcomed::Dropped, None))
+                };
+                let Some(identity) = peeked else {
+                    return drop_it(transaction);
+                };
+                let generation = u64::from(identity.generation);
+                if current.state == State::Broken(kept::BrokenCause::Alarm)
+                    || generation < current.generation
+                    || (generation == current.generation && current.state == State::Joined)
+                {
+                    return drop_it(transaction);
+                }
+                let provider = Provider::new(SqlStorage::new(transaction));
+                for earlier in [current.generation, generation] {
+                    let earlier = GroupIdentity {
+                        conversation_id: *id.as_bytes(),
+                        generation: u32::try_from(earlier).unwrap_or(u32::MAX),
+                    };
+                    match Group::load(&provider, earlier) {
+                        Ok(Some(group)) => group.delete(&provider).map_err(JoinFailure::Refused)?,
+                        Ok(None) => {}
+                        Err(error) => return Err(JoinFailure::Refused(error)),
+                    }
+                }
+                let expected = ExpectedGroup {
+                    identity,
+                    participants: &members.0,
+                };
+                let joined = Group::join(
+                    &provider,
+                    &payload,
+                    &expected,
+                    &roster,
+                    &again.signing.external_sender,
+                )
+                .map_err(JoinFailure::Refused)?;
+                if joined.group.identity().map_err(JoinFailure::Refused)? != identity {
+                    return Err(JoinFailure::Refused(MlsError::UnexpectedGroup));
+                }
+                kept::settle_welcome(transaction, welcome_id)?;
+                let transitioned = transition(
+                    transaction,
+                    id,
+                    Trigger::WelcomeJoined {
+                        joined_seq,
+                        generation,
+                    },
+                    minor,
+                    now_ms,
+                )?;
+                Ok((
+                    Welcomed::Joined {
+                        last_resort_used: joined.last_resort_used,
+                    },
+                    Some(transitioned),
+                ))
+            })
+            .await;
+        match outcome {
+            Ok((Welcomed::Joined { last_resort_used }, transitioned)) => {
+                if last_resort_used {
+                    shared.instance.upkeep_key_packages();
+                }
+                if let Some((before, step)) = transitioned {
+                    perform(shared, id, &before, step);
+                }
+                shared.acks.notify_one();
+            }
+            Ok((Welcomed::Dropped, _)) => shared.acks.notify_one(),
+            Ok((Welcomed::Waits, _)) => return Ok(()),
+            Err(JoinFailure::Local(failure)) => return Err(failure),
+            // Refused: dropped, and the state says what follows.
+            Err(JoinFailure::Refused(error)) => {
+                let trigger = match classify(error) {
+                    MlsOutcome::Local(failure) => return Err(failure),
+                    MlsOutcome::Alarm(cause) => Trigger::Alarm {
+                        cause,
+                        device: None,
+                    },
+                    _ => Trigger::WelcomeFailed,
+                };
+                let (now_ms, minor) = ((shared.now)(), shared.minor());
+                let (before, step) = shared
+                    .store
+                    .transaction(move |transaction| {
+                        kept::settle_welcome(transaction, welcome_id)?;
+                        transition(transaction, id, trigger, minor, now_ms)
+                    })
+                    .await?;
+                perform(shared, id, &before, step);
+                shared.acks.notify_one();
+            }
+        }
+    }
+    Ok(())
+}
+
+/// An external commit (`Resyncing` or `Joining`, as the same device): the
+/// GroupInfo the instance keeps, the earlier local state of the group
+/// deleted in the transaction that builds and keeps the commit (review of
+/// v2, f), then sent; its epoch counts the tries (3 per epoch).
+async fn external_commit<I: Instance>(
+    shared: &Arc<Shared<I>>,
+    id: Uuid,
+    kind: CommitKind,
+) -> Result<(), Failure> {
+    let wanted = if kind == CommitKind::Resync {
+        State::Resyncing
+    } else {
+        State::Joining
+    };
+    let current = conversation(shared, id, (shared.now)()).await?;
+    if current.state != wanted
+        || current.failed_epoch.is_some()
+        || shared.minor() < 9
+        || !shared.instance.is_connected()
+    {
+        return Ok(());
+    }
+    let answer = shared
+        .request(
+            Priority::Write,
+            ClientPayload::FetchGroupInfo(proto::FetchGroupInfo {
+                conversation_id: id.as_bytes().to_vec(),
+            }),
+        )
+        .await;
+    let group_info = match answer {
+        Ok(ServerPayload::GroupInfo(group_info)) => group_info,
+        Err(RequestError::Refused {
+            code,
+            retry_after_ms,
+            ..
+        }) => match code {
+            proto::ErrorCode::RateLimited | proto::ErrorCode::Internal => {
+                let wait = Duration::from_millis(u64::from(retry_after_ms)).max(RETRY);
+                later(shared, id, Input::External(kind), wait);
+                return Ok(());
+            }
+            code => {
+                return apply(
+                    shared,
+                    id,
+                    Trigger::CommitAnswered(state::Answer::Refused {
+                        code: refusal(code),
+                        retry_after_ms,
+                    }),
+                )
+                .await;
+            }
+        },
+        // Not sent: at the next pass; no answer: tried again.
+        Err(RequestError::NotSent) => return Ok(()),
+        Ok(_) | Err(_) => {
+            later(shared, id, Input::External(kind), RETRY);
+            return Ok(());
+        }
+    };
+    let members = lock(&shared.members).get(&id).cloned().unwrap_or_default();
+    let Some(roster) = shared.roster(&members).await else {
+        return Ok(());
+    };
+    let (again, now_ms, minor) = (Arc::clone(shared), (shared.now)(), shared.minor());
+    let (built, transitioned) = shared
+        .store
+        .transaction(move |transaction| {
+            let Some(current) = kept::conversation(transaction, id)? else {
+                return Ok((false, None));
+            };
+            if current.state != wanted || kept::pending_commit(transaction, id)?.is_some() {
+                return Ok((false, None));
+            }
+            let made = signed(
+                &again.signing,
+                transaction,
+                |provider, signer, credential| {
+                    // The earlier state of the group, deleted in this very
+                    // transaction (review of v2, f).
+                    if let Some(earlier) = Group::load(provider, identity(&current))? {
+                        earlier.delete(provider)?;
+                    }
+                    Group::join_by_external_commit(
+                        provider,
+                        signer,
+                        credential,
+                        &group_info.mls_group_info,
+                        &expected(&current, &members),
+                        &roster,
+                        &again.signing.external_sender,
+                    )
+                },
+            );
+            let trigger = match made {
+                Ok((_, commit, _)) => {
+                    // Its epoch, kept with it, counts the tries.
+                    keep(
+                        transaction,
+                        id,
+                        kind,
+                        &current,
+                        group_info.epoch,
+                        commit,
+                        now_ms,
+                    )?;
+                    return Ok((true, None));
+                }
+                Err(error) => match classify(error) {
+                    MlsOutcome::Local(failure) => return Err(failure),
+                    MlsOutcome::Alarm(cause) => Trigger::Alarm {
+                        cause,
+                        device: None,
+                    },
+                    // A group it cannot join (a leaf outlived its
+                    // KeyPackage, or a GroupInfo refused): unjoinable.
+                    _ => Trigger::JoinExpired,
+                },
+            };
+            Ok::<_, Failure>((
+                false,
+                Some(transition(transaction, id, trigger, minor, now_ms)?),
+            ))
+        })
+        .await?;
+    if let Some((before, step)) = transitioned {
+        perform(shared, id, &before, step);
+    }
+    if built {
+        Box::pin(flush(shared, id)).await?;
+    }
+    Ok(())
+}
+
+/// `ReportUnjoinable`, to an instance of gateway minor 8 or more: its
+/// answer to the transition table (one send, one more on `RATE_LIMITED`).
+async fn report<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid) -> Result<(), Failure> {
+    if shared.minor() < 8 {
+        return Ok(());
+    }
+    let answer = shared
+        .request(
+            Priority::Write,
+            ClientPayload::ReportUnjoinable(proto::ReportUnjoinable {
+                conversation_id: id.as_bytes().to_vec(),
+            }),
+        )
+        .await;
+    let answer = match answer {
+        Ok(ServerPayload::Ack(_)) => state::Answer::Accepted { seq: 0 },
+        Err(RequestError::Refused {
+            code,
+            retry_after_ms,
+            ..
+        }) => state::Answer::Refused {
+            code: refusal(code),
+            retry_after_ms,
+        },
+        Err(RequestError::NotSent) => state::Answer::NotSent,
+        Ok(_) | Err(_) => state::Answer::Unknown,
+    };
+    apply(shared, id, Trigger::Reported(answer)).await
+}
+
 /// The acknowledgements, grouped: every [`ACK_WINDOW`] at most, each
 /// conversation's cursor once processed (never before its transaction),
 /// then the inbox's Welcomes, at the lowest priority.
@@ -2153,3 +2577,7 @@ mod engine_tests;
 #[cfg(test)]
 #[path = "send_tests.rs"]
 mod send_tests;
+
+#[cfg(test)]
+#[path = "join_tests.rs"]
+mod join_tests;

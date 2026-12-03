@@ -139,6 +139,44 @@ pub struct Joined {
     pub last_resort_used: bool,
 }
 
+/// Classifies OpenMLS's refusal of a Welcome. Exhaustive: only its storage
+/// and its own errors are local.
+fn welcome_error<E: std::fmt::Display>(error: openmls::prelude::WelcomeError<E>) -> MlsError {
+    use openmls::prelude::WelcomeError as W;
+    use openmls::treesync::errors::LeafNodeValidationError;
+    match error {
+        W::LibraryError(_) | W::StorageError(_) => library(error),
+        // Not for one of this device's KeyPackages (deleted after use, or
+        // never ours), or for a group it is already in.
+        W::NoMatchingKeyPackage | W::GroupAlreadyExists => MlsError::UnexpectedGroup,
+        // A leaf of the tree outlived its KeyPackage (this device's own, or
+        // another's never updated).
+        W::PublicGroupError(error) => tree_error(error),
+        W::LeafNodeValidation(LeafNodeValidationError::Lifetime(_)) => MlsError::Expired,
+        W::GroupSecrets(_)
+        | W::KeySchedule(_)
+        | W::PrivateInitKeyNotFound
+        | W::CiphersuiteMismatch
+        | W::GroupInfo(_)
+        | W::JoinerSecretNotFound
+        | W::MissingRatchetTree
+        | W::ConfirmationTagMismatch
+        | W::InvalidGroupInfoSignature
+        | W::UnsupportedMlsVersion
+        | W::UnsupportedCapability
+        | W::UnsupportedCiphersuite(_)
+        | W::UnknownSender
+        | W::NotAWelcomeMessage
+        | W::MalformedWelcomeMessage
+        | W::UnableToDecrypt
+        | W::UnsupportedExtensions
+        | W::Psk(_)
+        | W::NoMatchingEncryptionKey
+        | W::PublicTreeError(_)
+        | W::LeafNodeValidation(_) => MlsError::Refused(super::Refusal::Invalid),
+    }
+}
+
 /// A Tavern MLS group.
 #[derive(Debug)]
 pub struct Group {
@@ -445,19 +483,7 @@ impl Group {
         };
         let own = own_key_package(provider, &welcome)?;
         let staged = StagedWelcome::new_from_welcome(provider, &join_config(), welcome, None)
-            .map_err(|error| match error {
-                // Not for one of this device's KeyPackages (deleted after
-                // use, or never ours), or for a group it is already in.
-                openmls::prelude::WelcomeError::NoMatchingKeyPackage
-                | openmls::prelude::WelcomeError::GroupAlreadyExists => MlsError::UnexpectedGroup,
-                // A leaf of the tree outlived its KeyPackage (this
-                // device's own, or another's never updated).
-                openmls::prelude::WelcomeError::PublicGroupError(error) => tree_error(error),
-                openmls::prelude::WelcomeError::LeafNodeValidation(
-                    openmls::treesync::errors::LeafNodeValidationError::Lifetime(_),
-                ) => MlsError::Expired,
-                other => library(other),
-            })?;
+            .map_err(welcome_error)?;
         check_group_context(staged.group_context(), expected, external_sender)?;
         let members: Vec<_> = staged.members().collect();
         let members = verify_members(
@@ -484,6 +510,25 @@ impl Group {
             members,
             last_resort_used,
         })
+    }
+
+    /// The group a Welcome is for, read in its GroupInfo before anything is
+    /// verified (ADR 0019, task 10b: the generation decides whether the
+    /// Welcome is processed at all). OpenMLS decrypts the GroupInfo with this
+    /// device's KeyPackage, and spends a one-time package's key doing so:
+    /// the caller reads it in a transaction it rolls back. Nothing here is
+    /// trusted; [`Group::join`] checks the group again.
+    pub fn welcome_identity<P: OpenMlsProvider>(
+        provider: &P,
+        welcome: &[u8],
+    ) -> Result<GroupIdentity, MlsError> {
+        let MlsMessageBodyIn::Welcome(welcome) = parse(welcome)?.extract() else {
+            return Err(MlsError::Malformed);
+        };
+        let processed =
+            openmls::prelude::ProcessedWelcome::new_from_welcome(provider, &join_config(), welcome)
+                .map_err(welcome_error)?;
+        GroupIdentity::from_group_id(processed.unverified_group_info().group_id())
     }
 
     /// Joins a group by external commit, from the GroupInfo the server keeps
@@ -516,11 +561,17 @@ impl Group {
         let (inner, bundle) = MlsGroup::external_commit_builder()
             .with_config(join_config())
             .build_group(provider, group_info, credential)
-            .map_err(|error| match error {
-                openmls::prelude::ExternalCommitBuilderError::PublicGroupError(error) => {
-                    tree_error(error)
+            .map_err(|error| {
+                use openmls::prelude::ExternalCommitBuilderError as E;
+                match error {
+                    E::LibraryError(_) | E::StorageError(_) => library(error),
+                    E::PublicGroupError(error) => tree_error(error),
+                    // The GroupInfo the server keeps is not one to join.
+                    E::MissingRatchetTree
+                    | E::MissingExternalPub
+                    | E::UnsupportedCiphersuite(_)
+                    | E::InvalidProposal(_) => MlsError::Refused(super::Refusal::Invalid),
                 }
-                other => library(other),
             })?
             .load_psks(provider.storage())
             .map_err(library)?
