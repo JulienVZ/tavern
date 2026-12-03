@@ -152,6 +152,10 @@ pub(crate) enum Trigger {
     CircumstancesChanged,
     /// The user asks to try the creation again.
     RetryCreation,
+    /// The pending commit is past the retention since its first send: never
+    /// sent again blindly (review of v2, minor 2). A member's one was looked
+    /// for in the sequence first.
+    PendingExpired,
     /// The answer to `ReportUnjoinable`.
     Reported(Answer),
     /// The time of a report to send again has come.
@@ -169,8 +173,12 @@ pub(crate) enum Action {
     /// Drops the pending commit.
     DropPendingCommit,
     /// Merges the pending commit (a creation or an external commit,
-    /// accepted), the cursor set to its number.
+    /// accepted), in the transition's transaction; the cursor is set to its
+    /// number by the transition.
     MergePendingCommit { seq: u64 },
+    /// Records the number the instance gave a member's pending commit,
+    /// merged once the reading reaches it (invariant 4).
+    AcknowledgePending { seq: u64 },
     /// Sends the pending commit again, as the same bytes.
     ResendPendingCommit,
     /// Reads the sequence up to the instance's epoch, then builds a
@@ -489,13 +497,15 @@ pub(crate) fn step(
             // Its creation won: a Welcome that waited for it is dropped.
             let mut next = conversation.clone();
             next.creations_refused = 0;
+            next.cursor = seq;
+            next.acked_seq = next.acked_seq.min(seq);
             Step::to(
                 &next,
                 State::Joined,
                 &then_inbox(context, &[MergePendingCommit { seq }, UpdateDue]),
             )
         }
-        (State::Creating, Trigger::CommitAnswered(Answer::Unknown | Answer::NotSent))
+        (State::Creating, Trigger::CommitAnswered(Answer::Unknown))
         | (
             State::Creating,
             Trigger::CommitAnswered(Answer::Refused {
@@ -639,12 +649,13 @@ pub(crate) fn step(
         (State::Joined, Trigger::CommitNeeded) if pending.is_none() => {
             Step::to(conversation, state, &[RebuildPendingCommit])
         }
-        (State::Joined, Trigger::CommitAnswered(Answer::Accepted { .. })) => {
-            // A member's commit merges when the cursor reaches its number
-            // (invariant 4), which the actor records; nothing else changes.
-            Step::stay(conversation)
+        (State::Joined, Trigger::CommitAnswered(Answer::Accepted { seq })) => {
+            // A member's commit merges when the reading reaches its number
+            // (invariant 4): recorded, and the sequence read at once, even
+            // ahead of the cursor (review of v2, minor 4).
+            Step::to(conversation, state, &[AcknowledgePending { seq }, Read])
         }
-        (State::Joined, Trigger::CommitAnswered(Answer::Unknown | Answer::NotSent))
+        (State::Joined, Trigger::CommitAnswered(Answer::Unknown))
         | (
             State::Joined,
             Trigger::CommitAnswered(Answer::Refused {
@@ -721,6 +732,8 @@ pub(crate) fn step(
             next.failed_epoch = None;
             next.report = Report::None;
             next.report_sends = 0;
+            next.cursor = seq;
+            next.acked_seq = next.acked_seq.min(seq);
             // A leaf from an external commit: no update due. A Welcome that
             // waited for the outcome is dropped.
             let actions: &[Action] = if state == State::Resyncing {
@@ -757,10 +770,32 @@ pub(crate) fn step(
         {
             Step::to(conversation, state, &[ExternalCommit(external_kind(state))])
         }
-        (
-            State::Resyncing | State::Joining,
-            Trigger::CommitAnswered(Answer::Unknown | Answer::NotSent),
-        ) => Step::to(conversation, state, &[ResendPendingCommit]),
+        (State::Resyncing | State::Joining, Trigger::CommitAnswered(Answer::Unknown)) => {
+            Step::to(conversation, state, &[ResendPendingCommit])
+        }
+        // Past the retention since its first send (review of v2, minor 2):
+        // a creation or an external commit is abandoned and the device
+        // resyncs from the list or by a new external commit; a member's one
+        // (looked for in the sequence first) is built again if still needed.
+        (State::Creating, Trigger::PendingExpired) => Step::to(
+            conversation,
+            State::NoGroup,
+            &[DropPendingCommit, DeleteGroup, ReadList],
+        ),
+        (State::Joined, Trigger::PendingExpired) if pending.is_some() => Step::to(
+            conversation,
+            state,
+            &[DropPendingCommit, Then(Trigger::CommitNeeded)],
+        ),
+        (State::Resyncing | State::Joining, Trigger::PendingExpired) if pending.is_some() => {
+            let mut next = conversation.clone();
+            next.tries = None;
+            Step::to(
+                &next,
+                state,
+                &[DropPendingCommit, ExternalCommit(external_kind(state))],
+            )
+        }
         (
             State::Resyncing | State::Joining,
             Trigger::CommitAnswered(Answer::Refused {

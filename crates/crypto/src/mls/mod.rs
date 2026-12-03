@@ -151,6 +151,11 @@ pub enum MlsError {
     /// task 10b).
     #[error("a local state of this group already exists")]
     GroupExists,
+    /// Proposals wait in the group to be committed (the server's removals):
+    /// no message can be sent before the commit that carries them is merged
+    /// (section 6). Not a failure: the sender waits.
+    #[error("proposals wait to be committed")]
+    ProposalsPending,
     /// OpenMLS failed on this device's side: its storage, or one of its own
     /// errors (`LibraryError`, a bug). The only local class: the caller
     /// tries the operation again, and never takes it for a refusal (ADR

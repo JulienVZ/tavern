@@ -297,7 +297,6 @@ fn creating_the_group() {
     );
     for trigger in [
         Trigger::CommitAnswered(Answer::Unknown),
-        Trigger::CommitAnswered(Answer::NotSent),
         refused(Refusal::RateLimited),
         refused(Refusal::Other),
     ] {
@@ -306,6 +305,15 @@ fn creating_the_group() {
             (State::Creating, vec![ResendPendingCommit])
         );
     }
+    // Never sent: sent at the next pass, nothing now.
+    assert_eq!(
+        after(
+            &conversation,
+            pending,
+            Trigger::CommitAnswered(Answer::NotSent)
+        ),
+        (State::Creating, vec![])
+    );
     // Lost: the state taken again from the list (review of v2, e), or the
     // Welcome that waited joined (review of v2, d).
     assert_eq!(
@@ -534,12 +542,11 @@ fn joined_and_committing() {
             pending,
             Trigger::CommitAnswered(Answer::Accepted { seq: 11 })
         ),
-        (State::Joined, vec![]),
-        "merged when the cursor reaches it"
+        (State::Joined, vec![AcknowledgePending { seq: 11 }, Read]),
+        "recorded; merged when the reading reaches it"
     );
     for trigger in [
         Trigger::CommitAnswered(Answer::Unknown),
-        Trigger::CommitAnswered(Answer::NotSent),
         refused(Refusal::RateLimited),
     ] {
         assert_eq!(
@@ -547,6 +554,23 @@ fn joined_and_committing() {
             (State::Joined, vec![ResendPendingCommit])
         );
     }
+    assert_eq!(
+        after(
+            &conversation,
+            pending,
+            Trigger::CommitAnswered(Answer::NotSent)
+        ),
+        (State::Joined, vec![])
+    );
+    // Past the retention (review of v2, minor 2), looked for in the
+    // sequence first: abandoned, and built again if still needed.
+    assert_eq!(
+        after(&conversation, pending, Trigger::PendingExpired),
+        (
+            State::Joined,
+            vec![DropPendingCommit, Then(Trigger::CommitNeeded)]
+        )
+    );
     // Built again once the sequence is read (review of a19dd6d..a8b802d,
     // minor 3), if one is still needed.
     for code in [Refusal::StaleEpoch, Refusal::RemovalPending] {

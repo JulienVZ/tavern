@@ -4564,3 +4564,32 @@ fn the_server_takes_the_removal_of_an_expired_leaf_and_nothing_else() {
         )
         .unwrap();
 }
+
+/// A member holding the server's removal proposals sends nothing before the
+/// commit that carries them is merged: `ProposalsPending`, a wait, never a
+/// local failure (review of v2, minor 5).
+#[test]
+fn no_message_while_the_server_s_removals_wait() {
+    let mut dm = Dm::new();
+    let bob2 = dm.devices[3].leaf();
+    let bob2_index = dm.groups[0]
+        .leaf_of(&bob2.user_id, &bob2.device_id)
+        .unwrap();
+    let request = server_remove(&mut dm, bob2_index);
+    for incoming in dm.deliver_all(&request, &[]) {
+        assert_eq!(incoming, Incoming::Proposal);
+    }
+    let device = &dm.devices[0];
+    let (provider, signer) = (&device.provider, device.signer());
+    let group = &mut dm.groups[0];
+    assert!(matches!(
+        group.encrypt(provider, &signer, b"hello"),
+        Err(MlsError::ProposalsPending)
+    ));
+    let commit = group
+        .commit_pending_proposals(provider, &signer, &dm.pins)
+        .unwrap();
+    assert!(commit.is_some());
+    group.merge_pending_commit(provider).unwrap();
+    assert!(group.encrypt(provider, &signer, b"hello").is_ok());
+}

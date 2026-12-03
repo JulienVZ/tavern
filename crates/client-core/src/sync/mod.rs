@@ -3,9 +3,9 @@
 //! The sync engine (ADR 0019, task 10b): makes each conversation live on
 //! this device. Ordered reading of each conversation's sequence, the inbox
 //! of Welcomes and its barrier, the pace of requests, grouped
-//! acknowledgements, the passes of each connection, and the engine's
-//! lifecycle; commits, sending and joins follow in commits 4 and 5 of the
-//! task.
+//! acknowledgements, the passes of each connection, the group's creation,
+//! the one pending commit of each conversation, the outbox, and the
+//! engine's lifecycle; joins follow in commit 5 of the task.
 
 pub(crate) mod pace;
 pub(crate) mod state;
@@ -20,9 +20,13 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use tavern_crypto::identity::{ID_LEN, IdentityPublicKey};
+use tavern_crypto::identity::{DeviceKey, ID_LEN, IdentityPublicKey, PUBLIC_KEY_LEN};
+use tavern_crypto::mls::credential::for_device;
 use tavern_crypto::mls::group_id::GroupIdentity;
-use tavern_crypto::mls::{Alarm, ExpectedGroup, Group, MlsError, Provider, Roster};
+use tavern_crypto::mls::{
+    Alarm, ClaimedKeyPackage, Commit, DeviceSigner, ExpectedGroup, Group, MlsError, Provider,
+    Roster,
+};
 use tavern_protocol::gateway::v1 as proto;
 use tavern_protocol::gateway::v1::client_frame::Payload as ClientPayload;
 use tavern_protocol::gateway::v1::server_frame::Payload as ServerPayload;
@@ -36,7 +40,10 @@ use self::state::{Action, Context, Listed, Step, Trigger};
 use crate::error::ClientError;
 use crate::gateway::{GatewayEvent, Relation, RequestError};
 use crate::local::mls::SqlStorage;
-use crate::local::sync::{self as kept, AlarmCause, AlarmRecord, Conversation, State};
+use crate::local::sync::{
+    self as kept, AlarmCause, AlarmRecord, CommitKind, Conversation, MessageRow, OutboxEntry,
+    OutboxStatus, PendingCommit, State,
+};
 use crate::local::{LocalStore, LocalStoreError};
 
 /// Why a step of the engine failed: always on this device's side, never a
@@ -96,7 +103,8 @@ pub(crate) fn classify(error: MlsError) -> MlsOutcome {
         | MlsError::Padding(_)
         | MlsError::Malformed
         | MlsError::Parameters
-        | MlsError::UnexpectedGroup => MlsOutcome::Refused,
+        | MlsError::UnexpectedGroup
+        | MlsError::ProposalsPending => MlsOutcome::Refused,
     }
 }
 
@@ -111,6 +119,16 @@ const LOCAL_RETRY_MAX: Duration = Duration::from_secs(60);
 /// After this many local failures of one step in a row, the conversation
 /// shows it ([`Engine::stalled`]), and the step is still tried again.
 const STALL_AFTER: u32 = 3;
+/// A refused send or commit is tried again after this, doubled at each
+/// transient refusal up to [`RETRY_MAX`] (decision 3).
+const RETRY: Duration = Duration::from_secs(1);
+const RETRY_MAX: Duration = Duration::from_secs(60);
+/// A message refused this many times for a transient reason fails.
+const SEND_FAILURES: u32 = 3;
+/// The server's removals read live are committed after a random delay of 1
+/// to this many milliseconds, so that the members do not all commit them
+/// at once (I10).
+const REMOVAL_DELAY_MS: u128 = 2_000;
 /// Events of the gateway waiting for the application at most: beyond, the
 /// connection is closed so that the next `Ready` gives them again (the
 /// rule of task 10a: the reader of events never waits for the
@@ -139,6 +157,22 @@ pub(crate) trait Instance: Send + Sync + 'static {
     /// Closes the connection, so that the next `Ready` gives again what the
     /// application could not take in time.
     fn replay(&self);
+    /// Claims a KeyPackage of each active device of `user` (this device
+    /// excepted), each checked against the identity keys of `roster`.
+    fn claim_key_packages(
+        &self,
+        user: Uuid,
+        roster: Keys,
+    ) -> impl Future<Output = Result<Vec<ClaimedKeyPackage>, ClientError>> + Send;
+}
+
+/// What this device signs with, and the instance's external sender.
+pub(crate) struct Signing {
+    pub(crate) key: DeviceKey,
+    /// The device's certificate, under its account's identity key.
+    pub(crate) certificate: Vec<u8>,
+    /// The instance's external sender key, declared in every group.
+    pub(crate) external_sender: [u8; PUBLIC_KEY_LEN],
 }
 
 /// The identity keys a conversation's devices are checked against.
@@ -182,6 +216,16 @@ enum Input {
     Trigger(Trigger),
     /// Whether this device's state of the group holds its own removal.
     CheckRemoval,
+    /// Claims KeyPackages and builds the group's first commit.
+    Create,
+    /// Builds a member's commit if one is needed (the server's removals,
+    /// the leaf's update), then sends.
+    Build,
+    /// Sends what waits: the pending commit, else the outbox.
+    Flush,
+    /// The member's pending commit past the retention, once the sequence
+    /// was read: abandoned if still there.
+    ExpirePending,
 }
 
 impl Input {
@@ -219,8 +263,14 @@ struct Shared<I: Instance> {
     pace: Pace,
     /// This device.
     device: Uuid,
+    signing: Signing,
     /// The gateway minor version of the instance, from the last `Connected`.
     minor: AtomicU32,
+    /// The message retention the instance announced at the last
+    /// `Connected`, in days; 0 before.
+    retention: AtomicU32,
+    /// Transient refusals of each conversation's pending commit in a row.
+    commit_retries: Mutex<HashMap<Uuid, u32>>,
     /// The actor of each conversation.
     actors: Mutex<HashMap<Uuid, mpsc::UnboundedSender<Input>>>,
     /// The members of each conversation, from the last list.
@@ -268,6 +318,7 @@ impl<I: Instance> Engine<I> {
         store: LocalStore,
         instance: Arc<I>,
         device: Uuid,
+        signing: Signing,
         gateway_events: mpsc::Receiver<GatewayEvent>,
         now: fn() -> u64,
     ) -> (Self, mpsc::Receiver<EngineEvent>) {
@@ -279,7 +330,10 @@ impl<I: Instance> Engine<I> {
             instance,
             pace: Pace::default(),
             device,
+            signing,
             minor: AtomicU32::new(0),
+            retention: AtomicU32::new(0),
+            commit_retries: Mutex::new(HashMap::new()),
             actors: Mutex::new(HashMap::new()),
             members: Mutex::new(HashMap::new()),
             keys: Mutex::new(Keys::default()),
@@ -323,6 +377,61 @@ impl<I: Instance> Engine<I> {
     pub(crate) fn retry_creation(&self, conversation: Uuid) {
         self.shared
             .send(conversation, Input::Trigger(Trigger::RetryCreation));
+    }
+
+    /// Queues `body` to send in `conversation`; returns its local id, which
+    /// is its place in the conversation until the instance numbers it. Sent
+    /// at the engine's pace, kept across restarts (invariant 6).
+    pub(crate) async fn send_text(
+        &self,
+        conversation: Uuid,
+        body: Vec<u8>,
+    ) -> Result<i64, Failure> {
+        let now_ms = (self.shared.now)();
+        let id = self
+            .shared
+            .store
+            .transaction(move |transaction| {
+                kept::queue_message(transaction, conversation, Uuid::new_v4(), &body, now_ms)
+            })
+            .await?;
+        self.shared.tell(EngineEvent::Conversation(conversation));
+        self.shared.send(conversation, Input::Flush);
+        Ok(id)
+    }
+
+    /// The rows of `conversation` before `before`, the latest `limit`.
+    pub(crate) async fn messages(
+        &self,
+        conversation: Uuid,
+        before: Option<u64>,
+        limit: u32,
+    ) -> Result<Vec<MessageRow>, Failure> {
+        Ok(self
+            .shared
+            .store
+            .transaction(move |transaction| {
+                kept::messages(transaction, conversation, before, limit)
+            })
+            .await?)
+    }
+
+    /// The conversation as this device keeps it, and its messages not yet
+    /// in the sequence (waiting, failed or past the retention).
+    pub(crate) async fn conversation(
+        &self,
+        conversation: Uuid,
+    ) -> Result<Option<(Conversation, Vec<OutboxEntry>)>, Failure> {
+        Ok(self
+            .shared
+            .store
+            .transaction(move |transaction| {
+                Ok::<_, LocalStoreError>(match kept::conversation(transaction, conversation)? {
+                    Some(found) => Some((found, kept::outbox(transaction, conversation)?)),
+                    None => None,
+                })
+            })
+            .await?)
     }
 }
 
@@ -382,26 +491,60 @@ fn context_in(
 
 /// One transition, in the caller's transaction: the transaction of the
 /// operation that causes it (invariant 3; review of a19dd6d..a8b802d, 1).
-/// Writes the new state and what is written with it (the pending commit
-/// dropped, a resync or an alarm recorded, Welcomes dropped); returns the
-/// conversation before it and the step, whose other actions the caller
-/// does once the transaction is committed ([`perform`]).
+/// Writes the new state and what is written with it: the pending commit
+/// dropped (OpenMLS's pending state with it), a resync or an alarm
+/// recorded, Welcomes dropped, the local group deleted, an accepted commit
+/// merged or its number recorded. Returns the conversation before it and
+/// the step, whose other actions the caller does once the transaction is
+/// committed ([`perform`]).
 fn transition(
-    transaction: &rusqlite::Connection,
+    transaction: &rusqlite::Transaction<'_>,
     id: Uuid,
     trigger: Trigger,
     minor: u32,
     now_ms: u64,
-) -> Result<(Conversation, Step), LocalStoreError> {
+) -> Result<(Conversation, Step), Failure> {
     let context = context_in(transaction, id, minor, now_ms)?;
     let current = kept::conversation(transaction, id)?
         .unwrap_or_else(|| Conversation::new(id, State::NoGroup, now_ms));
-    let pending = kept::pending_commit(transaction, id)?.map(|pending| pending.kind);
-    let step = state::step(&current, pending, context, trigger);
+    let pending = kept::pending_commit(transaction, id)?;
+    let step = state::step(
+        &current,
+        pending.as_ref().map(|pending| pending.kind),
+        context,
+        trigger,
+    );
     kept::put_conversation(transaction, &step.conversation, now_ms)?;
+    let provider = Provider::new(SqlStorage::new(transaction));
     for action in &step.actions {
         match *action {
-            Action::DropPendingCommit => kept::drop_pending_commit(transaction, id)?,
+            Action::DropPendingCommit => {
+                if let Some(pending) = &pending
+                    && pending.kind == CommitKind::Member
+                    && let Some(mut group) = load_group(&provider, &current)?
+                    && let Err(error) = group.discard_pending_commit(&provider)
+                {
+                    local(error)?;
+                }
+                kept::drop_pending_commit(transaction, id)?;
+            }
+            Action::DeleteGroup => {
+                if let Some(group) = load_group(&provider, &current)?
+                    && let Err(error) = group.delete(&provider)
+                {
+                    local(error)?;
+                }
+            }
+            Action::MergePendingCommit { .. } => {
+                match load_group(&provider, &step.conversation)? {
+                    Some(mut group) => group.merge_pending_commit(&provider).or_else(local)?,
+                    None => return Err(Failure::Mls(MlsError::Malformed)),
+                }
+                kept::drop_pending_commit(transaction, id)?;
+            }
+            Action::AcknowledgePending { seq } => {
+                kept::pending_commit_acknowledged(transaction, id, seq)?;
+            }
             Action::RecordResync => kept::record_resync(transaction, id, now_ms)?,
             Action::RecordAlarm { cause, device } => kept::record_alarm(
                 transaction,
@@ -425,6 +568,30 @@ fn transition(
         }
     }
     Ok((current, step))
+}
+
+/// An MLS error of an operation that only fails locally: the step's
+/// failure; any other is ignored, the state saying what to do.
+fn local(error: MlsError) -> Result<(), Failure> {
+    match classify(error) {
+        MlsOutcome::Local(failure) => Err(failure),
+        _ => Ok(()),
+    }
+}
+
+/// The local group of `conversation`, at its generation; a state it cannot
+/// use is none.
+fn load_group(
+    provider: &Provider<SqlStorage<'_>>,
+    conversation: &Conversation,
+) -> Result<Option<Group>, Failure> {
+    match Group::load(provider, identity(conversation)) {
+        Ok(group) => Ok(group),
+        Err(error) => {
+            local(error)?;
+            Ok(None)
+        }
+    }
 }
 
 impl<I: Instance> Shared<I> {
@@ -654,6 +821,7 @@ fn conclude<I: Instance>(shared: &Arc<Shared<I>>, token: Token) {
             for conversation in conversations {
                 shared.send(conversation, Input::Barrier(token.number));
                 shared.send(conversation, Input::Read);
+                shared.send(conversation, Input::Flush);
             }
         }
     }
@@ -736,8 +904,15 @@ async fn handle_events<I: Instance>(
                     shared.send(conversation, Input::Live(message));
                 }
             }
-            GatewayEvent::Connected { protocol_minor, .. } => {
+            GatewayEvent::Connected {
+                protocol_minor,
+                message_retention_days,
+                ..
+            } => {
                 shared.minor.store(protocol_minor, Ordering::Release);
+                shared
+                    .retention
+                    .store(message_retention_days, Ordering::Release);
                 let pass = Arc::clone(shared);
                 spawn(shared, async move { full_pass(pass).await });
                 shared.tell(EngineEvent::Gateway(event));
@@ -983,6 +1158,15 @@ async fn handle<I: Instance>(
         }
         Input::Read => catch_up(shared, id).await,
         Input::CheckRemoval => check_removal(shared, id).await,
+        Input::Create => create(shared, id).await,
+        Input::Build => {
+            if build(shared, id).await? {
+                flush(shared, id).await?;
+            }
+            Ok(())
+        }
+        Input::Flush => flush(shared, id).await,
+        Input::ExpirePending => expire_pending(shared, id).await,
     }
 }
 
@@ -1107,6 +1291,18 @@ async fn read_messages<I: Instance>(
     if let Some((before, step)) = transitioned {
         perform(shared, id, &before, step);
     }
+    // Its pending commit merged: the outbox goes on.
+    if read.merged_pending {
+        shared.send(id, Input::Flush);
+    }
+    // The server's removal of another leaf: committed after a random delay,
+    // unless another member commits it first (I10).
+    if read.removal_proposed {
+        let delay = Duration::from_millis(
+            1 + u64::try_from(Uuid::new_v4().as_u128() % REMOVAL_DELAY_MS).unwrap_or(0),
+        );
+        later(shared, id, Input::Trigger(Trigger::CommitNeeded), delay);
+    }
     Ok(())
 }
 
@@ -1175,6 +1371,22 @@ fn perform<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid, before: &Conversation
     for action in step.actions {
         match action {
             Action::Read => shared.send(id, Input::Read),
+            Action::Create => shared.send(id, Input::Create),
+            Action::RebuildPendingCommit | Action::UpdateDue => shared.send(id, Input::Build),
+            Action::ResendPendingCommit => {
+                let retries = {
+                    let mut retries = lock(&shared.commit_retries);
+                    let count = retries.entry(id).or_insert(0);
+                    *count = count.saturating_add(1);
+                    *count
+                };
+                later(shared, id, Input::Flush, backoff(retries));
+            }
+            // Merged in the transaction: the outbox goes on.
+            Action::MergePendingCommit { .. } => {
+                lock(&shared.commit_retries).remove(&id);
+                shared.send(id, Input::Flush);
+            }
             Action::CheckRemoval => shared.send(id, Input::CheckRemoval),
             Action::Then(trigger) => shared.send(id, Input::Trigger(trigger)),
             Action::ReadList => {
@@ -1192,32 +1404,664 @@ fn perform<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid, before: &Conversation
             }
             // Written in the transition's transaction.
             Action::DropPendingCommit
+            | Action::DeleteGroup
+            | Action::AcknowledgePending { .. }
             | Action::RecordResync
             | Action::RecordAlarm { .. }
             | Action::DropWelcomes => {}
             // The outbox sends only in `Joined` without a pending commit:
             // the state is the pause.
             Action::PauseOutbox => {}
-            // Building, sending and merging commits, joining by Welcome or
-            // by external commit, the update of the leaf, the report and
-            // the gap a resync writes: commits 4 and 5 of task 10b (ADR
-            // 0019, section "Task 10b"). The state is written; the action
-            // is done by the pass that follows them.
-            Action::Create
-            | Action::DeleteGroup
-            | Action::MergePendingCommit { .. }
-            | Action::ResendPendingCommit
-            | Action::RebuildPendingCommit
-            | Action::JoinByWelcome
+            // Joining by Welcome or by external commit, the report and the
+            // gap a resync writes: commit 5 of task 10b (ADR 0019, section
+            // "Task 10b"). The state is written; the action is done by the
+            // pass that follows it.
+            Action::JoinByWelcome
             | Action::ExternalCommit(_)
             | Action::WriteResyncGap
-            | Action::SendReport
-            | Action::UpdateDue => {
+            | Action::SendReport => {
                 #[cfg(test)]
                 lock(&shared.performed).push(action);
             }
         }
     }
+}
+
+/// Hands `input` to the actor of `conversation` after `delay`.
+fn later<I: Instance>(shared: &Arc<Shared<I>>, conversation: Uuid, input: Input, delay: Duration) {
+    let again = Arc::clone(shared);
+    spawn(shared, async move {
+        tokio::time::sleep(delay).await;
+        again.send(conversation, input);
+    });
+}
+
+/// The wait before the `attempt`-th try (1, 2, 4... up to [`RETRY_MAX`]).
+fn backoff(attempt: u32) -> Duration {
+    RETRY
+        .saturating_mul(1 << attempt.saturating_sub(1).min(6))
+        .min(RETRY_MAX)
+}
+
+/// The refusals the transition table tells apart.
+fn refusal(code: proto::ErrorCode) -> state::Refusal {
+    use state::Refusal;
+    match code {
+        proto::ErrorCode::StaleEpoch => Refusal::StaleEpoch,
+        proto::ErrorCode::InvalidCommit => Refusal::InvalidCommit,
+        proto::ErrorCode::RemovalPending => Refusal::RemovalPending,
+        proto::ErrorCode::NotAMember => Refusal::NotAMember,
+        proto::ErrorCode::NotFriends => Refusal::NotFriends,
+        proto::ErrorCode::Blocked => Refusal::Blocked,
+        proto::ErrorCode::RateLimited => Refusal::RateLimited,
+        proto::ErrorCode::GroupRecreationRequired => Refusal::GroupRecreationRequired,
+        _ => Refusal::Other,
+    }
+}
+
+/// Runs `work` with this device's signer and credential, the provider over
+/// `transaction`.
+fn signed<T>(
+    signing: &Signing,
+    transaction: &rusqlite::Transaction<'_>,
+    work: impl FnOnce(
+        &Provider<SqlStorage<'_>>,
+        &DeviceSigner<'_>,
+        tavern_crypto::mls::CredentialWithKey,
+    ) -> T,
+) -> T {
+    let signer = DeviceSigner::new(&signing.key);
+    let credential = for_device(&signing.certificate, &signing.key.public());
+    let provider = Provider::new(SqlStorage::new(transaction));
+    work(&provider, &signer, credential)
+}
+
+/// The expected group of `conversation`, its participants from the list.
+fn expected<'a>(conversation: &Conversation, members: &'a Members) -> ExpectedGroup<'a> {
+    ExpectedGroup {
+        identity: identity(conversation),
+        participants: &members.0,
+    }
+}
+
+/// The group's first commit (`Creating` without a pending commit): the
+/// KeyPackages of every participant's devices claimed, the group made and
+/// its commit kept in one transaction, then sent. A claim refused or not
+/// answered leaves it to the next pass; KeyPackages claimed then lost in a
+/// crash are spent (invariant 12).
+async fn create<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid) -> Result<(), Failure> {
+    let current = conversation(shared, id, (shared.now)()).await?;
+    if current.state != State::Creating || shared.minor() < 9 {
+        return Ok(());
+    }
+    let has_pending = shared
+        .store
+        .transaction(move |transaction| {
+            Ok::<_, LocalStoreError>(kept::pending_commit(transaction, id)?.is_some())
+        })
+        .await?;
+    if has_pending {
+        return Box::pin(flush(shared, id)).await;
+    }
+    let members = lock(&shared.members).get(&id).cloned().unwrap_or_default();
+    if members.0.is_empty() || !shared.instance.is_connected() {
+        return Ok(());
+    }
+    let Some(roster) = shared.roster(&members).await else {
+        return Ok(());
+    };
+    let mut claimed = Vec::new();
+    for user in &members.0 {
+        match shared
+            .instance
+            .claim_key_packages(Uuid::from_bytes(*user), roster.clone())
+            .await
+        {
+            Ok(packages) => claimed.extend(packages),
+            Err(error) => {
+                tracing::warn!(%error, "cannot claim the KeyPackages of a creation");
+                return Ok(());
+            }
+        }
+    }
+    let again = Arc::clone(shared);
+    let now_ms = (shared.now)();
+    let made = shared
+        .store
+        .transaction(move |transaction| {
+            let current = kept::conversation(transaction, id)?;
+            let pending = kept::pending_commit(transaction, id)?;
+            if current.as_ref().map(|current| current.state) != Some(State::Creating)
+                || pending.is_some()
+            {
+                return Ok(false);
+            }
+            let current = current.unwrap_or_else(|| Conversation::new(id, State::Creating, now_ms));
+            let made = signed(
+                &again.signing,
+                transaction,
+                |provider, signer, credential| {
+                    Group::create(
+                        provider,
+                        signer,
+                        credential,
+                        &expected(&current, &members),
+                        &again.signing.external_sender,
+                        &claimed,
+                        &roster,
+                    )
+                },
+            );
+            let commit = match made {
+                Ok((_, commit)) => commit,
+                Err(error) => {
+                    local(error)?;
+                    tracing::warn!("a creation could not be built");
+                    return Ok(false);
+                }
+            };
+            keep(
+                transaction,
+                id,
+                CommitKind::Creation,
+                &current,
+                0,
+                commit,
+                now_ms,
+            )?;
+            Ok::<_, Failure>(true)
+        })
+        .await?;
+    if made {
+        Box::pin(flush(shared, id)).await?;
+    }
+    Ok(())
+}
+
+/// Keeps `commit` as the pending commit of `id`, built at `epoch`.
+fn keep(
+    transaction: &rusqlite::Transaction<'_>,
+    id: Uuid,
+    kind: CommitKind,
+    conversation: &Conversation,
+    epoch: u64,
+    commit: Commit,
+    now_ms: u64,
+) -> Result<(), LocalStoreError> {
+    kept::keep_pending_commit(
+        transaction,
+        id,
+        &PendingCommit {
+            kind,
+            generation: conversation.generation,
+            epoch,
+            commit_hash: tavern_crypto::token::hash(&commit.commit),
+            commit: commit.commit,
+            welcome: commit.welcome,
+            group_info: commit.group_info,
+            seq: None,
+            first_sent: None,
+        },
+        now_ms,
+    )
+}
+
+/// What building a member's commit came to.
+enum Built {
+    /// Built at this epoch.
+    Commit(u64, Commit),
+    /// None needed (or this device is being removed: it commits nothing).
+    Nothing,
+    /// The state must change.
+    Trigger(Trigger),
+}
+
+/// A member's commit, if one is needed and none waits (invariant 4): the
+/// server's removals stored, and the leaf's update when the leaf still is
+/// its KeyPackage's (invariant 7), in one commit. Returns whether one was
+/// kept.
+async fn build<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid) -> Result<bool, Failure> {
+    let members = lock(&shared.members).get(&id).cloned().unwrap_or_default();
+    let Some(roster) = shared.roster(&members).await else {
+        return Ok(false);
+    };
+    let (now_ms, minor) = ((shared.now)(), shared.minor());
+    let again = Arc::clone(shared);
+    let (built, transitioned) = shared
+        .store
+        .transaction(move |transaction| {
+            let Some(current) = kept::conversation(transaction, id)? else {
+                return Ok((false, None));
+            };
+            if current.state != State::Joined
+                || current.read_only
+                || minor < 9
+                || kept::pending_commit(transaction, id)?.is_some()
+            {
+                return Ok((false, None));
+            }
+            let made = signed(&again.signing, transaction, |provider, signer, _| {
+                let Some(mut group) = Group::load(provider, identity(&current))? else {
+                    return Ok(Built::Trigger(Trigger::NoState));
+                };
+                if group.being_removed() {
+                    return Ok(Built::Nothing);
+                }
+                let epoch = group.epoch();
+                let commit = if group.own_leaf_from_key_package() {
+                    group.self_update(provider, signer, &roster).map(Some)
+                } else {
+                    group.commit_pending_proposals(provider, signer, &roster)
+                };
+                match commit {
+                    Ok(Some(commit)) => Ok(Built::Commit(epoch, commit)),
+                    Ok(None) | Err(MlsError::BeingRemoved) => Ok(Built::Nothing),
+                    Err(error) => Err(error),
+                }
+            });
+            let trigger = match made {
+                Ok(Built::Commit(epoch, commit)) => {
+                    keep(
+                        transaction,
+                        id,
+                        CommitKind::Member,
+                        &current,
+                        epoch,
+                        commit,
+                        now_ms,
+                    )?;
+                    return Ok((true, None));
+                }
+                Ok(Built::Nothing) => return Ok((false, None)),
+                Ok(Built::Trigger(trigger)) => trigger,
+                Err(error) => match classify(error) {
+                    MlsOutcome::Local(failure) => return Err(failure),
+                    MlsOutcome::Alarm(cause) => Trigger::Alarm {
+                        cause,
+                        device: None,
+                    },
+                    _ => Trigger::OutOfSync,
+                },
+            };
+            Ok::<_, Failure>((
+                false,
+                Some(transition(transaction, id, trigger, minor, now_ms)?),
+            ))
+        })
+        .await?;
+    if let Some((before, step)) = transitioned {
+        perform(shared, id, &before, step);
+    }
+    Ok(built)
+}
+
+/// Sends what waits in `id`: its pending commit (sent again as the same
+/// bytes until answered), else, in `Joined`, a member's commit if one is
+/// needed, else the outbox.
+async fn flush<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid) -> Result<(), Failure> {
+    if !shared.instance.is_connected() || shared.minor() < 9 {
+        return Ok(());
+    }
+    let (current, pending) = shared
+        .store
+        .transaction(move |transaction| {
+            Ok::<_, LocalStoreError>((
+                kept::conversation(transaction, id)?,
+                kept::pending_commit(transaction, id)?,
+            ))
+        })
+        .await?;
+    let Some(current) = current else {
+        return Ok(());
+    };
+    match pending {
+        Some(pending) => send_pending(shared, id, pending).await,
+        None if current.state == State::Creating => create(shared, id).await,
+        None if current.state == State::Joined => {
+            if build(shared, id).await? {
+                return Box::pin(flush(shared, id)).await;
+            }
+            send_outbox(shared, id).await
+        }
+        None => Ok(()),
+    }
+}
+
+/// Sends the pending commit, the same bytes each time (invariant 4).
+async fn send_pending<I: Instance>(
+    shared: &Arc<Shared<I>>,
+    id: Uuid,
+    pending: PendingCommit,
+) -> Result<(), Failure> {
+    let (now_ms, retention) = ((shared.now)(), shared.retention.load(Ordering::Acquire));
+    if retention == 0 {
+        return Ok(());
+    }
+    if kept::past_retention(pending.first_sent, retention, now_ms) {
+        // Never sent again blindly (review of v2, minor 2): a member's
+        // commit is looked for in the sequence first.
+        if pending.kind == CommitKind::Member {
+            shared.send(id, Input::Read);
+            shared.send(id, Input::ExpirePending);
+            return Ok(());
+        }
+        return apply(shared, id, Trigger::PendingExpired).await;
+    }
+    shared
+        .store
+        .transaction(move |transaction| {
+            kept::pending_commit_sent(transaction, id, now_ms, retention)
+        })
+        .await?;
+    let answer = shared
+        .request(
+            Priority::Write,
+            ClientPayload::SubmitCommit(proto::SubmitCommit {
+                conversation_id: id.as_bytes().to_vec(),
+                epoch: pending.epoch,
+                mls_commit: pending.commit,
+                mls_welcome: pending.welcome.unwrap_or_default(),
+                mls_group_info: pending.group_info,
+                external: matches!(pending.kind, CommitKind::Join | CommitKind::Resync),
+            }),
+        )
+        .await;
+    let answer = match answer {
+        Ok(ServerPayload::CommitAck(ack)) => {
+            lock(&shared.commit_retries).remove(&id);
+            state::Answer::Accepted { seq: ack.seq }
+        }
+        Err(RequestError::Refused {
+            code,
+            retry_after_ms,
+            ..
+        }) => state::Answer::Refused {
+            code: refusal(code),
+            retry_after_ms,
+        },
+        // Never sent: sent at the next pass.
+        Err(RequestError::NotSent) => state::Answer::NotSent,
+        Ok(_) | Err(_) => state::Answer::Unknown,
+    };
+    apply(shared, id, Trigger::CommitAnswered(answer)).await
+}
+
+/// The member's pending commit past the retention, the sequence read: if
+/// it is still there (not found in the sequence), abandoned.
+async fn expire_pending<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid) -> Result<(), Failure> {
+    let (now_ms, minor, retention) = (
+        (shared.now)(),
+        shared.minor(),
+        shared.retention.load(Ordering::Acquire),
+    );
+    let transitioned = shared
+        .store
+        .transaction(
+            move |transaction| match kept::pending_commit(transaction, id)? {
+                Some(pending)
+                    if pending.kind == CommitKind::Member
+                        && kept::past_retention(pending.first_sent, retention, now_ms) =>
+                {
+                    Ok::<_, Failure>(Some(transition(
+                        transaction,
+                        id,
+                        Trigger::PendingExpired,
+                        minor,
+                        now_ms,
+                    )?))
+                }
+                _ => Ok(None),
+            },
+        )
+        .await?;
+    if let Some((before, step)) = transitioned {
+        perform(shared, id, &before, step);
+    }
+    Ok(())
+}
+
+/// What a message of the outbox comes to before it is sent.
+enum Prepared {
+    /// Sent with this ciphertext.
+    Send(OutboxEntry),
+    /// Nothing to send now.
+    Wait,
+}
+
+/// Sends the outbox in order (invariant 6), one message at a time: each
+/// encrypted for the current epoch and kept before it is sent, the same
+/// ciphertext and id sent again until answered. Paused in any state but
+/// `Joined` without a pending commit, and while the server's removals wait
+/// for their commit.
+async fn send_outbox<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid) -> Result<(), Failure> {
+    loop {
+        let (now_ms, retention, minor) = (
+            (shared.now)(),
+            shared.retention.load(Ordering::Acquire),
+            shared.minor(),
+        );
+        if retention == 0 || !shared.instance.is_connected() {
+            return Ok(());
+        }
+        let again = Arc::clone(shared);
+        let (prepared, transitioned, retry_at) = shared
+            .store
+            .transaction(move |transaction| {
+                let current = kept::conversation(transaction, id)?;
+                let Some(current) =
+                    current.filter(|current| current.state == State::Joined && !current.read_only)
+                else {
+                    return Ok((Prepared::Wait, None, None));
+                };
+                if kept::pending_commit(transaction, id)?.is_some() {
+                    return Ok((Prepared::Wait, None, None));
+                }
+                let waiting: Vec<OutboxEntry> = kept::outbox(transaction, id)?
+                    .into_iter()
+                    .filter(|entry| entry.status == OutboxStatus::Waiting)
+                    .collect();
+                let mut next = None;
+                for mut entry in waiting {
+                    // Past the retention since its first send: never sent
+                    // again, it may have been stored already.
+                    if kept::past_retention(entry.first_sent, retention, now_ms) {
+                        entry.status = OutboxStatus::Expired;
+                        kept::update_outbox(transaction, &entry)?;
+                        continue;
+                    }
+                    if let Some(at) = entry.next_attempt_at_ms
+                        && at > now_ms
+                    {
+                        return Ok((Prepared::Wait, None, Some(at)));
+                    }
+                    next = Some(entry);
+                    break;
+                }
+                let Some(mut entry) = next else {
+                    return Ok((Prepared::Wait, None, None));
+                };
+                let encrypted = signed(&again.signing, transaction, |provider, signer, _| {
+                    let Some(mut group) = Group::load(provider, identity(&current))? else {
+                        return Ok(None);
+                    };
+                    let place = (current.generation, group.epoch());
+                    if let Some((ciphertext, generation, epoch)) = &entry.ciphertext
+                        && (*generation, *epoch) == place
+                    {
+                        return Ok(Some((ciphertext.clone(), place)));
+                    }
+                    let ciphertext = group.encrypt(provider, signer, &entry.body)?;
+                    Ok::<_, MlsError>(Some((ciphertext, place)))
+                });
+                let trigger = match encrypted {
+                    Ok(Some((ciphertext, (generation, epoch)))) => {
+                        entry.ciphertext = Some((ciphertext, generation, epoch));
+                        if entry.first_sent.is_none() {
+                            entry.first_sent = Some((now_ms, retention));
+                        }
+                        kept::update_outbox(transaction, &entry)?;
+                        return Ok((Prepared::Send(entry), None, None));
+                    }
+                    // The server's removals wait for their commit.
+                    Err(MlsError::ProposalsPending) => {
+                        return Ok((Prepared::Wait, None, None));
+                    }
+                    Ok(None) => Trigger::NoState,
+                    Err(error) => match classify(error) {
+                        MlsOutcome::Local(failure) => return Err(failure),
+                        MlsOutcome::Alarm(cause) => Trigger::Alarm {
+                            cause,
+                            device: None,
+                        },
+                        _ => Trigger::OutOfSync,
+                    },
+                };
+                Ok::<_, Failure>((
+                    Prepared::Wait,
+                    Some(transition(transaction, id, trigger, minor, now_ms)?),
+                    None,
+                ))
+            })
+            .await?;
+        if let Some((before, step)) = transitioned {
+            perform(shared, id, &before, step);
+            return Ok(());
+        }
+        let entry = match prepared {
+            Prepared::Send(entry) => entry,
+            Prepared::Wait => {
+                if let Some(at) = retry_at {
+                    later(
+                        shared,
+                        id,
+                        Input::Flush,
+                        Duration::from_millis(at.saturating_sub(now_ms)),
+                    );
+                }
+                return Ok(());
+            }
+        };
+        shared.tell(EngineEvent::Conversation(id));
+        let Some((ciphertext, _, _)) = entry.ciphertext.clone() else {
+            return Ok(());
+        };
+        let answer = shared
+            .request(
+                Priority::Write,
+                ClientPayload::SendMessage(proto::SendMessage {
+                    conversation_id: id.as_bytes().to_vec(),
+                    client_message_id: entry.client_message_id.as_bytes().to_vec(),
+                    mls_message: ciphertext,
+                }),
+            )
+            .await;
+        if !sent(shared, id, entry, answer, now_ms).await? {
+            return Ok(());
+        }
+    }
+}
+
+/// What the answer to a message means (decision 3); returns whether the
+/// next one may be sent now.
+async fn sent<I: Instance>(
+    shared: &Arc<Shared<I>>,
+    id: Uuid,
+    mut entry: OutboxEntry,
+    answer: Result<ServerPayload, RequestError>,
+    now_ms: u64,
+) -> Result<bool, Failure> {
+    use proto::ErrorCode as E;
+    let device = shared.device;
+    match answer {
+        Ok(ServerPayload::SendMessageAck(ack)) => {
+            let local = entry.id;
+            shared
+                .store
+                .transaction(move |transaction| {
+                    // Found in the sequence meanwhile, it is there already.
+                    if kept::outbox_entry(transaction, local)?.is_some() {
+                        kept::deliver_outbox(
+                            transaction,
+                            local,
+                            ack.seq,
+                            device,
+                            ack.server_time_ms,
+                        )?;
+                    }
+                    Ok::<_, LocalStoreError>(())
+                })
+                .await?;
+            shared.tell(EngineEvent::Conversation(id));
+            Ok(true)
+        }
+        Err(RequestError::Refused { code, .. }) => match code {
+            // Definitive: failed at once.
+            E::InvalidArgument | E::PayloadTooLarge => {
+                entry.status = OutboxStatus::Failed;
+                update(shared, entry).await?;
+                shared.tell(EngineEvent::Conversation(id));
+                Ok(true)
+            }
+            // Of state: paused, nothing counted.
+            E::StaleEpoch => {
+                shared.send(id, Input::Read);
+                shared.send(id, Input::Flush);
+                Ok(false)
+            }
+            E::RemovalPending => {
+                shared.send(id, Input::Read);
+                shared.send(id, Input::Trigger(Trigger::CommitNeeded));
+                Ok(false)
+            }
+            E::NotAMember => {
+                apply(shared, id, Trigger::NotAMember).await?;
+                Ok(false)
+            }
+            E::GroupRecreationRequired => {
+                apply(shared, id, Trigger::Recreate).await?;
+                Ok(false)
+            }
+            E::NotFriends | E::Blocked => {
+                let again = Arc::clone(shared);
+                spawn(shared, async move {
+                    list(&again).await;
+                });
+                Ok(false)
+            }
+            // Transient: counted; failed at the third.
+            _ => {
+                entry.failures = entry.failures.saturating_add(1);
+                if entry.failures >= SEND_FAILURES {
+                    entry.status = OutboxStatus::Failed;
+                    entry.next_attempt_at_ms = None;
+                } else {
+                    let wait = backoff(entry.failures);
+                    entry.next_attempt_at_ms = Some(
+                        now_ms.saturating_add(u64::try_from(wait.as_millis()).unwrap_or(u64::MAX)),
+                    );
+                    later(shared, id, Input::Flush, wait);
+                }
+                update(shared, entry).await?;
+                shared.tell(EngineEvent::Conversation(id));
+                Ok(false)
+            }
+        },
+        // Never sent (offline): nothing spent, sent at the next pass.
+        Err(RequestError::NotSent) => Ok(false),
+        // Sent without an answer: the same id and bytes again, nothing
+        // counted; the instance keeps one.
+        Ok(_) | Err(_) => {
+            later(shared, id, Input::Flush, RETRY);
+            Ok(false)
+        }
+    }
+}
+
+async fn update<I: Instance>(shared: &Arc<Shared<I>>, entry: OutboxEntry) -> Result<(), Failure> {
+    Ok(shared
+        .store
+        .transaction(move |transaction| kept::update_outbox(transaction, &entry))
+        .await?)
 }
 
 /// The acknowledgements, grouped: every [`ACK_WINDOW`] at most, each
@@ -1305,3 +2149,7 @@ async fn acknowledge_once<I: Instance>(shared: &Arc<Shared<I>>) -> Result<(), Fa
 #[cfg(test)]
 #[path = "engine_tests.rs"]
 mod engine_tests;
+
+#[cfg(test)]
+#[path = "send_tests.rs"]
+mod send_tests;

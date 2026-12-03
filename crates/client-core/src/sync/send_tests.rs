@@ -1,0 +1,696 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Commits and sending (ADR 0019, task 10b, commit 4), against a fake
+//! instance that sequences what Alice's device sends: the group's creation,
+//! the one pending commit (the server's removals, the leaf's update), its
+//! merge in the order of the sequence, its idempotent resend, and the
+//! outbox with its three classes of refusal and the retention.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "tests panic on failure"
+)]
+
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use tavern_crypto::mls::group_id::GroupIdentity;
+use tavern_crypto::mls::{ExpectedGroup, Group, Incoming};
+use tavern_protocol::gateway::v1 as proto;
+use tavern_protocol::gateway::v1::client_frame::Payload as ClientPayload;
+use tavern_protocol::gateway::v1::server_frame::Payload as ServerPayload;
+use tokio::time::Instant;
+use uuid::Uuid;
+
+use super::engine_tests::{Running, connected, kept_conversation, start, stop, until};
+use super::testing::{CONVERSATION, Dm, FakeInstance, NOW_MS};
+use super::*;
+use crate::local::sync::{self as kept, Conversation, OutboxStatus, State};
+
+/// Alice's conversation, joined, her leaf already updated (number 2):
+/// nothing to commit at the pass.
+async fn updated(dm: &mut Dm) {
+    dm.alice_updates().await;
+    let mut conversation = Conversation::new(CONVERSATION, State::Joined, NOW_MS);
+    conversation.cursor = 2;
+    conversation.acked_seq = 2;
+    conversation.leaf_updated_at_ms = Some(NOW_MS);
+    dm.alice
+        .store
+        .transaction(move |transaction| kept::put_conversation(transaction, &conversation, NOW_MS))
+        .await
+        .unwrap();
+}
+
+/// Alice's conversation joined by Welcome at the creation (number 1), her
+/// leaf still her KeyPackage's.
+async fn joined(dm: &Dm) {
+    super::engine_tests::joined(dm).await;
+}
+
+/// The engine started on `dm`, connected, its pass done; the instance takes
+/// commits.
+async fn running(dm: &Dm) -> (Running, Arc<FakeInstance>) {
+    let instance = FakeInstance::of(dm);
+    instance.takes_commits.store(true, Ordering::Release);
+    *instance.conversations.lock().unwrap() = vec![dm.listed().await];
+    let running = start(dm, &instance);
+    *instance.gateway.lock().unwrap() = Some(running.gateway.clone());
+    running.gateway.send(connected(9)).await.unwrap();
+    until("the pass", || async {
+        !instance
+            .sent(|payload| matches!(payload, ClientPayload::Heartbeat(_)))
+            .is_empty()
+    })
+    .await;
+    (running, instance)
+}
+
+async fn pending(dm: &Dm) -> Option<kept::PendingCommit> {
+    dm.alice
+        .store
+        .transaction(|transaction| kept::pending_commit(transaction, CONVERSATION))
+        .await
+        .unwrap()
+}
+
+async fn outbox(dm: &Dm) -> Vec<kept::OutboxEntry> {
+    dm.alice
+        .store
+        .transaction(|transaction| kept::outbox(transaction, CONVERSATION))
+        .await
+        .unwrap()
+}
+
+fn sends(instance: &FakeInstance) -> Vec<proto::SendMessage> {
+    instance
+        .sent(|payload| matches!(payload, ClientPayload::SendMessage(_)))
+        .into_iter()
+        .map(|payload| match payload {
+            ClientPayload::SendMessage(send) => send,
+            _ => unreachable!(),
+        })
+        .collect()
+}
+
+fn refused(code: proto::ErrorCode) -> Result<ServerPayload, RequestError> {
+    Err(RequestError::Refused {
+        code,
+        retry_after_ms: 0,
+        current_epoch: 0,
+    })
+}
+
+/// The last message of the instance's sequence of `conversation`.
+fn last(instance: &FakeInstance, conversation: Uuid) -> proto::StoredMessage {
+    instance
+        .sequence
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|message| message.conversation_id == conversation.as_bytes())
+        .unwrap()
+        .clone()
+}
+
+/// A text is encrypted, kept, sent once, and read by the peer; its row
+/// keeps its local id.
+#[tokio::test(start_paused = true)]
+async fn a_text_is_sent_and_read_by_the_peer() {
+    let mut dm = Dm::new().await;
+    updated(&mut dm).await;
+    let (running, instance) = running(&dm).await;
+    let local = running
+        .engine
+        .send_text(CONVERSATION, b"hello".to_vec())
+        .await
+        .unwrap();
+    until("sent", || async { outbox(&dm).await.is_empty() }).await;
+    let rows = running
+        .engine
+        .messages(CONVERSATION, None, 10)
+        .await
+        .unwrap();
+    let mine = rows.last().unwrap();
+    assert_eq!(mine.outbox_id, Some(local));
+    assert_eq!(mine.kind, kept::MessageKind::Text(b"hello".to_vec()));
+    assert_eq!(sends(&instance).len(), 1);
+    let sent = last(&instance, CONVERSATION);
+    assert_eq!(sent.seq, mine.seq);
+    match dm.bob_reads(&sent.mls_message).await {
+        Incoming::Application { content, .. } => assert_eq!(content.expose(), b"hello"),
+        other => panic!("{other:?}"),
+    }
+    stop(running.engine).await;
+}
+
+/// The group's creation: KeyPackages claimed, the first commit sent with
+/// its Welcome, merged at its acknowledgement (the cursor its number); the
+/// creator's leaf, its KeyPackage's, updated at once. The peer joins by the
+/// Welcome and reads what follows.
+#[tokio::test(start_paused = true)]
+async fn the_group_is_created_then_its_leaf_updated() {
+    let dm = Dm::new().await;
+    let other = Uuid::from_u128(0xc2);
+    let instance = FakeInstance::of(&dm);
+    instance.takes_commits.store(true, Ordering::Release);
+    let mut listed = dm.listed().await;
+    (
+        listed.conversation_id,
+        listed.generation,
+        listed.epoch,
+        listed.joined,
+    ) = (other, None, None, false);
+    *instance.conversations.lock().unwrap() = vec![listed];
+    let claimed = dm.bob.claimed(&dm.keys).await;
+    instance
+        .claims
+        .lock()
+        .unwrap()
+        .insert(dm.bob.user_id, vec![vec![claimed]]);
+    let running = start(&dm, &instance);
+    running.gateway.send(connected(9)).await.unwrap();
+    until("listed", || async {
+        dm.alice
+            .store
+            .transaction(move |transaction| kept::conversation(transaction, other))
+            .await
+            .unwrap()
+            .is_some()
+    })
+    .await;
+    running
+        .engine
+        .shared
+        .send(other, Input::Trigger(Trigger::Reserved));
+    until("created and updated", || async {
+        instance.submitted.lock().unwrap().len() == 2
+            && dm
+                .alice
+                .store
+                .transaction(move |transaction| {
+                    Ok::<_, LocalStoreError>((
+                        kept::conversation(transaction, other)?,
+                        kept::pending_commit(transaction, other)?,
+                    ))
+                })
+                .await
+                .unwrap()
+                .1
+                .is_none()
+    })
+    .await;
+    let kept_now = dm
+        .alice
+        .store
+        .transaction(move |transaction| kept::conversation(transaction, other))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((kept_now.state, kept_now.cursor), (State::Joined, 2));
+    let submitted = instance.submitted.lock().unwrap().clone();
+    assert_eq!((submitted[0].epoch, submitted[1].epoch), (0, 1));
+    assert!(!submitted[0].mls_welcome.is_empty());
+    assert!(!submitted[0].external && !submitted[1].external);
+
+    // Bob joins by the Welcome, processes the update, reads what follows.
+    let (participants, keys, sender) =
+        (dm.participants.clone(), dm.keys.clone(), dm.external_sender);
+    let (welcome, update) = (
+        submitted[0].mls_welcome.clone(),
+        submitted[1].mls_commit.clone(),
+    );
+    dm.bob
+        .mls(move |provider, _, _| {
+            let expected = ExpectedGroup {
+                identity: GroupIdentity {
+                    conversation_id: *other.as_bytes(),
+                    generation: 0,
+                },
+                participants: &participants,
+            };
+            Group::join(provider, &welcome, &expected, &keys, &sender)?;
+            let mut group = Group::load(provider, expected.identity)?.unwrap();
+            group.process(provider, &update, &keys)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    running
+        .engine
+        .send_text(other, b"after the creation".to_vec())
+        .await
+        .unwrap();
+    until("sent", || async { sends(&instance).len() == 1 }).await;
+    let sent = last(&instance, other).mls_message;
+    let keys = dm.keys.clone();
+    let read = dm
+        .bob
+        .mls(move |provider, _, _| {
+            let identity = GroupIdentity {
+                conversation_id: *other.as_bytes(),
+                generation: 0,
+            };
+            Ok(Group::load(provider, identity)?
+                .unwrap()
+                .process(provider, &sent, &keys)?)
+        })
+        .await
+        .unwrap();
+    assert!(
+        matches!(read, Incoming::Application { content, .. } if content.expose() == b"after the creation")
+    );
+    stop(running.engine).await;
+}
+
+/// Review of v2, a: a creation refused as invalid is made again once with
+/// KeyPackages claimed again, then left to another device.
+#[tokio::test(start_paused = true)]
+async fn a_creation_refused_twice_is_left_to_another_device() {
+    let dm = Dm::new().await;
+    let other = Uuid::from_u128(0xc3);
+    let instance = FakeInstance::of(&dm);
+    instance.takes_commits.store(true, Ordering::Release);
+    let mut listed = dm.listed().await;
+    (
+        listed.conversation_id,
+        listed.generation,
+        listed.epoch,
+        listed.joined,
+    ) = (other, None, None, false);
+    *instance.conversations.lock().unwrap() = vec![listed];
+    let turns = vec![
+        vec![dm.bob.claimed(&dm.keys).await],
+        vec![dm.bob.claimed(&dm.keys).await],
+    ];
+    instance
+        .claims
+        .lock()
+        .unwrap()
+        .insert(dm.bob.user_id, turns);
+    instance.answers.lock().unwrap().extend([
+        refused(proto::ErrorCode::InvalidCommit),
+        refused(proto::ErrorCode::InvalidCommit),
+    ]);
+    let running = start(&dm, &instance);
+    running.gateway.send(connected(9)).await.unwrap();
+    until("listed", || async {
+        dm.alice
+            .store
+            .transaction(move |transaction| kept::conversation(transaction, other))
+            .await
+            .unwrap()
+            .is_some()
+    })
+    .await;
+    running
+        .engine
+        .shared
+        .send(other, Input::Trigger(Trigger::Reserved));
+    until("left to another device", || async {
+        dm.alice
+            .store
+            .transaction(move |transaction| kept::conversation(transaction, other))
+            .await
+            .unwrap()
+            .is_some_and(|conversation| conversation.creation_failed())
+    })
+    .await;
+    let submitted = instance.submitted.lock().unwrap().clone();
+    assert_eq!(submitted.len(), 2, "made again once");
+    assert_ne!(submitted[0].mls_commit, submitted[1].mls_commit);
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    assert_eq!(instance.submitted.lock().unwrap().len(), 2, "no third");
+    stop(running.engine).await;
+}
+
+/// The server's removal of another leaf, read live, is committed after a
+/// random delay of up to 2 seconds (I10), never at once; the commit merges
+/// when the reading reaches it, and the next message of another device,
+/// numbered just before it, is read first (C2).
+#[tokio::test(start_paused = true)]
+async fn the_server_s_removal_is_committed_after_a_delay_and_merged_in_order() {
+    let mut dm = Dm::new().await;
+    updated(&mut dm).await;
+    let (running, instance) = running(&dm).await;
+    // Bob's message of this epoch, sequenced right before Alice's commit.
+    let before = dm.bob_sends(b"just before").await;
+    dm.sequence.pop();
+    instance.before_answer.lock().unwrap().push(before);
+    let removal = dm.server_removes_bob();
+    instance.sequence.lock().unwrap().push(removal.clone());
+    let sent_at = Instant::now();
+    running
+        .gateway
+        .send(GatewayEvent::Sequenced(removal))
+        .await
+        .unwrap();
+    until("committed", || async {
+        !instance.submitted.lock().unwrap().is_empty()
+    })
+    .await;
+    let committed_at = instance
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(_, payload)| matches!(payload, ClientPayload::SubmitCommit(_)))
+        .unwrap()
+        .0;
+    let delay = committed_at - sent_at;
+    assert!(
+        delay >= Duration::from_millis(1) && delay <= Duration::from_millis(2_001),
+        "{delay:?}"
+    );
+    until("merged", || async { pending(&dm).await.is_none() }).await;
+    let kept_now = kept_conversation(&dm).await.unwrap();
+    assert_eq!(
+        kept_now.cursor, 5,
+        "the removal (3), Bob's message (4), the commit (5)"
+    );
+    assert_eq!(
+        super::engine_tests::texts(&dm).await,
+        [(4, b"just before".to_vec())]
+    );
+    stop(running.engine).await;
+}
+
+/// Its acknowledgement lost, the commit is sent again as the same bytes;
+/// the instance gives the original acknowledgement, and the commit, found
+/// in the sequence by its hash, is merged once.
+#[tokio::test(start_paused = true)]
+async fn a_commit_whose_acknowledgement_is_lost_is_merged_once() {
+    let mut dm = Dm::new().await;
+    updated(&mut dm).await;
+    let (running, instance) = running(&dm).await;
+    instance.lose_ack.store(true, Ordering::Release);
+    let removal = dm.server_removes_bob();
+    instance.sequence.lock().unwrap().push(removal.clone());
+    running
+        .gateway
+        .send(GatewayEvent::Sequenced(removal))
+        .await
+        .unwrap();
+    until("sent again", || async {
+        instance.submitted.lock().unwrap().len() == 2
+    })
+    .await;
+    until("merged", || async { pending(&dm).await.is_none() }).await;
+    let submitted = instance.submitted.lock().unwrap().clone();
+    assert_eq!(submitted[0].mls_commit, submitted[1].mls_commit);
+    let commits = instance
+        .sequence
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|message| message.kind == proto::MessageKind::Commit as i32)
+        .count();
+    assert_eq!(commits, 3, "the creation, Alice's update, this commit once");
+    assert_eq!(kept_conversation(&dm).await.unwrap().cursor, 4);
+    stop(running.engine).await;
+}
+
+/// The leaf's update, due after a join (invariant 7), refused `STALE_EPOCH`
+/// because another device committed first: abandoned, the sequence read up
+/// to the winning commit, then built again at the new epoch (review of v2,
+/// c; review of a19dd6d..a8b802d, minor 3).
+#[tokio::test(start_paused = true)]
+async fn a_commit_lost_to_another_is_built_again_after_the_reading() {
+    let mut dm = Dm::new().await;
+    joined(&dm).await;
+    let theirs = dm.bob_updates().await;
+    dm.sequence.pop();
+    let instance = FakeInstance::of(&dm);
+    instance.takes_commits.store(true, Ordering::Release);
+    instance.before_answer.lock().unwrap().push(theirs);
+    instance
+        .answers
+        .lock()
+        .unwrap()
+        .push_back(refused(proto::ErrorCode::StaleEpoch));
+    *instance.conversations.lock().unwrap() = vec![dm.listed().await];
+    let running = start(&dm, &instance);
+    running.gateway.send(connected(9)).await.unwrap();
+    until("built again and merged", || async {
+        instance.submitted.lock().unwrap().len() == 2 && pending(&dm).await.is_none()
+    })
+    .await;
+    let submitted = instance.submitted.lock().unwrap().clone();
+    assert_eq!((submitted[0].epoch, submitted[1].epoch), (1, 2));
+    assert_eq!(kept_conversation(&dm).await.unwrap().cursor, 3);
+    stop(running.engine).await;
+}
+
+/// Decision 3: a definitive refusal fails the message at once, and the
+/// next one is sent; a transient one is counted, the message failing at the
+/// third, after waits of 1 and 2 seconds.
+#[tokio::test(start_paused = true)]
+async fn refusals_of_the_outbox_by_class() {
+    let mut dm = Dm::new().await;
+    updated(&mut dm).await;
+    let (running, instance) = running(&dm).await;
+    instance
+        .answers
+        .lock()
+        .unwrap()
+        .push_back(refused(proto::ErrorCode::PayloadTooLarge));
+    let too_large = running
+        .engine
+        .send_text(CONVERSATION, b"too large".to_vec())
+        .await
+        .unwrap();
+    running
+        .engine
+        .send_text(CONVERSATION, b"next".to_vec())
+        .await
+        .unwrap();
+    until("the next sent", || async {
+        outbox(&dm).await.iter().all(|entry| entry.id == too_large)
+    })
+    .await;
+    assert_eq!(outbox(&dm).await[0].status, OutboxStatus::Failed);
+
+    instance.answers.lock().unwrap().extend([
+        refused(proto::ErrorCode::Internal),
+        refused(proto::ErrorCode::Internal),
+        refused(proto::ErrorCode::Internal),
+    ]);
+    let started = Instant::now();
+    let transient = running
+        .engine
+        .send_text(CONVERSATION, b"transient".to_vec())
+        .await
+        .unwrap();
+    until("failed at the third", || async {
+        outbox(&dm)
+            .await
+            .iter()
+            .any(|entry| entry.id == transient && entry.status == OutboxStatus::Failed)
+    })
+    .await;
+    let entry = outbox(&dm)
+        .await
+        .into_iter()
+        .find(|entry| entry.id == transient)
+        .unwrap();
+    assert_eq!(entry.failures, 3);
+    assert!(
+        started.elapsed() >= Duration::from_secs(3),
+        "waits of 1 and 2 s"
+    );
+    stop(running.engine).await;
+}
+
+/// Decision 3: offline, nothing is sent and nothing counted; sent without
+/// an answer, the same id and bytes go again, nothing counted.
+#[tokio::test(start_paused = true)]
+async fn the_outbox_counts_nothing_offline_or_unanswered() {
+    let mut dm = Dm::new().await;
+    updated(&mut dm).await;
+    let (running, instance) = running(&dm).await;
+    instance.connected.store(false, Ordering::Release);
+    running
+        .engine
+        .send_text(CONVERSATION, b"offline".to_vec())
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(sends(&instance).is_empty());
+    let waiting = outbox(&dm).await;
+    assert_eq!((waiting[0].failures, waiting[0].first_sent), (0, None));
+
+    instance.connected.store(true, Ordering::Release);
+    // Three sends without an answer: none counted (a third counted one
+    // would fail the message).
+    instance.answers.lock().unwrap().extend([
+        Err(RequestError::TimedOut),
+        Err(RequestError::TimedOut),
+        Err(RequestError::TimedOut),
+    ]);
+    running.gateway.send(connected(9)).await.unwrap();
+    until("sent", || async { outbox(&dm).await.is_empty() }).await;
+    let sent = sends(&instance);
+    assert_eq!(sent.len(), 4);
+    assert!(
+        sent.iter()
+            .all(|send| send.client_message_id == sent[0].client_message_id
+                && send.mls_message == sent[0].mls_message)
+    );
+    stop(running.engine).await;
+}
+
+/// `STALE_EPOCH` on a message: the sequence read, the message encrypted
+/// again for the new epoch, sent with the same id, and read by the peer.
+#[tokio::test(start_paused = true)]
+async fn a_message_of_a_past_epoch_is_encrypted_again() {
+    let mut dm = Dm::new().await;
+    updated(&mut dm).await;
+    let (running, instance) = running(&dm).await;
+    let theirs = dm.bob_updates().await;
+    dm.sequence.pop();
+    instance.before_answer.lock().unwrap().push(theirs);
+    instance
+        .answers
+        .lock()
+        .unwrap()
+        .push_back(refused(proto::ErrorCode::StaleEpoch));
+    running
+        .engine
+        .send_text(CONVERSATION, b"again".to_vec())
+        .await
+        .unwrap();
+    until("sent", || async { outbox(&dm).await.is_empty() }).await;
+    let sent = sends(&instance);
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0].client_message_id, sent[1].client_message_id);
+    assert_ne!(sent[0].mls_message, sent[1].mls_message);
+    match dm.bob_reads(&sent[1].mls_message).await {
+        Incoming::Application { content, .. } => assert_eq!(content.expose(), b"again"),
+        other => panic!("{other:?}"),
+    }
+    stop(running.engine).await;
+}
+
+/// Invariant 6 and review of v2, minor 3: a message first sent longer ago
+/// than the retention (the smaller of the one announced then and now) is
+/// never sent again.
+#[tokio::test(start_paused = true)]
+async fn a_message_past_the_retention_is_never_sent_again() {
+    let mut dm = Dm::new().await;
+    updated(&mut dm).await;
+    dm.alice
+        .store
+        .transaction(|transaction| {
+            kept::queue_message(
+                transaction,
+                CONVERSATION,
+                Uuid::from_u128(1),
+                b"old",
+                NOW_MS,
+            )?;
+            let mut entry = kept::outbox(transaction, CONVERSATION)?.pop().unwrap();
+            // First sent 6 days ago, when the retention was 5 days.
+            entry.first_sent = Some((NOW_MS - 6 * state::DAY_MS, 5));
+            kept::update_outbox(transaction, &entry)
+        })
+        .await
+        .unwrap();
+    let (running, instance) = running(&dm).await;
+    until("past the retention", || async {
+        outbox(&dm).await[0].status == OutboxStatus::Expired
+    })
+    .await;
+    assert!(sends(&instance).is_empty());
+    // As the application reads it.
+    let (conversation, entries) = running
+        .engine
+        .conversation(CONVERSATION)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(conversation.state, State::Joined);
+    assert_eq!(entries[0].body, b"old");
+    assert_eq!(entries[0].status, OutboxStatus::Expired);
+    stop(running.engine).await;
+}
+
+/// Invariant 4: while a commit waits, and while the server's removals wait
+/// for their commit, the outbox is paused.
+#[tokio::test(start_paused = true)]
+async fn the_outbox_waits_for_the_pending_commit() {
+    let dm = Dm::new().await;
+    joined(&dm).await;
+    // The instance takes no commit: the leaf's update stays pending.
+    let instance = FakeInstance::of(&dm);
+    *instance.conversations.lock().unwrap() = vec![dm.listed().await];
+    let running = start(&dm, &instance);
+    running.gateway.send(connected(9)).await.unwrap();
+    until("the update pending", || async {
+        pending(&dm).await.is_some()
+    })
+    .await;
+    running
+        .engine
+        .send_text(CONVERSATION, b"waits".to_vec())
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(sends(&instance).is_empty());
+    assert_eq!(outbox(&dm).await.len(), 1);
+    assert_eq!(
+        kept_conversation(&dm).await.unwrap().state,
+        State::Joined,
+        "nothing tried meanwhile"
+    );
+    stop(running.engine).await;
+}
+
+/// Review of v2, minor 2: a member's pending commit past the retention is
+/// never sent again blindly: the sequence read, it is abandoned and built
+/// again; a creation's is abandoned and the list read.
+#[tokio::test(start_paused = true)]
+async fn a_pending_commit_past_the_retention_is_never_sent_blindly() {
+    let dm = Dm::new().await;
+    joined(&dm).await;
+    let instance = FakeInstance::of(&dm);
+    *instance.conversations.lock().unwrap() = vec![dm.listed().await];
+    let running = start(&dm, &instance);
+    running.gateway.send(connected(9)).await.unwrap();
+    until("the update pending", || async {
+        pending(&dm).await.is_some()
+    })
+    .await;
+    stop(running.engine).await;
+    let first = pending(&dm).await.unwrap();
+    dm.alice
+        .store
+        .transaction(|transaction| {
+            transaction
+                .execute(
+                    "UPDATE pending_commits SET first_sent_at_ms = ?1, retention_days = 5",
+                    [i64::try_from(NOW_MS - 6 * state::DAY_MS).unwrap()],
+                )
+                .map_err(|error| LocalStoreError::Database(error.to_string()))
+        })
+        .await
+        .unwrap();
+    instance.takes_commits.store(true, Ordering::Release);
+    let before = instance.submitted.lock().unwrap().len();
+    let running = start(&dm, &instance);
+    running.gateway.send(connected(9)).await.unwrap();
+    until("built again and merged", || async {
+        instance.submitted.lock().unwrap().len() > before && pending(&dm).await.is_none()
+    })
+    .await;
+    let submitted = instance.submitted.lock().unwrap().clone();
+    assert!(
+        submitted[before..]
+            .iter()
+            .all(|submit| submit.mls_commit != first.commit),
+        "never sent again"
+    );
+    stop(running.engine).await;
+}

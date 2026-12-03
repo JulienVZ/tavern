@@ -37,8 +37,22 @@ use crate::local::{Binding, DATABASE_FILE, LocalStore, LocalStoreError};
 pub(crate) const NOW_MS: u64 = 1_794_000_000_000;
 pub(crate) const CONVERSATION: Uuid = Uuid::from_u128(0x0000_0000_0000_7000_8000_0000_0000_0c01);
 
+thread_local! {
+    /// When the test's clock started: each test runs on a thread of its own.
+    static STARTED: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// The tests' clock: [`NOW_MS`] when it is first read, then moving with
+/// tokio's (simulated) time.
 pub(crate) fn now() -> u64 {
-    NOW_MS
+    let started = STARTED.with(|started| {
+        *started.get().get_or_insert_with(|| {
+            let now = Instant::now();
+            started.set(Some(now));
+            now
+        })
+    });
+    NOW_MS + u64::try_from(started.elapsed().as_millis()).unwrap_or(0)
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -84,6 +98,15 @@ impl Device {
             certificate,
             store,
             _dir: dir,
+        }
+    }
+
+    /// What the engine signs with on this device.
+    pub(crate) fn signing(&self, external_sender: [u8; 32]) -> super::Signing {
+        super::Signing {
+            key: DeviceKey::from_seed(&Secret::from_slice(&self.seed).unwrap()),
+            certificate: self.certificate.clone(),
+            external_sender,
         }
     }
 
@@ -142,6 +165,9 @@ pub(crate) struct Dm {
     server: ExternalSenderKey,
     /// The GroupInfo of the creation.
     group_info: Vec<u8>,
+    /// The group's public state, as the server keeps it: the commits made
+    /// here merged into it.
+    public: Option<tavern_crypto::mls::PublicState>,
     /// The sequence so far, numbered from 1.
     pub(crate) sequence: Vec<proto::StoredMessage>,
 }
@@ -176,6 +202,7 @@ impl Dm {
             external_sender: server.public_bytes(),
             server,
             group_info: Vec::new(),
+            public: None,
             sequence: Vec::new(),
         };
         let claimed = vec![dm.alice.claimed(&dm.keys).await];
@@ -212,30 +239,107 @@ impl Dm {
             .unwrap();
         dm.push(0, proto::MessageKind::Commit, &creation.commit);
         dm.group_info = creation.group_info;
+        let (public, _) = tavern_crypto::mls::PublicState::create(
+            &dm.group_info,
+            &expected(&dm.participants),
+            dm.bob.leaf(),
+            &dm.keys,
+            &dm.external_sender,
+        )
+        .unwrap();
+        dm.public = Some(public);
         dm
+    }
+
+    /// Merges a commit of `committer` into the public state.
+    fn accepted(&mut self, commit: &Commit, committer: VerifiedLeaf) {
+        use tavern_crypto::mls::ServerSigner;
+        let public = self.public.as_mut().unwrap();
+        let validated = public
+            .validate_commit(
+                &commit.commit,
+                &commit.group_info,
+                committer,
+                &expected(&self.participants),
+                &self.keys,
+            )
+            .unwrap();
+        public
+            .merge(validated, &ServerSigner::new(&self.server))
+            .unwrap();
+    }
+
+    /// The server's `Remove` of `leaf`, at the group's epoch.
+    fn server_removes(&mut self, leaf: VerifiedLeaf) -> Vec<u8> {
+        use tavern_crypto::mls::ServerSigner;
+        let public = self.public.as_mut().unwrap();
+        let index = public.leaf_of(leaf).unwrap();
+        public
+            .remove(index, &ServerSigner::new(&self.server))
+            .unwrap()
+            .unwrap()
     }
 
     /// The server's `Remove` of Alice's device, at the creation's epoch
     /// (before any other commit): its place, sent by no device.
     pub(crate) fn server_removes_alice(&mut self) -> proto::StoredMessage {
-        use tavern_crypto::mls::{PublicState, ServerSigner};
-        let (mut state, _) = PublicState::create(
-            &self.group_info,
-            &expected(&self.participants),
-            self.bob.leaf(),
-            &self.keys,
-            &self.external_sender,
-        )
-        .unwrap();
-        let leaf = state.leaf_of(self.alice.leaf()).unwrap();
-        let proposal = state
-            .remove(leaf, &ServerSigner::new(&self.server))
-            .unwrap()
-            .unwrap();
-        let mut message = self.push(1, proto::MessageKind::Proposal, &proposal);
+        let proposal = self.server_removes(self.alice.leaf());
+        self.proposed(&proposal)
+    }
+
+    /// The server's `Remove` of Bob's device: its place, sent by no device.
+    pub(crate) fn server_removes_bob(&mut self) -> proto::StoredMessage {
+        let proposal = self.server_removes(self.bob.leaf());
+        self.proposed(&proposal)
+    }
+
+    /// A proposal of the server, at the group's epoch, in the sequence.
+    fn proposed(&mut self, proposal: &[u8]) -> proto::StoredMessage {
+        let epoch = self
+            .sequence
+            .iter()
+            .rev()
+            .find(|message| message.kind == proto::MessageKind::Commit as i32)
+            .map_or(0, |commit| commit.epoch + 1);
+        let mut message = self.push(epoch, proto::MessageKind::Proposal, proposal);
         message.sender_device_id.clear();
         self.sequence.last_mut().unwrap().sender_device_id.clear();
         message
+    }
+
+    /// Alice updates her leaf (her group's state, outside the engine), and
+    /// Bob processes it: its place in the sequence, as Alice's.
+    pub(crate) async fn alice_updates(&mut self) -> proto::StoredMessage {
+        let epoch = self.epoch().await;
+        let keys = self.keys.clone();
+        let commit: Commit = self
+            .alice
+            .mls(move |provider, signer, _| {
+                let mut group = Group::load(provider, identity())?.unwrap();
+                let commit = group.self_update(provider, signer, &keys)?;
+                group.merge_pending_commit(provider)?;
+                Ok(commit)
+            })
+            .await
+            .unwrap();
+        self.bob_reads(&commit.commit).await;
+        self.accepted(&commit, self.alice.leaf());
+        let mut message = self.push(epoch, proto::MessageKind::Commit, &commit.commit);
+        message.sender_device_id = self.alice.device_id.as_bytes().to_vec();
+        self.sequence.last_mut().unwrap().sender_device_id = message.sender_device_id.clone();
+        message
+    }
+
+    /// Bob processes `bytes` of the conversation's sequence.
+    pub(crate) async fn bob_reads(&self, bytes: &[u8]) -> tavern_crypto::mls::Incoming {
+        let (keys, bytes) = (self.keys.clone(), bytes.to_vec());
+        self.bob
+            .mls(move |provider, _, _| {
+                let mut group = Group::load(provider, identity())?.unwrap();
+                Ok(group.process(provider, &bytes, &keys)?)
+            })
+            .await
+            .unwrap()
     }
 
     /// A message of Alice's own device, its bytes as given.
@@ -306,6 +410,7 @@ impl Dm {
             })
             .await
             .unwrap();
+        self.accepted(&commit, self.bob.leaf());
         self.push(epoch, proto::MessageKind::Commit, &commit.commit)
     }
 
@@ -367,6 +472,26 @@ pub(crate) struct FakeInstance {
     /// Answers to `Heartbeat` in order, each after the events queued
     /// before it, as the gateway does.
     pub(crate) heartbeats: tokio::sync::Mutex<()>,
+    /// The KeyPackages each claim gets, by user, taken in turn.
+    pub(crate) claims: Mutex<HashMap<Uuid, Vec<Vec<ClaimedKeyPackage>>>>,
+    /// Answers to `SubmitCommit` and `SendMessage` before the default
+    /// (accepted and sequenced as Alice's), in turn.
+    pub(crate) answers: Mutex<std::collections::VecDeque<Result<ServerPayload, RequestError>>>,
+    /// The commits and Welcomes submitted, in order.
+    pub(crate) submitted: Mutex<Vec<proto::SubmitCommit>>,
+    /// Alice's device, the author of what this instance sequences for it.
+    pub(crate) device: Mutex<Option<Uuid>>,
+    /// Whether it takes commits; else, as an instance not reached, it
+    /// answers `NotSent` (nothing spent, nothing sent again before a pass):
+    /// the tests that are not about commits keep the sequence they wrote.
+    pub(crate) takes_commits: AtomicBool,
+    /// Messages of other devices the instance sequences right before it
+    /// answers the next `SubmitCommit` or `SendMessage`.
+    pub(crate) before_answer: Mutex<Vec<proto::StoredMessage>>,
+    /// The next accepted commit's acknowledgement is lost (`TimedOut`).
+    pub(crate) lose_ack: AtomicBool,
+    /// Each commit accepted, by its hash: sent again, its acknowledgement.
+    pub(crate) acks: Mutex<HashMap<[u8; 32], proto::CommitAck>>,
 }
 
 impl FakeInstance {
@@ -375,7 +500,69 @@ impl FakeInstance {
         instance.connected.store(true, Ordering::Release);
         *instance.keys.lock().unwrap() = dm.keys.clone();
         *instance.sequence.lock().unwrap() = dm.sequence.clone();
+        *instance.device.lock().unwrap() = Some(dm.alice.device_id);
         instance
+    }
+
+    /// A conversation's group epoch as the sequence says: after its last
+    /// commit.
+    pub(crate) fn epoch_of(&self, conversation: &[u8]) -> u64 {
+        self.sequence
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|message| {
+                message.conversation_id == conversation
+                    && message.kind == proto::MessageKind::Commit as i32
+            })
+            .map_or(0, |commit| commit.epoch + 1)
+    }
+
+    /// Sequences what waits to come before the next answer.
+    fn before(&self, conversation: &[u8]) {
+        let waiting = std::mem::take(&mut *self.before_answer.lock().unwrap());
+        let mut sequence = self.sequence.lock().unwrap();
+        for mut message in waiting {
+            message.conversation_id = conversation.to_vec();
+            message.seq = sequence
+                .iter()
+                .filter(|kept| kept.conversation_id == conversation)
+                .count() as u64
+                + 1;
+            sequence.push(message);
+        }
+    }
+
+    /// Appends a message of Alice's device to a conversation's sequence.
+    pub(crate) fn sequenced(
+        &self,
+        conversation: &[u8],
+        epoch: u64,
+        kind: proto::MessageKind,
+        bytes: &[u8],
+    ) -> proto::StoredMessage {
+        let mut sequence = self.sequence.lock().unwrap();
+        let message = proto::StoredMessage {
+            conversation_id: conversation.to_vec(),
+            seq: sequence
+                .iter()
+                .filter(|kept| kept.conversation_id == conversation)
+                .count() as u64
+                + 1,
+            epoch,
+            kind: kind as i32,
+            sender_device_id: self
+                .device
+                .lock()
+                .unwrap()
+                .map(|device| device.as_bytes().to_vec())
+                .unwrap_or_default(),
+            server_time_ms: NOW_MS,
+            mls_message: bytes.to_vec(),
+        };
+        sequence.push(message.clone());
+        message
     }
 
     /// The requests of a kind sent so far.
@@ -433,7 +620,10 @@ impl Instance for FakeInstance {
                 let sequence = self.sequence.lock().unwrap();
                 let after: Vec<_> = sequence
                     .iter()
-                    .filter(|message| message.seq > fetch.after_seq)
+                    .filter(|message| {
+                        message.conversation_id == fetch.conversation_id
+                            && message.seq > fetch.after_seq
+                    })
                     .cloned()
                     .collect();
                 let limit = fetch.limit as usize;
@@ -445,6 +635,54 @@ impl Instance for FakeInstance {
             ClientPayload::AckMessages(_) | ClientPayload::AckWelcome(_) => {
                 Ok(ServerPayload::Ack(proto::Ack {}))
             }
+            ClientPayload::SubmitCommit(submit) => {
+                self.submitted.lock().unwrap().push(submit.clone());
+                if !self.takes_commits.load(Ordering::Acquire) {
+                    return Err(RequestError::NotSent);
+                }
+                let hash = tavern_crypto::token::hash(&submit.mls_commit);
+                // Sent again: the original acknowledgement (minor 9).
+                if let Some(ack) = self.acks.lock().unwrap().get(&hash) {
+                    return Ok(ServerPayload::CommitAck(*ack));
+                }
+                self.before(&submit.conversation_id);
+                if let Some(answer) = self.answers.lock().unwrap().pop_front() {
+                    return answer;
+                }
+                let message = self.sequenced(
+                    &submit.conversation_id,
+                    submit.epoch,
+                    proto::MessageKind::Commit,
+                    &submit.mls_commit,
+                );
+                let ack = proto::CommitAck {
+                    seq: message.seq,
+                    new_epoch: submit.epoch + 1,
+                    server_time_ms: NOW_MS,
+                };
+                self.acks.lock().unwrap().insert(hash, ack);
+                if self.lose_ack.swap(false, Ordering::AcqRel) {
+                    return Err(RequestError::TimedOut);
+                }
+                Ok(ServerPayload::CommitAck(ack))
+            }
+            ClientPayload::SendMessage(send) => {
+                self.before(&send.conversation_id);
+                if let Some(answer) = self.answers.lock().unwrap().pop_front() {
+                    return answer;
+                }
+                let epoch = self.epoch_of(&send.conversation_id);
+                let message = self.sequenced(
+                    &send.conversation_id,
+                    epoch,
+                    proto::MessageKind::Application,
+                    &send.mls_message,
+                );
+                Ok(ServerPayload::SendMessageAck(proto::SendMessageAck {
+                    seq: message.seq,
+                    server_time_ms: NOW_MS,
+                }))
+            }
             _ => Err(RequestError::Unexpected),
         }
     }
@@ -453,6 +691,18 @@ impl Instance for FakeInstance {
         let sent = self.requests.lock().unwrap().len();
         self.lists.lock().unwrap().push(sent);
         Ok(self.conversations.lock().unwrap().clone())
+    }
+
+    async fn claim_key_packages(
+        &self,
+        user: Uuid,
+        _roster: Keys,
+    ) -> Result<Vec<ClaimedKeyPackage>, ClientError> {
+        let mut claims = self.claims.lock().unwrap();
+        Ok(match claims.get_mut(&user) {
+            Some(turns) if !turns.is_empty() => turns.remove(0),
+            _ => Vec::new(),
+        })
     }
 
     fn replay(&self) {

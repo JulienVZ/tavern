@@ -659,18 +659,33 @@ impl Group {
         })
     }
 
-    /// Encrypts content for the current epoch, padded (section 8).
+    /// Encrypts content for the current epoch, padded (section 8);
+    /// [`MlsError::ProposalsPending`] while the server's removals wait for
+    /// their commit.
     pub fn encrypt<P: OpenMlsProvider>(
         &mut self,
         provider: &P,
         signer: &DeviceSigner<'_>,
         content: &[u8],
     ) -> Result<Vec<u8>, MlsError> {
+        use openmls::prelude::{CreateMessageError as C, MlsGroupStateError as G};
         let padded = padding::pad(content)?;
         let message = self
             .inner
             .create_message(provider, signer, &padded)
-            .map_err(library)?;
+            .map_err(|error| match error {
+                C::LibraryError(_) | C::GroupStateError(G::LibraryError(_)) => library(error),
+                // The server's removals wait for their commit (section 6).
+                C::GroupStateError(G::PendingProposal) => MlsError::ProposalsPending,
+                // A group this device has left, or a state it should not
+                // hold: its view is not the group's.
+                C::GroupStateError(
+                    G::UseAfterEviction
+                    | G::PendingCommit
+                    | G::NoPendingCommit
+                    | G::PendingProposalNotFound,
+                ) => MlsError::OutOfSync(error.to_string()),
+            })?;
         to_bytes(&message)
     }
 

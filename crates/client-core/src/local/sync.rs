@@ -1138,3 +1138,88 @@ pub(crate) fn alarms(
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| database(&error))
 }
+
+/// The outbox entry `id`, if it is still there.
+pub(crate) fn outbox_entry(
+    connection: &Connection,
+    id: i64,
+) -> Result<Option<OutboxEntry>, LocalStoreError> {
+    connection
+        .query_row(
+            &format!("SELECT {OUTBOX_COLUMNS} FROM outbox WHERE id = ?1"),
+            [id],
+            outbox_row,
+        )
+        .optional()
+        .map_err(|error| database(&error))
+}
+
+/// What a row of a conversation is (the kinds of `messages`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum MessageKind {
+    /// A message, its text.
+    Text(Vec<u8>),
+    /// A message that could not be decrypted.
+    Unreadable,
+    /// Numbers missed, from the row's up to this one.
+    Gap { until: u64 },
+}
+
+/// A row of a conversation, as the application shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MessageRow {
+    pub(crate) seq: u64,
+    pub(crate) sender_device: Option<Uuid>,
+    pub(crate) sent_at_ms: u64,
+    pub(crate) kind: MessageKind,
+    /// The local id of this device's own message.
+    pub(crate) outbox_id: Option<i64>,
+}
+
+/// The rows of `conversation` before `before` (all if `None`), the latest
+/// `limit` of them, in order: the history, page by page.
+pub(crate) fn messages(
+    connection: &Connection,
+    conversation: Uuid,
+    before: Option<u64>,
+    limit: u32,
+) -> Result<Vec<MessageRow>, LocalStoreError> {
+    let mut statement = connection
+        .prepare(
+            "SELECT seq, sender_device_id, sent_at_ms, body, kind, gap_until, outbox_id \
+             FROM messages WHERE conversation_id = ?1 AND seq < ?2 \
+             ORDER BY seq DESC LIMIT ?3",
+        )
+        .map_err(|error| database(&error))?;
+    let mut rows = statement
+        .query_map(
+            params![
+                conversation.as_bytes().as_slice(),
+                before.map_or(i64::MAX, int),
+                i64::from(limit)
+            ],
+            |row| {
+                let sender: Option<Vec<u8>> = row.get(1)?;
+                let kind = match (row.get::<_, i64>(4)?, row.get::<_, Option<i64>>(5)?) {
+                    (1, _) => MessageKind::Text(row.get(3)?),
+                    (2, _) => MessageKind::Unreadable,
+                    (3, Some(until)) => MessageKind::Gap {
+                        until: unsigned(until)?,
+                    },
+                    _ => return Err(rusqlite::Error::InvalidQuery),
+                };
+                Ok(MessageRow {
+                    seq: unsigned(row.get(0)?)?,
+                    sender_device: sender.as_deref().map(uuid).transpose()?,
+                    sent_at_ms: unsigned(row.get(2)?)?,
+                    kind,
+                    outbox_id: row.get(6)?,
+                })
+            },
+        )
+        .map_err(|error| database(&error))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| database(&error))?;
+    rows.reverse();
+    Ok(rows)
+}

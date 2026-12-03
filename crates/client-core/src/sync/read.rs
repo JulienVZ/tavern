@@ -35,6 +35,9 @@ pub(crate) struct Read {
     /// Another device's commit took the epoch of the pending commit: it is
     /// abandoned, and built again once the sequence is read.
     pub(crate) superseded_pending: bool,
+    /// The server asked to remove another leaf: a member's commit carries
+    /// it, after a random delay (I10).
+    pub(crate) removal_proposed: bool,
 }
 
 /// Who is reading, and the group it expects.
@@ -68,6 +71,7 @@ pub(crate) fn read_batch<R: Roster>(
         written: 0,
         merged_pending: false,
         superseded_pending: false,
+        removal_proposed: false,
     };
     // A device being removed reads up to its removal, no further.
     let limit = match conversation.state {
@@ -228,6 +232,7 @@ pub(crate) fn read_batch<R: Roster>(
                             read.stop = Some(Trigger::SelfRemoval { seq: message.seq });
                             break;
                         }
+                        read.removal_proposed = true;
                     }
                     Ok(_) => {}
                     Err(error) => {

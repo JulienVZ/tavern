@@ -23,7 +23,7 @@ use super::testing::{CONVERSATION, Dm, FakeInstance, NOW_MS, now};
 use super::*;
 use crate::local::sync::{self as kept, Conversation, State};
 
-fn connected(minor: u32) -> GatewayEvent {
+pub(super) fn connected(minor: u32) -> GatewayEvent {
     GatewayEvent::Connected {
         new_devices: Vec::new(),
         security_notices: Vec::new(),
@@ -36,7 +36,7 @@ fn connected(minor: u32) -> GatewayEvent {
 }
 
 /// Alice's conversation, joined at the creation (number 1).
-async fn joined(dm: &Dm) {
+pub(super) async fn joined(dm: &Dm) {
     let mut conversation = Conversation::new(CONVERSATION, State::Joined, NOW_MS);
     conversation.cursor = 1;
     conversation.acked_seq = 1;
@@ -47,19 +47,20 @@ async fn joined(dm: &Dm) {
         .unwrap();
 }
 
-struct Running {
-    engine: Engine<FakeInstance>,
-    instance: Arc<FakeInstance>,
-    gateway: mpsc::Sender<GatewayEvent>,
-    events: mpsc::Receiver<EngineEvent>,
+pub(super) struct Running {
+    pub(super) engine: Engine<FakeInstance>,
+    pub(super) instance: Arc<FakeInstance>,
+    pub(super) gateway: mpsc::Sender<GatewayEvent>,
+    pub(super) events: mpsc::Receiver<EngineEvent>,
 }
 
-fn start(dm: &Dm, instance: &Arc<FakeInstance>) -> Running {
+pub(super) fn start(dm: &Dm, instance: &Arc<FakeInstance>) -> Running {
     let (gateway, gateway_events) = mpsc::channel(1024);
     let (engine, events) = Engine::start(
         dm.alice.store.clone(),
         Arc::clone(instance),
         dm.alice.device_id,
+        dm.alice.signing(dm.external_sender),
         gateway_events,
         now,
     );
@@ -71,7 +72,7 @@ fn start(dm: &Dm, instance: &Arc<FakeInstance>) -> Running {
     }
 }
 
-async fn kept_conversation(dm: &Dm) -> Option<Conversation> {
+pub(super) async fn kept_conversation(dm: &Dm) -> Option<Conversation> {
     dm.alice
         .store
         .transaction(|transaction| kept::conversation(transaction, CONVERSATION))
@@ -80,7 +81,7 @@ async fn kept_conversation(dm: &Dm) -> Option<Conversation> {
 }
 
 /// Waits (in simulated time) until `done` holds.
-async fn until<F, Fut>(what: &str, mut done: F)
+pub(super) async fn until<F, Fut>(what: &str, mut done: F)
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = bool>,
@@ -94,7 +95,7 @@ where
     panic!("never: {what}");
 }
 
-async fn texts(dm: &Dm) -> Vec<(u64, Vec<u8>)> {
+pub(super) async fn texts(dm: &Dm) -> Vec<(u64, Vec<u8>)> {
     dm.alice
         .store
         .transaction(|transaction| {
@@ -117,13 +118,13 @@ async fn texts(dm: &Dm) -> Vec<(u64, Vec<u8>)> {
 }
 
 /// Stops the engine: its tasks end, in bounded time.
-async fn stop(engine: Engine<FakeInstance>) {
+pub(super) async fn stop(engine: Engine<FakeInstance>) {
     tokio::time::timeout(Duration::from_secs(60), engine.stop())
         .await
         .expect("the engine stops, its tasks ended");
 }
 
-fn is_fetch(payload: &ClientPayload) -> bool {
+pub(super) fn is_fetch(payload: &ClientPayload) -> bool {
     matches!(payload, ClientPayload::FetchMessages(_))
 }
 
@@ -625,7 +626,7 @@ async fn a_local_failure_is_tried_again_later_and_later() {
 }
 
 /// Runs `sql` on Alice's store.
-async fn exec(dm: &Dm, sql: &'static str) {
+pub(super) async fn exec(dm: &Dm, sql: &'static str) {
     dm.alice
         .store
         .transaction(move |transaction| {
@@ -1023,6 +1024,7 @@ async fn a_pending_commit_lost_to_another_is_built_again_after_the_batch() {
         })
         .await
         .unwrap();
+    let lost = tavern_crypto::token::hash(&mine.commit);
     dm.alice
         .store
         .transaction(move |transaction| {
@@ -1050,17 +1052,15 @@ async fn a_pending_commit_lost_to_another_is_built_again_after_the_batch() {
     *instance.conversations.lock().unwrap() = vec![dm.listed().await];
     let running = start(&dm, &instance);
     running.gateway.send(connected(9)).await.unwrap();
-    until("built again", || async {
-        lock(&running.engine.shared.performed).contains(&Action::RebuildPendingCommit)
+    until("built again at the new epoch", || async {
+        dm.alice
+            .store
+            .transaction(|transaction| kept::pending_commit(transaction, CONVERSATION))
+            .await
+            .unwrap()
+            .is_some_and(|pending| pending.epoch == epoch + 1 && pending.commit_hash != lost)
     })
     .await;
     assert_eq!(kept_conversation(&dm).await.unwrap().cursor, 2);
-    let pending = dm
-        .alice
-        .store
-        .transaction(|transaction| kept::pending_commit(transaction, CONVERSATION))
-        .await
-        .unwrap();
-    assert_eq!(pending, None);
     stop(running.engine).await;
 }

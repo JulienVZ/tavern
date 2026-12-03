@@ -177,6 +177,7 @@ fn commit_refused(error: MlsError, current_epoch: u64) -> Refused {
         | MlsError::Parameters
         | MlsError::Expired
         | MlsError::GroupExists
+        | MlsError::ProposalsPending
         | MlsError::UnexpectedGroup => Refused::invalid_commit(),
     }
 }
