@@ -392,6 +392,45 @@ impl SyncEngine {
         &self.live.gateway
     }
 
+    /// Tests only: the engine stops at `point` the next time it gets there,
+    /// as after a crash.
+    #[cfg(feature = "test-faults")]
+    pub fn crash_at(&self, point: super::CrashPoint) {
+        self.engine.crash_at(point);
+    }
+
+    /// Tests only: the step that gets to `point` next waits there, the rest
+    /// of the engine going on, until [`SyncEngine::resume`].
+    #[cfg(feature = "test-faults")]
+    pub fn pause_at(&self, point: super::CrashPoint) {
+        self.engine.pause_at(point);
+    }
+
+    /// Tests only: ends a pause.
+    #[cfg(feature = "test-faults")]
+    pub fn resume(&self) {
+        self.engine.resume();
+    }
+
+    /// Tests only: waits until the engine stopped, or paused, at a point.
+    #[cfg(feature = "test-faults")]
+    pub async fn crashed(&self) -> super::CrashPoint {
+        self.engine.crashed().await
+    }
+
+    /// Tests only: each send of a pending commit so far, with its outcome.
+    #[cfg(feature = "test-faults")]
+    pub fn commits_sent(&self) -> Vec<super::CommitSent> {
+        self.engine.commits_sent()
+    }
+
+    /// Tests only: the next external commit is kept with a byte changed, so
+    /// that the instance refuses it as invalid.
+    #[cfg(feature = "test-faults")]
+    pub fn corrupt_next_external_commit(&self) {
+        self.engine.corrupt_next_external_commit();
+    }
+
     /// Creates the DM with a friend, or returns it if it exists (one per
     /// pair of users); without a group, this device creates it at once.
     pub async fn create_dm(&self, user_id: Uuid) -> Result<rest::Conversation, ClientError> {

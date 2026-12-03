@@ -6677,6 +6677,7 @@ version = "0.0.1"
 dependencies = [
  "axum",
  "openmls_memory_storage",
+ "prost",
  "sqlx",
  "tavern-client-core",
  "tavern-crypto",
@@ -6685,6 +6686,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "totp-rs",
+ "tracing-subscriber",
  "uuid",
 ]
 

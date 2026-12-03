@@ -539,6 +539,54 @@ impl LocalStore {
     }
 }
 
+/// Tests only (`test-faults`): SQL on the store, to set up what a test
+/// needs (a state rolled back, a date moved) and to read what it checks.
+#[cfg(feature = "test-faults")]
+impl LocalStore {
+    /// Runs `sql` in one transaction.
+    pub async fn execute_for_tests(&self, sql: &str) -> Result<(), LocalStoreError> {
+        let sql = sql.to_owned();
+        self.transaction(move |transaction| {
+            transaction
+                .execute_batch(&sql)
+                .map_err(|error| database(&error))
+        })
+        .await
+    }
+
+    /// The first column of each row `sql` gives, as an integer.
+    pub async fn integers_for_tests(&self, sql: &str) -> Result<Vec<i64>, LocalStoreError> {
+        let sql = sql.to_owned();
+        self.transaction(move |transaction| {
+            let mut statement = transaction
+                .prepare(&sql)
+                .map_err(|error| database(&error))?;
+            let rows = statement
+                .query_map([], |row| row.get::<_, i64>(0))
+                .map_err(|error| database(&error))?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|error| database(&error))
+        })
+        .await
+    }
+
+    /// The first column of each row `sql` gives, as bytes.
+    pub async fn blobs_for_tests(&self, sql: &str) -> Result<Vec<Vec<u8>>, LocalStoreError> {
+        let sql = sql.to_owned();
+        self.transaction(move |transaction| {
+            let mut statement = transaction
+                .prepare(&sql)
+                .map_err(|error| database(&error))?;
+            let rows = statement
+                .query_map([], |row| row.get::<_, Vec<u8>>(0))
+                .map_err(|error| database(&error))?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|error| database(&error))
+        })
+        .await
+    }
+}
+
 /// A message's text, written in the transaction that processed it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct StoredText<'a> {

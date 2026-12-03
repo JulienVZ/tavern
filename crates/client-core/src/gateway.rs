@@ -42,7 +42,12 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const READY_TIMEOUT: Duration = Duration::from_secs(15);
 const BACKOFF_MIN: Duration = Duration::from_secs(1);
 const BACKOFF_MAX: Duration = Duration::from_secs(60);
-const EVENT_QUEUE: usize = 64;
+/// Events waiting for the client at most: room for a whole replay of
+/// `Ready` (the Welcomes not acknowledged: the client's inbox holds 500),
+/// so that a connection lives long enough to acknowledge them; past it, an
+/// event that cannot be dropped closes the connection (task 10b, the replay
+/// of 500 Welcomes).
+const EVENT_QUEUE: usize = 1024;
 /// How long a request waits for its answer.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -365,6 +370,44 @@ enum Command {
     },
 }
 
+/// Tests (`test-faults`): until when the connection takes no request, as
+/// if its writes were blocked (a slow link) while it stays connected.
+#[derive(Debug, Clone, Default)]
+struct Stall(
+    #[cfg(feature = "test-faults")] Arc<std::sync::Mutex<Option<tokio::time::Instant>>>,
+    /// Wakes the connection's loop when a stall is set.
+    #[cfg(feature = "test-faults")]
+    Arc<tokio::sync::Notify>,
+);
+
+impl Stall {
+    /// The end of the stall, if one holds now.
+    #[cfg_attr(
+        not(feature = "test-faults"),
+        expect(clippy::unused_self, reason = "a stall only in tests")
+    )]
+    fn until(&self) -> Option<tokio::time::Instant> {
+        #[cfg(feature = "test-faults")]
+        {
+            let until = *self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            until.filter(|until| *until > tokio::time::Instant::now())
+        }
+        #[cfg(not(feature = "test-faults"))]
+        None
+    }
+
+    /// Resolves when a stall is set (never without `test-faults`).
+    async fn set(&self) {
+        #[cfg(feature = "test-faults")]
+        self.1.notified().await;
+        #[cfg(not(feature = "test-faults"))]
+        std::future::pending::<()>().await;
+    }
+}
+
 /// Handle to the background connection. Dropping it closes the connection.
 #[derive(Debug)]
 pub struct Gateway {
@@ -372,6 +415,8 @@ pub struct Gateway {
     connected: Arc<AtomicBool>,
     request_timeout: Duration,
     task: tokio::task::JoinHandle<()>,
+    #[cfg_attr(not(feature = "test-faults"), expect(dead_code, reason = "tests only"))]
+    stall: Stall,
 }
 
 impl Drop for Gateway {
@@ -401,12 +446,14 @@ impl Gateway {
         let (commands, command_queue) = mpsc::channel(64);
         let (events, event_queue) = mpsc::channel(EVENT_QUEUE);
         let connected = Arc::new(AtomicBool::new(false));
+        let stall = Stall::default();
         let task = tokio::spawn(run(
             url,
             session_token,
             command_queue,
             events,
             Arc::clone(&connected),
+            stall.clone(),
         ));
         Ok((
             Self {
@@ -414,6 +461,7 @@ impl Gateway {
                 connected,
                 request_timeout,
                 task,
+                stall,
             },
             event_queue,
         ))
@@ -461,6 +509,20 @@ impl Gateway {
                 RequestError::TimedOut
             }),
         }
+    }
+
+    /// Tests only: for `duration`, the connection takes no request, as if
+    /// its writes were blocked, and stays connected: a request waiting
+    /// longer than its deadline is never sent ([`RequestError::NotSent`]).
+    #[cfg(feature = "test-faults")]
+    pub fn stall_writes(&self, duration: Duration) {
+        *self
+            .stall
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(tokio::time::Instant::now() + duration);
+        self.stall.1.notify_one();
     }
 
     /// Closes the connection, which reconnects with its usual backoff (the
@@ -580,6 +642,9 @@ impl Gateway {
 enum Ended {
     /// Worth reconnecting.
     Dropped,
+    /// The instance turned the `Hello` away (`RATE_LIMITED`): reconnecting
+    /// after this long at the earliest. Never the end of the session.
+    Wait(Duration),
     /// The session is over.
     Session(SessionEnd),
     /// The application dropped the gateway.
@@ -592,6 +657,7 @@ async fn run(
     mut commands: mpsc::Receiver<Command>,
     events: mpsc::Sender<GatewayEvent>,
     up: Arc<AtomicBool>,
+    stall: Stall,
 ) {
     let mut backoff = BACKOFF_MIN;
     loop {
@@ -603,6 +669,7 @@ async fn run(
             &events,
             &mut connected,
             &up,
+            &stall,
         )
         .await;
         up.store(false, Ordering::Release);
@@ -620,7 +687,11 @@ async fn run(
         // Exponential backoff with jitter, so that the clients of an instance
         // do not all reconnect at the same instant after a restart.
         let jitter = u64::from(token::random_bytes::<1>()[0]) * 4;
-        let reconnect_at = tokio::time::Instant::now() + backoff + Duration::from_millis(jitter);
+        let wait = match ended {
+            Ended::Wait(at_least) => backoff.max(at_least),
+            _ => backoff,
+        };
+        let reconnect_at = tokio::time::Instant::now() + wait + Duration::from_millis(jitter);
         match ended {
             Ended::Stopped => return,
             // The task ends: nothing to keep alive while it waits.
@@ -639,7 +710,7 @@ async fn run(
                     return;
                 }
             }
-            Ended::Dropped => {}
+            Ended::Dropped | Ended::Wait(_) => {}
         }
         tokio::time::sleep_until(reconnect_at).await;
         backoff = (backoff * 2).min(BACKOFF_MAX);
@@ -712,6 +783,7 @@ async fn connection(
     events: &mpsc::Sender<GatewayEvent>,
     connected: &mut bool,
     up: &AtomicBool,
+    stall: &Stall,
 ) -> Ended {
     let Some(mut socket) = open(url).await else {
         return Ended::Dropped;
@@ -731,6 +803,15 @@ async fn connection(
             payload: Some(ServerPayload::Ready(ready)),
             ..
         }) => ready,
+        // Too many `Hello`s: the session is still valid; reconnecting
+        // later (task 10b: the device connects too often while it cannot
+        // keep up, it must not end up signed out).
+        Ok(proto::ServerFrame {
+            payload: Some(ServerPayload::Error(error)),
+            ..
+        }) if error.code == proto::ErrorCode::RateLimited as i32 => {
+            return Ended::Wait(Duration::from_millis(u64::from(error.retry_after_ms)));
+        }
         // The instance answers an invalid session with an error, then closes.
         Ok(proto::ServerFrame {
             payload: Some(ServerPayload::Error(_)),
@@ -800,7 +881,11 @@ async fn connection(
     // up; it is told with `EventsMissed` as soon as there is room.
 
     loop {
+        let stalled = stall.until();
         tokio::select! {
+            // Tests: no request taken until the stall ends.
+            () = tokio::time::sleep_until(stalled.unwrap_or_else(tokio::time::Instant::now)), if stalled.is_some() => {}
+            () = stall.set(), if stalled.is_none() => {}
             _ = heartbeat.tick() => {
                 // Requests whose callers stopped waiting: no answer will be
                 // read for them.
@@ -816,7 +901,7 @@ async fn connection(
                     return Ended::Dropped;
                 }
             }
-            command = commands.recv() => {
+            command = commands.recv(), if stalled.is_none() => {
                 let payload = match command {
                     Some(Command::Request { payload, reply, state }) => {
                         // Its caller gave up before it could be sent: never.
@@ -1330,7 +1415,8 @@ mod tests {
             Box::new(|frame| {
                 Some(match frame.payload {
                     Some(ClientPayload::FetchMessages(_)) => {
-                        let mut frames: Vec<_> = (1..=300)
+                        let burst = u64::try_from(EVENT_QUEUE).unwrap() + 300;
+                        let mut frames: Vec<_> = (1..=burst)
                             .map(|seq| {
                                 server_frame(
                                     0,
@@ -1386,7 +1472,7 @@ mod tests {
                 other => panic!("unexpected {other:?}"),
             }
         }
-        assert!(sequenced < 300, "{sequenced}");
+        assert!(sequenced < EVENT_QUEUE + 300, "{sequenced}");
         // Room again: told what it missed, at the next heartbeat at most.
         let told = tokio::time::timeout(Duration::from_secs(3), async {
             loop {
@@ -1586,5 +1672,79 @@ mod tests {
         assert_eq!(session_end(4), SessionEnd::Replaced);
         assert_eq!(session_end(0), SessionEnd::Invalid);
         assert_eq!(session_end(99), SessionEnd::Invalid);
+    }
+
+    /// Task 10b: a `Hello` the instance turns away (`RATE_LIMITED`, too
+    /// many connections in a minute) never ends the session: the device
+    /// reconnects once the instance's wait is over.
+    #[tokio::test]
+    #[expect(
+        clippy::result_large_err,
+        reason = "the handshake callback's type is tungstenite's"
+    )]
+    async fn a_hello_turned_away_reconnects_after_the_wait() {
+        use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse(&format!(
+            "ws://{}/gateway/v1",
+            listener.local_addr().unwrap()
+        ))
+        .unwrap();
+        let times = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&times);
+        tokio::spawn(async move {
+            for number in 0.. {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                seen.lock().unwrap().push(tokio::time::Instant::now());
+                let mut socket = tokio_tungstenite::accept_hdr_async(
+                    stream,
+                    |_: &Request, mut response: Response| {
+                        response.headers_mut().insert(
+                            "sec-websocket-protocol",
+                            GATEWAY_SUBPROTOCOL.parse().unwrap(),
+                        );
+                        Ok(response)
+                    },
+                )
+                .await
+                .unwrap();
+                let Some(Ok(Message::Binary(hello))) = socket.next().await else {
+                    return;
+                };
+                let hello = proto::ClientFrame::decode(hello.as_ref()).unwrap();
+                let payload = if number == 0 {
+                    ServerPayload::Error(proto::Error {
+                        code: proto::ErrorCode::RateLimited as i32,
+                        message: "connecting too often".to_owned(),
+                        retry_after_ms: 1_500,
+                        current_epoch: 0,
+                    })
+                } else {
+                    ServerPayload::Ready(proto::Ready::default())
+                };
+                let frame = server_frame(hello.request_id, payload);
+                socket
+                    .send(Message::Binary(frame.encode_to_vec().into()))
+                    .await
+                    .unwrap();
+                if number == 0 {
+                    let _ = socket.close(None).await;
+                } else {
+                    // Kept open until the test ends.
+                    tokio::spawn(async move { while socket.next().await.is_some() {} });
+                }
+            }
+        });
+        let (_gateway, mut events) = Gateway::start(url, B64(vec![0; 32])).unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(10), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(first, GatewayEvent::Connected { .. }), "{first:?}");
+        let times = times.lock().unwrap().clone();
+        assert_eq!(times.len(), 2);
+        assert!(times[1] - times[0] >= Duration::from_millis(1_500));
     }
 }

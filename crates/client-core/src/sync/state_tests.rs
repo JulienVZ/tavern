@@ -382,7 +382,7 @@ fn awaiting_a_welcome() {
     assert_eq!(step.conversation.state, State::Joined);
     assert_eq!(step.conversation.cursor, 4);
     assert_eq!(step.conversation.acked_seq, 4);
-    assert_eq!(step.actions, [UpdateDue, Read]);
+    assert_eq!(step.actions, [Read, UpdateDue]);
     for trigger in [Trigger::WelcomeFailed, Trigger::BarrierPassed] {
         assert_eq!(
             after(&conversation, None, trigger),
@@ -978,7 +978,7 @@ fn a_welcome_is_processed_in_every_state() {
             (3, 40, Report::None, 0),
             "{state:?}"
         );
-        assert_eq!(joined.actions, [UpdateDue, Read], "{state:?}");
+        assert_eq!(joined.actions, [Read, UpdateDue], "{state:?}");
     }
     let creating = in_state(State::Creating);
     let pending = Some(CommitKind::Creation);

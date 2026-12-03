@@ -692,3 +692,37 @@ async fn identity_keys_are_pinned_once() {
     assert!(!kept, "another key is never pinned over the first");
     assert_eq!(pinned, vec![(alice, vec![1; 32])]);
 }
+
+/// A gap is written around the rows already kept (this device's own
+/// messages, an earlier gap): every missing number shows, none is hidden
+/// behind a row that starts the range.
+#[tokio::test]
+async fn a_gap_is_written_around_the_rows_kept() {
+    let (_dir, store) = store();
+    let id = conversation_id(1);
+    let rows = with(&store, move |tx| {
+        for seq in [6, 8] {
+            tx.execute(
+                "INSERT INTO messages (conversation_id, seq, sent_at_ms, body) VALUES (?1, ?2, 1, x'01')",
+                rusqlite::params![id.as_bytes().as_slice(), seq],
+            )
+            .map_err(|error| LocalStoreError::Database(error.to_string()))?;
+        }
+        store_gap(tx, id, 10, 11, NOW_MS)?;
+        store_gap(tx, id, 6, 13, NOW_MS)?;
+        messages(tx, id, None, 100)
+    })
+    .await
+    .unwrap();
+    let kinds: Vec<(u64, MessageKind)> = rows.into_iter().map(|row| (row.seq, row.kind)).collect();
+    assert_eq!(
+        kinds,
+        [
+            (6, MessageKind::Text(vec![1])),
+            (7, MessageKind::Gap { until: 7 }),
+            (8, MessageKind::Text(vec![1])),
+            (9, MessageKind::Gap { until: 9 }),
+            (10, MessageKind::Gap { until: 13 }),
+        ]
+    );
+}

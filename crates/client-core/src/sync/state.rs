@@ -297,7 +297,10 @@ fn joined_by_welcome(
     if pending.is_some() {
         actions.push(Action::DropPendingCommit);
     }
-    actions.extend([Action::UpdateDue, Action::Read]);
+    // Read first: the leaf's update is built at the group's epoch, never at
+    // the Welcome's when other commits followed it (the creator's own
+    // update does, at once).
+    actions.extend([Action::Read, Action::UpdateDue]);
     Step::to(&next, State::Joined, &actions)
 }
 

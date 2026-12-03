@@ -209,6 +209,79 @@ impl Roster for Keys {
     }
 }
 
+/// Where the engine stops in tests (`test-faults`): just after a durable
+/// write, before its effect (ADR 0019, task 10b, the crash points). The
+/// engine then does nothing more, as after a crash; the test stops it and
+/// starts another on the same store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CrashPoint {
+    /// A batch read and its cursor written, before `AckMessages`.
+    BatchRead,
+    /// Welcomes written in the inbox, before `AckWelcome`.
+    WelcomeKept,
+    /// Joined by a Welcome, before the leaf's update.
+    WelcomeJoined,
+    /// A message encrypted and kept, before `SendMessage`.
+    MessageKept,
+    /// A message accepted, before its acknowledgement is written.
+    MessageAccepted,
+    /// A commit of this kind kept, before `SubmitCommit`.
+    CommitKept(FaultCommit),
+    /// A commit of this kind accepted, before its acknowledgement is written.
+    CommitAccepted(FaultCommit),
+    /// A report marked sent, before `ReportUnjoinable`.
+    ReportMarked,
+}
+
+/// The kinds of commits of [`CrashPoint`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FaultCommit {
+    Creation,
+    Member,
+    Join,
+    Resync,
+}
+
+impl From<CommitKind> for FaultCommit {
+    fn from(kind: CommitKind) -> Self {
+        match kind {
+            CommitKind::Creation => Self::Creation,
+            CommitKind::Member => Self::Member,
+            CommitKind::Join => Self::Join,
+            CommitKind::Resync => Self::Resync,
+        }
+    }
+}
+
+/// The faults a test sets (`test-faults`).
+#[cfg(feature = "test-faults")]
+struct Faults {
+    /// Where the engine stops next, and whether it only pauses there.
+    armed: Mutex<Option<(CrashPoint, bool)>>,
+    /// Where it stopped, or paused.
+    crashed: watch::Sender<Option<CrashPoint>>,
+    /// Ends a pause.
+    resume: tokio::sync::Notify,
+    /// The engine's stop, given at the crash.
+    stop: Arc<watch::Sender<bool>>,
+    /// The next external commit is kept with a byte changed: the instance
+    /// refuses it (`INVALID_COMMIT`).
+    corrupt_external: std::sync::atomic::AtomicBool,
+    /// Each send of a pending commit: its kind, the SHA-256 of its bytes,
+    /// and its outcome.
+    commits: Mutex<Vec<CommitSent>>,
+}
+
+/// A send of a pending commit, as a test sees it (`test-faults`).
+#[cfg(feature = "test-faults")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitSent {
+    pub kind: FaultCommit,
+    pub hash: [u8; 32],
+    /// `accepted`, `not_sent`, `unknown`, or the refusal's code.
+    pub outcome: String,
+}
+
 /// What the sync engine tells the application.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SyncEvent {
@@ -265,6 +338,26 @@ enum Input {
 }
 
 impl Input {
+    /// Its name, for the logs (never its content).
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Listed(..) => "listed",
+            Self::Live(_) => "live",
+            Self::Read => "read",
+            Self::ReadThen(_) => "read-then",
+            Self::Barrier(_) => "barrier",
+            Self::Trigger(_) => "trigger",
+            Self::CheckRemoval => "check-removal",
+            Self::Create => "create",
+            Self::Build => "build",
+            Self::Flush => "flush",
+            Self::ExpirePending => "expire-pending",
+            Self::JoinByWelcome => "join-by-welcome",
+            Self::External(_) => "external",
+            Self::Report => "report",
+        }
+    }
+
     /// A global transition (an alarm, a recreation): never held behind a
     /// step that fails locally.
     fn is_global(&self) -> bool {
@@ -359,6 +452,8 @@ struct Shared<I: Instance> {
     /// Tests: the reader of events takes this long before writing a batch.
     #[cfg(test)]
     reader_delay: Mutex<Duration>,
+    #[cfg(feature = "test-faults")]
+    faults: Faults,
 }
 
 /// The running engine. [`Engine::stop`] ends it, and waits for its tasks:
@@ -366,7 +461,7 @@ struct Shared<I: Instance> {
 /// on `SessionEnded` (invariant 11).
 pub(crate) struct Engine<I: Instance> {
     shared: Arc<Shared<I>>,
-    stop: watch::Sender<bool>,
+    stop: Arc<watch::Sender<bool>>,
 }
 
 impl<I: Instance> Engine<I> {
@@ -382,6 +477,7 @@ impl<I: Instance> Engine<I> {
     ) -> (Self, mpsc::Receiver<SyncEvent>) {
         let (events, received) = mpsc::channel(256);
         let (stop, stopped) = watch::channel(false);
+        let stop = Arc::new(stop);
         let (tokens, answered) = mpsc::unbounded_channel();
         let shared = Arc::new(Shared {
             store,
@@ -409,6 +505,15 @@ impl<I: Instance> Engine<I> {
             now,
             #[cfg(test)]
             reader_delay: Mutex::new(Duration::ZERO),
+            #[cfg(feature = "test-faults")]
+            faults: Faults {
+                armed: Mutex::new(None),
+                crashed: watch::channel(None).0,
+                resume: tokio::sync::Notify::new(),
+                stop: Arc::clone(&stop),
+                corrupt_external: std::sync::atomic::AtomicBool::new(false),
+                commits: Mutex::new(Vec::new()),
+            },
         });
         spawn(
             &shared,
@@ -422,6 +527,54 @@ impl<I: Instance> Engine<I> {
     /// Stops the engine and waits for every one of its tasks.
     pub(crate) async fn stop(self) {
         stop_and_wait(&self.shared, &self.stop).await;
+    }
+
+    /// Tests: the engine stops at `point` the next time it gets there.
+    #[cfg(feature = "test-faults")]
+    pub(crate) fn crash_at(&self, point: CrashPoint) {
+        *lock(&self.shared.faults.armed) = Some((point, false));
+    }
+
+    /// Tests: the step that gets to `point` next waits there until
+    /// [`Engine::resume`].
+    #[cfg(feature = "test-faults")]
+    pub(crate) fn pause_at(&self, point: CrashPoint) {
+        *lock(&self.shared.faults.armed) = Some((point, true));
+    }
+
+    /// Tests: ends a pause.
+    #[cfg(feature = "test-faults")]
+    pub(crate) fn resume(&self) {
+        self.shared.faults.resume.notify_one();
+    }
+
+    /// Tests: waits until the engine stopped at a crash point.
+    #[cfg(feature = "test-faults")]
+    pub(crate) async fn crashed(&self) -> CrashPoint {
+        let mut crashed = self.shared.faults.crashed.subscribe();
+        loop {
+            if let Some(point) = *crashed.borrow_and_update() {
+                return point;
+            }
+            if crashed.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+    }
+
+    /// Tests: each send of a pending commit so far.
+    #[cfg(feature = "test-faults")]
+    pub(crate) fn commits_sent(&self) -> Vec<CommitSent> {
+        lock(&self.shared.faults.commits).clone()
+    }
+
+    /// Tests: the next external commit is kept with a byte changed.
+    #[cfg(feature = "test-faults")]
+    pub(crate) fn corrupt_next_external_commit(&self) {
+        self.shared
+            .faults
+            .corrupt_external
+            .store(true, Ordering::Release);
     }
 
     /// Whether the steps of `conversation` fail locally again and again
@@ -700,6 +853,42 @@ impl<I: Instance> Shared<I> {
         *self.stop.borrow()
     }
 
+    /// Tests (`test-faults`): at the point armed, the engine stops at once
+    /// and does nothing more, as after a crash.
+    #[cfg(feature = "test-faults")]
+    async fn crash_point(&self, point: CrashPoint) {
+        let hit = {
+            let mut armed = lock(&self.faults.armed);
+            match *armed {
+                Some((armed_point, pause)) if armed_point == point => {
+                    *armed = None;
+                    Some(pause)
+                }
+                _ => None,
+            }
+        };
+        match hit {
+            Some(true) => {
+                tracing::warn!(?point, "test fault: the engine pauses here");
+                let resumed = self.faults.resume.notified();
+                self.faults.crashed.send_replace(Some(point));
+                resumed.await;
+                self.faults.crashed.send_replace(None);
+            }
+            Some(false) => {
+                tracing::warn!(?point, "test fault: the engine stops here");
+                let _ = self.faults.stop.send(true);
+                self.faults.crashed.send_replace(Some(point));
+                std::future::pending::<()>().await;
+            }
+            None => {}
+        }
+    }
+
+    #[cfg(not(feature = "test-faults"))]
+    #[expect(clippy::unused_async, reason = "a crash point only in tests")]
+    async fn crash_point(&self, _point: CrashPoint) {}
+
     fn minor(&self) -> u32 {
         self.minor.load(Ordering::Acquire)
     }
@@ -948,6 +1137,15 @@ async fn read_events<I: Instance>(
     mut gateway_events: mpsc::Receiver<GatewayEvent>,
     mut tokens: mpsc::UnboundedReceiver<Token>,
 ) {
+    // Before the first connection's pass: a report whose answer never came
+    // is sent again (the crash point "a report to send").
+    if let Err(error) = shared
+        .store
+        .transaction(|transaction| kept::unanswered_reports_to_send(transaction))
+        .await
+    {
+        tracing::warn!(%error, "cannot take up the reports left unanswered");
+    }
     let mut batch = Vec::new();
     loop {
         tokio::select! {
@@ -1041,6 +1239,7 @@ async fn handle_events<I: Instance>(
             .await;
         match written {
             Ok((conversations, dropped)) => {
+                shared.crash_point(CrashPoint::WelcomeKept).await;
                 shared.acks.notify_one();
                 for conversation in conversations {
                     shared.send(conversation, Input::Trigger(Trigger::Welcome));
@@ -1276,6 +1475,7 @@ async fn handle<I: Instance>(
     id: Uuid,
     input: &Input,
 ) -> Result<(), Failure> {
+    tracing::debug!(conversation = %id, step = input.name(), "sync step");
     match input {
         Input::Listed(listed, members) => {
             lock(&shared.members).insert(id, members.clone());
@@ -1346,7 +1546,12 @@ async fn handle<I: Instance>(
         },
         Input::CheckRemoval => check_removal(shared, id).await,
         Input::Create => create(shared, id).await,
+        // Read first: a commit is built at the group's epoch, never at one
+        // the sequence already passed (a build asked for before a reading).
         Input::Build => {
+            if catch_up(shared, id).await? == Reading::Short {
+                shared.retry(id, Retry::Read, Input::Read);
+            }
             if build(shared, id).await? {
                 flush(shared, id).await?;
             }
@@ -1500,6 +1705,7 @@ async fn read_messages<I: Instance>(
             Ok::<_, Failure>((read, transitioned))
         })
         .await?;
+    shared.crash_point(CrashPoint::BatchRead).await;
     if read.written > 0 || read.cursor > before {
         shared.tell(SyncEvent::Conversation(id));
         shared.acks.notify_one();
@@ -1577,6 +1783,13 @@ async fn apply<I: Instance>(
 
 /// What a step does once its transaction is committed.
 fn perform<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid, before: &Conversation, step: Step) {
+    tracing::debug!(
+        conversation = %id,
+        from = ?before.state,
+        to = ?step.conversation.state,
+        actions = ?step.actions,
+        "sync transition"
+    );
     if *before != step.conversation {
         shared.tell(SyncEvent::Conversation(id));
     }
@@ -1997,6 +2210,12 @@ async fn send_pending<I: Instance>(
     if retention == 0 {
         return Ok(());
     }
+    // Accepted already, its number known: merged when the reading gets
+    // there, never sent again (invariant 4).
+    if pending.seq.is_some() {
+        shared.send(id, Input::Read);
+        return Ok(());
+    }
     if kept::past_retention(pending.first_sent, retention, now_ms) {
         // Never sent again blindly (review of v2, minor 2): a member's
         // commit is looked for in the sequence first.
@@ -2013,6 +2232,10 @@ async fn send_pending<I: Instance>(
             kept::pending_commit_sent(transaction, id, now_ms, retention)
         })
         .await?;
+    let kind = pending.kind;
+    shared
+        .crash_point(CrashPoint::CommitKept(kind.into()))
+        .await;
     let answer = shared
         .request(
             Priority::Write,
@@ -2028,6 +2251,9 @@ async fn send_pending<I: Instance>(
         .await;
     let answer = match answer {
         Ok(ServerPayload::CommitAck(ack)) => {
+            shared
+                .crash_point(CrashPoint::CommitAccepted(kind.into()))
+                .await;
             shared.answered(id, Retry::Commit);
             state::Answer::Accepted { seq: ack.seq }
         }
@@ -2048,6 +2274,18 @@ async fn send_pending<I: Instance>(
         }
         Ok(_) | Err(_) => state::Answer::Unknown,
     };
+    tracing::debug!(conversation = %id, ?kind, ?answer, "pending commit sent");
+    #[cfg(feature = "test-faults")]
+    lock(&shared.faults.commits).push(CommitSent {
+        kind: kind.into(),
+        hash: pending.commit_hash,
+        outcome: match answer {
+            state::Answer::Accepted { .. } => "accepted".to_owned(),
+            state::Answer::NotSent => "not_sent".to_owned(),
+            state::Answer::Unknown => "unknown".to_owned(),
+            state::Answer::Refused { code, .. } => format!("{code:?}"),
+        },
+    });
     apply(shared, id, Trigger::CommitAnswered(answer)).await
 }
 
@@ -2207,6 +2445,7 @@ async fn send_outbox<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid) -> Result<(
             }
         };
         shared.tell(SyncEvent::Conversation(id));
+        shared.crash_point(CrashPoint::MessageKept).await;
         let Some((ciphertext, _, _)) = entry.ciphertext.clone() else {
             return Ok(());
         };
@@ -2245,6 +2484,7 @@ async fn sent<I: Instance>(
     }
     match answer {
         Ok(ServerPayload::SendMessageAck(ack)) => {
+            shared.crash_point(CrashPoint::MessageAccepted).await;
             let local = entry.id;
             shared
                 .store
@@ -2517,6 +2757,7 @@ async fn join_by_welcome<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid) -> Resu
             .await;
         match outcome {
             Ok((Welcomed::Joined { last_resort_used }, transitioned)) => {
+                shared.crash_point(CrashPoint::WelcomeJoined).await;
                 if last_resort_used {
                     shared.instance.upkeep_key_packages();
                 }
@@ -2659,6 +2900,8 @@ async fn external_commit<I: Instance>(
             );
             let trigger = match made {
                 Ok((_, commit, _)) => {
+                    #[cfg(feature = "test-faults")]
+                    let commit = corrupted(&again.faults, commit);
                     // Its epoch, kept with it, counts the tries.
                     keep(
                         transaction,
@@ -2697,12 +2940,24 @@ async fn external_commit<I: Instance>(
     Ok(())
 }
 
+/// Tests: `commit` with its last byte changed, if the fault is set.
+#[cfg(feature = "test-faults")]
+fn corrupted(faults: &Faults, mut commit: Commit) -> Commit {
+    if faults.corrupt_external.swap(false, Ordering::AcqRel)
+        && let Some(last) = commit.commit.last_mut()
+    {
+        *last ^= 0x01;
+    }
+    commit
+}
+
 /// `ReportUnjoinable`, to an instance of gateway minor 8 or more: its
 /// answer to the transition table (one send, one more on `RATE_LIMITED`).
 async fn report<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid) -> Result<(), Failure> {
     if shared.minor() < 8 {
         return Ok(());
     }
+    shared.crash_point(CrashPoint::ReportMarked).await;
     let answer = shared
         .request(
             Priority::Write,

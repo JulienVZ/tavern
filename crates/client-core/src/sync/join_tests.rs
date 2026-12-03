@@ -479,3 +479,36 @@ async fn a_welcome_of_the_same_generation_is_dropped_while_being_removed() {
     assert!(!has_group(&dm, OTHER, 0).await);
     stop(running.engine).await;
 }
+
+/// The crash point "a report to send": marked sent, the client stopped
+/// before its answer. At the next start it is sent again, once, its first
+/// send still counted.
+#[tokio::test(start_paused = true)]
+async fn a_report_left_unanswered_is_sent_again_once() {
+    let dm = Dm::new().await;
+    let mut listed = dm.listed().await;
+    listed.joined = false;
+    // Unjoinable at the epoch the list shows: it waits for another.
+    let mut unjoinable = Conversation::new(CONVERSATION, State::Unjoinable, NOW_MS);
+    unjoinable.report = kept::Report::Sent;
+    unjoinable.report_sends = 1;
+    unjoinable.failed_epoch = listed.epoch;
+    put(&dm, unjoinable).await;
+    let (running, instance) = running(&dm, vec![listed]).await;
+    until("reported", || async {
+        !instance
+            .sent(|payload| matches!(payload, ClientPayload::ReportUnjoinable(_)))
+            .is_empty()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert_eq!(
+        instance
+            .sent(|payload| matches!(payload, ClientPayload::ReportUnjoinable(_)))
+            .len(),
+        1
+    );
+    let kept = kept_conversation(&dm).await.unwrap();
+    assert_eq!((kept.report, kept.report_sends), (kept::Report::Done, 2));
+    stop(running.engine).await;
+}

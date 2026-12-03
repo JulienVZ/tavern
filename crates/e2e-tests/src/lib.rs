@@ -17,6 +17,9 @@
     reason = "a test harness panics on set-up failure"
 )]
 
+pub mod messaging;
+pub mod proxy;
+
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -141,7 +144,17 @@ impl Server {
     /// `profile`. A computer is its secret store: the same store always comes
     /// with the same local data directory.
     pub fn computer(&self, store: &Arc<MemoryStore>, profile: Option<&str>) -> InstanceClient {
-        let url = InstanceUrl::parse(&format!("http://{}", self.addr)).unwrap();
+        self.computer_at(store, profile, self.addr)
+    }
+
+    /// The same, reaching the server at `addr` (a proxy in front of it).
+    pub fn computer_at(
+        &self,
+        store: &Arc<MemoryStore>,
+        profile: Option<&str>,
+        addr: SocketAddr,
+    ) -> InstanceClient {
+        let url = InstanceUrl::parse(&format!("http://{addr}")).unwrap();
         let local_data = self.local_data(store);
         let lock = Arc::clone(
             self.locks
@@ -151,6 +164,28 @@ impl Server {
                 .or_insert_with(|| Arc::new(ProfileLock::acquire(&local_data, profile).unwrap())),
         );
         InstanceClient::new(url, store.clone(), lock).unwrap()
+    }
+
+    /// A computer whose secret store is `store` and whose local data lie in
+    /// `local_data`, with a profile lock of its own (another process of the
+    /// test held it before).
+    pub fn computer_in(
+        &self,
+        store: &Arc<MemoryStore>,
+        local_data: &std::path::Path,
+    ) -> InstanceClient {
+        let url = InstanceUrl::parse(&format!("http://{}", self.addr)).unwrap();
+        let lock = Arc::new(ProfileLock::acquire(local_data, None).unwrap());
+        InstanceClient::new(url, store.clone(), lock).unwrap()
+    }
+
+    /// Lets go of this computer's profile lock (held for its clients), so
+    /// that another process of the test can take it.
+    pub fn release(&self, store: &Arc<MemoryStore>, profile: Option<&str>) {
+        self.locks
+            .lock()
+            .unwrap()
+            .remove(&(self.local_data(store), profile.map(str::to_owned)));
     }
 
     /// The local data directory of the computer whose secret store is `store`.

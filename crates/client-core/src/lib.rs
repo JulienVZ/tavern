@@ -37,6 +37,8 @@ pub use instance::{
 pub use store::{
     KeychainStore, KnownAccount, KnownAccounts, MemoryStore, SecretStore, StoredDevice,
 };
+#[cfg(feature = "test-faults")]
+pub use sync::{CommitSent, CrashPoint, FaultCommit};
 pub use sync::{
     ConversationState, ConversationView, MessageContent, MessageView, OutgoingStatus, OutgoingView,
     SyncEngine, SyncEvent,

@@ -610,10 +610,10 @@ Decisions of the maintainer (2026-11-30 and 2026-12-01):
 | a creation accepted | the local merge | sent again, the original acknowledgement, merged; no resync |
 | a member's commit (removals, update) | `SubmitCommit` | sent again; the original acknowledgement or the real refusal |
 | a member's commit accepted, its acknowledgement lost | `seq` and merge; at restart the sequence is read before the resend | its own commit found in the sequence, the same hash: merged at `n`, the pending commit settled, not sent again |
-| a member's commit accepted (`kill -9`) | `seq` and merge | the original acknowledgement; merged at `n − 1 → n`; the peer's message numbered `n − 1` read |
+| a member's commit accepted (`kill -9`) | `seq` and merge | the peer's message numbered `n − 1` read, then its own commit found at `n` by its hash and merged there; never sent again (the sequence is read before any resend: the original acknowledgement is proven apart, end to end, through a proxy) |
 | an external commit that joins | `SubmitCommit` | sent again; the original acknowledgement; one leaf; no report |
 | an external commit that resyncs, accepted | the merge | as above; the removal of the earlier leaf settled; no state of the earlier group left, the device encrypts |
-| a report "to send" | `ReportUnjoinable` | one send, and at most one more on `RATE_LIMITED` |
+| a report "to send" | `ReportUnjoinable` | one send, and at most one more on `RATE_LIMITED` (a report marked sent whose answer never came is to send again when the engine starts, its sends still counted) |
 
 **Commits.** 1: protocol, server and profile (below). 2: the store, version 5 (conversations, outbox, inbox, messages unreadable or matched to the outbox, the cause of `Broken`). 3: reading (actors, the transition table, the reader, the inbox and the barrier, pacing, ordered processing live too, gaps and unreadable messages, grouped acknowledgements, the passes of `Connected`, the lifecycle). Then the alignment with the review of plan v2 (below). 4: commits and sending. 5: joins. 6: the desktop client on the engine, the end-to-end and crash tests, the documentation. A review of `a19dd6d` to the alignment comes before commits 4 to 6.
 
@@ -726,6 +726,31 @@ Mutations, each failing a test, then undone: a replay at every overflow; a repla
 - **The desktop client** runs on the engine: commands `send_text`, `messages`, `conversation`, `stalled`, `retry_creation`, the event `tavern://conversation` when one changes, and `reload` on the gateway's event (the interface reads the account again; the devices and notices come again with the replayed `Connected`). The engine stops, and is waited for, before the store closes (signing out), before "sign out and erase this device" and the revocation of this device (started again if the instance refuses), when the instance ends the session (at once, the engine of a later session untouched), and before another instance is chosen. The screens are task 12's.
 
 Tests: the instance too old shown and nothing committed or sent; a claim refused by the pair's limit waiting as long as the instance says, a pass in between included; the pinning of identity keys; the shell's views and events; the end-to-end tests now run every client on the engine.
+
+#### Commit 6b: proofs against the real server
+
+`crates/e2e-tests` (`tests/messaging.rs`, `tests/crashes.rs`, `tests/measures.rs`, `src/messaging.rs`, `src/proxy.rs`): two real clients, each driven by its engine, against the real server on PostgreSQL.
+
+- **The thirteen tests of the review**: a DM created, joined by its Welcome, messages both ways, the server's whole database holding no plaintext (the criterion of M2); concurrent creations (one group, the other `STALE_EPOCH` then its Welcome); concurrent updates (one held at its keeping, refused `STALE_EPOCH`, built again and accepted); an inactive device removed and back by external commit with the gap; a store reset that resyncs; `OutOfSync` twice (the MLS state rolled back) breaking the conversation; a gap left by the purge; a message whose answer is lost resent after an epoch change and delivered once (the instance's idempotency answering before its epoch check); a pending commit past the retention never sent blindly; a dead group (every leaf removed) asking for its recreation; a real `ReportUnjoinable` (an external commit refused as invalid), the leaf removed and the device back on `JoinConversation`; the replay of 500 Welcomes; the latency of a message.
+- **C1 end to end**: a TCP proxy reads the server's WebSocket frames and holds back one answer. A removal's commit accepted, its acknowledgement lost, nothing else making the device read: sent again as the same bytes, the instance answers the original acknowledgement, the commit is stored once and merged once, never a resync.
+- **`NotSent` while connected**: the gateway's writes stall (`test-faults`) while it stays connected; requests are never sent, the outbox tries again later and later, and the message goes once the link moves, on the same connection.
+- **The crash points**: one test per row of the table above, the engine stopping right after the durable write (`test-faults`), another starting on the same store; the row of the member's commit accepted and not merged is a real `kill -9` of a child process (the test binary in Alice's role, her secrets handed over), the store as the killed process left it.
+- **Measurements** (bounded, authorised): the replay of 500 Welcomes, all acknowledged in 200 seconds on one connection, never 4007 (the pace: 25 requests per 10 seconds); a message's latency on this machine (loopback, debug build) 37 ms median, 47 ms at the 95th percentile, over 2 seconds when the test sends faster than the pace allows; the resident memory of the client core with its engine connected and idle, 26.7 MB (debug build, without the window and the webview).
+
+Defects these proofs found, corrected in this commit:
+
+1. **The gateway closed the connection in a loop under a replay of `Ready`**: its queue (64 events) overflowed with 500 Welcomes before any `AckWelcome` could leave, so the next replay was the same; the queue holds 1,024 events, and 4,096 wait between the gateway and the engine. Past that, the loop remains (a decision to take: below).
+2. **A `Hello` refused `RATE_LIMITED` ended the session** (the device signed out after ten reconnections in a minute): it now reconnects after the instance's wait.
+3. **A gap was hidden behind a row it started on** (this device's own message): the messages it covered vanished without a visible gap. A gap is now written around the rows kept, one row per run of missing numbers, an adjacent gap widened.
+4. **A member's commit accepted was sent again** by the next pass before its merge (answered with the original acknowledgement: harmless but useless); an acknowledged commit now only waits for the reading.
+5. **A join by Welcome built the leaf's update before reading**, at an epoch the creator's own update had already passed: a `STALE_EPOCH` every time. The device reads first; a build asked for reads first as well.
+6. **A report marked sent was lost in a crash before its send**: taken up again when the engine starts.
+
+The engine and the server now log, at debug level and without any content, each step and transition of a conversation and why the server refused a commit.
+
+Mutations, each failing a test, then undone: the update before the reading after a join; a gap not written around a row; a refused `Hello` ending the session; an unanswered report forgotten; a build without reading; an acknowledged commit sent again.
+
+**To decide** (reported to the maintainer): past 1,024 events at a connection, a replay still closes the connection in a loop until the limit of `Hello`s. The fix proposed: a Welcome that does not fit is dropped like a notification of a sequence (`EventsMissed`), the engine acknowledges what it has, then asks for a replay once its inbox is empty.
 
 ### Corrections after the review of tasks 5 to 7 (2026-11-18)
 

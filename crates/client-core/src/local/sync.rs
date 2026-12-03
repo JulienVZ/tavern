@@ -836,21 +836,73 @@ pub(crate) fn store_gap(
     if from == 0 || until < from {
         return Ok(());
     }
-    connection
-        .execute(
-            "INSERT INTO messages (conversation_id, seq, sent_at_ms, body, kind, gap_until) \
-             VALUES (?1, ?2, ?3, x'', 3, ?4) \
-             ON CONFLICT (conversation_id, seq) DO UPDATE \
-             SET gap_until = max(gap_until, excluded.gap_until) WHERE kind = 3",
-            params![
-                conversation.as_bytes().as_slice(),
-                int(from),
-                int(now_ms),
-                int(until)
-            ],
+    // The numbers of the range this device has a row for (its own messages,
+    // a gap already written): the gap is written around them, one row per
+    // run of missing numbers, so that none is hidden.
+    let mut statement = connection
+        .prepare(
+            "SELECT seq, kind, gap_until FROM messages \
+             WHERE conversation_id = ?1 AND seq >= ?2 AND seq <= ?3 ORDER BY seq",
         )
-        .map(|_| ())
-        .map_err(|error| database(&error))
+        .map_err(|error| database(&error))?;
+    let kept = statement
+        .query_map(
+            params![conversation.as_bytes().as_slice(), int(from), int(until)],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, Option<i64>>(2)?,
+                ))
+            },
+        )
+        .map_err(|error| database(&error))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| database(&error))?;
+    let mut next = from;
+    // Each run of missing numbers, and the gap row it extends if it
+    // follows one at once.
+    let mut runs: Vec<(u64, u64, Option<u64>)> = Vec::new();
+    let mut gap_before: Option<u64> = None;
+    for (seq, kind, gap_until) in kept {
+        let seq = unsigned(seq).map_err(|error| database(&error))?;
+        // A row occupies its number, a gap row its whole range.
+        let end = match (kind, gap_until) {
+            (3, Some(gap_until)) => unsigned(gap_until).map_err(|error| database(&error))?,
+            _ => seq,
+        };
+        if seq > next {
+            runs.push((next, seq - 1, gap_before));
+        }
+        if end.saturating_add(1) > next {
+            next = end.saturating_add(1);
+            gap_before = (kind == 3).then_some(seq);
+        }
+    }
+    if next <= until {
+        runs.push((next, until, gap_before));
+    }
+    for (start, end, extended) in runs {
+        match extended {
+            Some(gap) => connection.execute(
+                "UPDATE messages SET gap_until = max(gap_until, ?3) \
+                 WHERE conversation_id = ?1 AND seq = ?2 AND kind = 3",
+                params![conversation.as_bytes().as_slice(), int(gap), int(end)],
+            ),
+            None => connection.execute(
+                "INSERT INTO messages (conversation_id, seq, sent_at_ms, body, kind, gap_until) \
+                 VALUES (?1, ?2, ?3, x'', 3, ?4)",
+                params![
+                    conversation.as_bytes().as_slice(),
+                    int(start),
+                    int(now_ms),
+                    int(end)
+                ],
+            ),
+        }
+        .map_err(|error| database(&error))?;
+    }
+    Ok(())
 }
 
 /// A Welcome in the inbox.
@@ -1269,4 +1321,15 @@ pub(crate) fn pin_identity_key(
         )
         .map_err(|error| database(&error))?;
     Ok(pinned == key)
+}
+
+/// At the start of the engine: a report marked sent whose answer never came
+/// (the client stopped, or crashed, in between) is to send again; its sends
+/// stay counted (at most two in all).
+pub(crate) fn unanswered_reports_to_send(
+    connection: &Connection,
+) -> Result<usize, LocalStoreError> {
+    connection
+        .execute("UPDATE conversations SET report = 1 WHERE report = 2", [])
+        .map_err(|error| database(&error))
 }

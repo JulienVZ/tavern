@@ -69,6 +69,9 @@ fn current_platform() -> Platform {
     }
 }
 
+/// The events waiting between the gateway and the sync engine at most.
+const EVENTS_TO_ENGINE: usize = 4096;
+
 pub(crate) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1198,8 +1201,12 @@ impl Client {
             self.session_token.clone(),
         )?;
         // Between the gateway and the engine: the clock's skew and the
-        // upkeep of KeyPackages; the engine's reader never waits.
-        let (events, gateway_events) = tokio::sync::mpsc::channel(256);
+        // upkeep of KeyPackages. Room for a whole replay of `Ready` (the
+        // client's inbox holds 500 Welcomes): the gateway's own queue is
+        // short, and an event that does not fit there closes the
+        // connection; while the engine's reader writes a batch, the replay
+        // waits here (task 10b, the replay of 500 Welcomes).
+        let (events, gateway_events) = tokio::sync::mpsc::channel(EVENTS_TO_ENGINE);
         let client = self.duplicate();
         // What is due locally at once, connected or not; the whole upkeep
         // every hour whatever the connection, the first an hour from now

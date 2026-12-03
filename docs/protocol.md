@@ -607,7 +607,7 @@ Defaults; those marked * are configurable per instance and announced in `Ready.l
 | Device inactivity before removal from groups | the retention period, never more * |
 | Password (client-enforced) | at least 12 characters, strength score ≥ 3 of 4 |
 
-Exceeding a size limit yields `PAYLOAD_TOO_LARGE`; exceeding a rate yields `RATE_LIMITED` with `retry_after_ms`. A gateway connection that keeps exceeding its rate (ten requests refused in a row) is closed with 4007, and so is a `Hello` beyond its limit, after its `RATE_LIMITED` answer.
+Exceeding a size limit yields `PAYLOAD_TOO_LARGE`; exceeding a rate yields `RATE_LIMITED` with `retry_after_ms`. A gateway connection that keeps exceeding its rate (ten requests refused in a row) is closed with 4007, and so is a `Hello` beyond its limit, after its `RATE_LIMITED` answer. A client turned away at its `Hello` keeps its session: it reconnects once `retry_after_ms` has passed, never signs out (task 10b).
 
 ## 8. Security requirements on implementations
 

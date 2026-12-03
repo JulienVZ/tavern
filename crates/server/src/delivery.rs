@@ -153,6 +153,7 @@ type Result<T> = std::result::Result<T, Refused>;
 /// What a commit's refusal tells the device, the group being at
 /// `current_epoch`.
 fn commit_refused(error: MlsError, current_epoch: u64) -> Refused {
+    tracing::debug!(%error, "a commit refused");
     match error {
         MlsError::Refused(Refusal::PastEpoch) => Refused::stale_at(current_epoch),
         MlsError::RemovalPending => Refused::new(

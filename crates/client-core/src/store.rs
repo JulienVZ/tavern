@@ -220,6 +220,24 @@ impl Records {
 pub struct MemoryStore(Mutex<HashMap<String, Vec<u8>>>);
 
 impl MemoryStore {
+    /// Tests only: every entry, to hand this computer's secrets to another
+    /// process of the same test (a client killed with `kill -9`).
+    #[cfg(feature = "test-faults")]
+    pub fn entries(&self) -> Vec<(String, Vec<u8>)> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect()
+    }
+
+    /// Tests only: a store holding `entries`.
+    #[cfg(feature = "test-faults")]
+    pub fn from_entries(entries: Vec<(String, Vec<u8>)>) -> Self {
+        Self(Mutex::new(entries.into_iter().collect()))
+    }
+
     /// Every secret stored, concatenated: lets a test check that some bytes
     /// are not kept anywhere.
     pub fn all_bytes(&self) -> Vec<u8> {
