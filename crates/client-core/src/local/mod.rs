@@ -541,10 +541,6 @@ impl LocalStore {
 
 /// A message's text, written in the transaction that processed it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "written by the sync engine of task 10b of M2")
-)]
 pub(crate) struct StoredText<'a> {
     pub(crate) conversation: Uuid,
     pub(crate) seq: u64,
@@ -554,10 +550,6 @@ pub(crate) struct StoredText<'a> {
 }
 
 /// Writes a message's text, in the caller's transaction.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "called by the sync engine of task 10b of M2")
-)]
 pub(crate) fn store_text(
     transaction: &rusqlite::Transaction<'_>,
     text: &StoredText<'_>,

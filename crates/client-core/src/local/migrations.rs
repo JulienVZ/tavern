@@ -238,6 +238,19 @@ const V6_ALARMS: &str = "
     ALTER TABLE conversations ADD COLUMN creations_reset_at_ms INTEGER;
 ";
 
+const V7_IDENTITY_KEYS: &str = "
+    -- The identity key of each user this device trusts (ADR 0019, section
+    -- 10; task 10b, commit 6a): pinned on first use, a friend's from the
+    -- friend list, this account's own from the instance, and never
+    -- replaced by what the instance serves later. The sync engine checks
+    -- every leaf against them; a key that changed is the warning of task 11.
+    CREATE TABLE identity_keys (
+        user_id      BLOB    PRIMARY KEY CHECK (length(user_id) = 16),
+        identity_key BLOB    NOT NULL CHECK (length(identity_key) = 32),
+        pinned_at_ms INTEGER NOT NULL
+    ) STRICT, WITHOUT ROWID;
+";
+
 pub(super) const MIGRATIONS: &[&str] = &[
     V1_STORE_INFO,
     V2_MLS,
@@ -245,6 +258,7 @@ pub(super) const MIGRATIONS: &[&str] = &[
     V4_STORE_SCOPE,
     V5_SYNC,
     V6_ALARMS,
+    V7_IDENTITY_KEYS,
 ];
 
 /// The schema version this client writes.

@@ -72,7 +72,7 @@ fn totp_code(secret_base32: &str) -> String {
 
 /// Connects, returns the notices listed in `Ready`, and disconnects.
 async fn pending(client: &Client) -> Vec<SecurityNotice> {
-    let (_gateway, mut events) = client.connect_gateway().unwrap();
+    let (_gateway, mut events) = client.start_sync().await.unwrap();
     let GatewayEvent::Connected {
         security_notices, ..
     } = next_event(&mut events).await
@@ -109,7 +109,7 @@ async fn an_administrator_disables_totp_and_every_device_of_the_user_is_told() {
         .unwrap();
 
     // The laptop is connected, the desktop is not.
-    let (laptop_gateway, mut laptop_events) = laptop.connect_gateway().unwrap();
+    let (laptop_gateway, mut laptop_events) = laptop.start_sync().await.unwrap();
     assert!(matches!(
         next_event(&mut laptop_events).await,
         GatewayEvent::Connected { security_notices, .. } if security_notices.is_empty()
@@ -132,7 +132,7 @@ async fn an_administrator_disables_totp_and_every_device_of_the_user_is_told() {
 
     // Offline device: told when it connects, and again until it acknowledges.
     assert_eq!(pending(&desktop).await, [live]);
-    let (desktop_gateway, mut desktop_events) = desktop.connect_gateway().unwrap();
+    let (desktop_gateway, mut desktop_events) = desktop.start_sync().await.unwrap();
     assert!(matches!(
         next_event(&mut desktop_events).await,
         GatewayEvent::Connected { security_notices, .. } if security_notices == [live]
@@ -142,11 +142,11 @@ async fn an_administrator_disables_totp_and_every_device_of_the_user_is_told() {
         .await
         .unwrap();
     tokio::time::sleep(Duration::from_millis(300)).await;
-    drop(desktop_gateway);
+    desktop_gateway.stop().await;
     assert_eq!(pending(&desktop).await, []);
 
     // The laptop saw the event but did not acknowledge it: still pending there.
-    drop(laptop_gateway);
+    laptop_gateway.stop().await;
     assert_eq!(pending(&laptop).await, [live]);
     // The administrator's own account has nothing to be told.
     assert_eq!(pending(&admin).await, []);
@@ -217,12 +217,12 @@ async fn credential_and_device_changes_leave_a_notice_on_the_other_devices() {
     );
 
     // Dismissing all of them empties the list on that device.
-    let (gateway, mut events) = desktop.connect_gateway().unwrap();
+    let (gateway, mut events) = desktop.start_sync().await.unwrap();
     next_event(&mut events).await;
     let ids: Vec<_> = listed.iter().map(|notice| notice.notice_id).collect();
     gateway.ack_security_notices(&ids).await.unwrap();
     tokio::time::sleep(Duration::from_millis(300)).await;
-    drop(gateway);
+    gateway.stop().await;
     assert_eq!(pending(&desktop).await, []);
 
     // The account is recovered with the recovery key from a computer that
@@ -243,14 +243,14 @@ async fn credential_and_device_changes_leave_a_notice_on_the_other_devices() {
     // Acknowledged on the laptop: computers enrolled from now on are not
     // told, the newcomer no longer is, and the desktop, which existed when
     // it happened, still is.
-    let (gateway, mut events) = laptop.connect_gateway().unwrap();
+    let (gateway, mut events) = laptop.start_sync().await.unwrap();
     next_event(&mut events).await;
     gateway
         .ack_security_notices(&[listed[0].notice_id])
         .await
         .unwrap();
     tokio::time::sleep(Duration::from_millis(300)).await;
-    drop(gateway);
+    gateway.stop().await;
     assert_eq!(pending(&laptop).await, []);
     assert_eq!(pending(&newcomer).await, []);
     let latecomer = login(&server.new_computer(), &account.handle, PASSWORD).await;
@@ -294,14 +294,14 @@ async fn a_computer_enrolled_after_totp_was_disabled_is_told_too() {
 
     // Once a device of the account acknowledged it, computers enrolled later
     // are no longer told; the laptop, which existed then, still is.
-    let (gateway, mut events) = newcomer.connect_gateway().unwrap();
+    let (gateway, mut events) = newcomer.start_sync().await.unwrap();
     next_event(&mut events).await;
     gateway
         .ack_security_notices(&[listed[0].notice_id])
         .await
         .unwrap();
     tokio::time::sleep(Duration::from_millis(300)).await;
-    drop(gateway);
+    gateway.stop().await;
     assert_eq!(pending(&newcomer).await, []);
     let latecomer = login(&server.new_computer(), &account.handle, PASSWORD).await;
     assert_eq!(pending(&latecomer).await, []);

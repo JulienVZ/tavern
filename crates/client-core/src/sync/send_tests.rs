@@ -785,3 +785,66 @@ async fn the_outbox_unsent_or_unanswered_waits_longer_each_time() {
     assert!(waits_grow(&sent), "{sent:?}");
     stop(running.engine).await;
 }
+
+/// Commit 6a: a claim refused by the limits per pair waits as long as the
+/// instance says, then the creation goes on, through `Engine::reserved`.
+#[tokio::test(start_paused = true)]
+async fn a_claim_refused_by_the_pair_s_limit_waits() {
+    let dm = Dm::new().await;
+    let other = Uuid::from_u128(0xc3);
+    let instance = FakeInstance::of(&dm);
+    instance.takes_commits.store(true, Ordering::Release);
+    let claimed = dm.bob.claimed(&dm.keys).await;
+    instance
+        .claims
+        .lock()
+        .unwrap()
+        .insert(dm.bob.user_id, vec![vec![claimed]]);
+    instance
+        .claim_errors
+        .lock()
+        .unwrap()
+        .push_back(ClientError::Api {
+            code: tavern_protocol::rest::ErrorCode::RateLimited,
+            retry_after_ms: Some(30_000),
+        });
+    let running = start(&dm, &instance);
+    running.gateway.send(connected(9)).await.unwrap();
+    let started = Instant::now();
+    running
+        .engine
+        .reserved(other, &[dm.alice.user_id, dm.bob.user_id]);
+    until("created", || async {
+        !instance.submitted.lock().unwrap().is_empty()
+    })
+    .await;
+    assert!(started.elapsed() >= Duration::from_secs(30));
+    stop(running.engine).await;
+}
+
+/// Commit 6a: an instance under gateway minor 9 is too old: shown, and the
+/// device neither commits nor sends.
+#[tokio::test(start_paused = true)]
+async fn an_instance_too_old_is_read_only() {
+    let dm = Dm::new().await;
+    joined(&dm).await;
+    let instance = FakeInstance::of(&dm);
+    instance.takes_commits.store(true, Ordering::Release);
+    *instance.conversations.lock().unwrap() = vec![dm.listed().await];
+    let running = start(&dm, &instance);
+    assert!(
+        !running.engine.instance_too_old(),
+        "unknown before connecting"
+    );
+    running.gateway.send(connected(8)).await.unwrap();
+    running
+        .engine
+        .send_text(CONVERSATION, b"too old".to_vec())
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    assert!(running.engine.instance_too_old());
+    assert!(instance.submitted.lock().unwrap().is_empty());
+    assert!(sends(&instance).is_empty());
+    stop(running.engine).await;
+}

@@ -57,7 +57,7 @@ async fn a_forgotten_password_is_replaced_with_the_recovery_key() {
     let (laptop_client, _) = login(&laptop, &account.handle, PASSWORD).await;
     let identity_before = laptop_client.me().await.unwrap().identity_key;
     let device_before = laptop_client.device_id();
-    let (_gateway, mut events) = laptop_client.connect_gateway().unwrap();
+    let (_gateway, mut events) = laptop_client.start_sync().await.unwrap();
     assert!(matches!(
         next_event(&mut events).await,
         GatewayEvent::Connected { .. }
@@ -145,7 +145,7 @@ async fn changing_the_password_signs_out_the_other_devices_only() {
     let account = register(&server, &laptop, "change").await;
     let (laptop_client, _) = login(&laptop, &account.handle, PASSWORD).await;
     let (desktop_client, _) = login(&desktop, &account.handle, PASSWORD).await;
-    let (_gateway, mut desktop_events) = desktop_client.connect_gateway().unwrap();
+    let (_gateway, mut desktop_events) = desktop_client.start_sync().await.unwrap();
     assert!(matches!(
         next_event(&mut desktop_events).await,
         GatewayEvent::Connected { .. }

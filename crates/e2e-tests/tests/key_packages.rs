@@ -167,7 +167,7 @@ async fn a_connected_device_keeps_its_key_packages_up() {
         IdentityPublicKey::from_bytes(me.identity_key.as_slice()).unwrap(),
     );
 
-    let (_gateway, mut events) = laptop.connect_gateway().unwrap();
+    let (_gateway, mut events) = laptop.start_sync().await.unwrap();
     assert!(matches!(
         tavern_e2e_tests::next_event(&mut events).await,
         GatewayEvent::Connected { .. }
@@ -208,13 +208,14 @@ async fn a_request_gets_its_answer_or_its_refusal() {
     let computer = server.new_computer();
     let handle = register(&server, &computer).await;
     let laptop = sign_in(&computer, &handle).await;
-    let (gateway, mut events) = laptop.connect_gateway().unwrap();
+    let (gateway, mut events) = laptop.start_sync().await.unwrap();
     assert!(matches!(
         tavern_e2e_tests::next_event(&mut events).await,
         GatewayEvent::Connected { .. }
     ));
     // An answer (review of task 10a, point 16).
     let answer = gateway
+        .gateway()
         .request(proto::client_frame::Payload::Heartbeat(proto::Heartbeat {}))
         .await;
     assert!(
@@ -226,6 +227,7 @@ async fn a_request_gets_its_answer_or_its_refusal() {
         "{answer:?}"
     );
     let refused = gateway
+        .gateway()
         .fetch_group_info(proto::FetchGroupInfo {
             conversation_id: Uuid::new_v4().as_bytes().to_vec(),
         })
@@ -240,6 +242,7 @@ async fn a_request_gets_its_answer_or_its_refusal() {
         }
     );
     let batch = gateway
+        .gateway()
         .fetch_messages(proto::FetchMessages {
             conversation_id: Uuid::new_v4().as_bytes().to_vec(),
             after_seq: 0,

@@ -8,10 +8,17 @@
 //! Welcome and by external commit, resyncs and reports, and the engine's
 //! lifecycle.
 
+mod live;
 pub(crate) mod pace;
 pub(crate) mod state;
 
 pub(crate) mod read;
+
+pub(crate) use self::live::Live;
+pub use self::live::{
+    ConversationState, ConversationView, MessageContent, MessageView, OutgoingStatus, OutgoingView,
+    SyncEngine,
+};
 #[cfg(test)]
 pub(crate) mod testing;
 
@@ -61,6 +68,16 @@ pub(crate) enum Failure {
     /// The cursor moved under this step: it is dropped, and done again.
     #[error("the conversation moved meanwhile")]
     Moved,
+}
+
+impl From<Failure> for ClientError {
+    fn from(failure: Failure) -> Self {
+        match failure {
+            Failure::Store(error) => Self::LocalStore(error),
+            Failure::Mls(error) => Self::Mls(error),
+            Failure::Moved => Self::Interrupted,
+        }
+    }
 }
 
 /// What an MLS error means to the engine (review of a19dd6d..a8b802d, 4).
@@ -131,7 +148,7 @@ const SEND_FAILURES: u32 = 3;
 /// at once (I10).
 const REMOVAL_DELAY_MS: u128 = 2_000;
 /// Events of the gateway waiting for the application at most: beyond, they
-/// are dropped for one [`EngineEvent::Reload`], and the connection is
+/// are dropped for one [`SyncEvent::Reload`], and the connection is
 /// replayed once (the rule of task 10a: the reader of events never waits
 /// for the application; review of a8b802d..da59e63, 1).
 const RELAY_LIMIT: usize = 1024;
@@ -168,15 +185,18 @@ pub(crate) trait Instance: Send + Sync + 'static {
     /// A Welcome used this device's last-resort KeyPackage, now deleted: the
     /// upkeep of KeyPackages uploads a new one (ADR 0019, section 3).
     fn upkeep_key_packages(&self);
+    /// The instance's external sender key, declared in every group
+    /// (`GET /version`).
+    fn external_sender(
+        &self,
+    ) -> impl Future<Output = Result<[u8; PUBLIC_KEY_LEN], ClientError>> + Send;
 }
 
-/// What this device signs with, and the instance's external sender.
+/// What this device signs with.
 pub(crate) struct Signing {
     pub(crate) key: DeviceKey,
     /// The device's certificate, under its account's identity key.
     pub(crate) certificate: Vec<u8>,
-    /// The instance's external sender key, declared in every group.
-    pub(crate) external_sender: [u8; PUBLIC_KEY_LEN],
 }
 
 /// The identity keys a conversation's devices are checked against.
@@ -189,9 +209,9 @@ impl Roster for Keys {
     }
 }
 
-/// What the engine tells the application.
+/// What the sync engine tells the application.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum EngineEvent {
+pub enum SyncEvent {
     /// An event of the gateway the engine does not handle by itself,
     /// passed on as it came (the notices, devices, friends...).
     Gateway(GatewayEvent),
@@ -269,7 +289,7 @@ struct Token {
 /// once.
 #[derive(Debug, Default)]
 struct Outgoing {
-    gateway: VecDeque<EngineEvent>,
+    gateway: VecDeque<SyncEvent>,
     conversations: Vec<Uuid>,
     /// A replay was asked since the application last emptied the queue: no
     /// other until it does.
@@ -313,6 +333,9 @@ struct Shared<I: Instance> {
     members: Mutex<HashMap<Uuid, Members>>,
     /// Each conversation as the last list showed it.
     listed: Mutex<HashMap<Uuid, Listed>>,
+    /// For a conversation whose claim of KeyPackages the limits per pair
+    /// refused: no claim before this time (ms), whatever asks for one.
+    claims_after: Mutex<HashMap<Uuid, u64>>,
     /// The identity keys read so far, by user.
     keys: Mutex<Keys>,
     /// The number of the last barrier sent.
@@ -356,7 +379,7 @@ impl<I: Instance> Engine<I> {
         signing: Signing,
         gateway_events: mpsc::Receiver<GatewayEvent>,
         now: fn() -> u64,
-    ) -> (Self, mpsc::Receiver<EngineEvent>) {
+    ) -> (Self, mpsc::Receiver<SyncEvent>) {
         let (events, received) = mpsc::channel(256);
         let (stop, stopped) = watch::channel(false);
         let (tokens, answered) = mpsc::unbounded_channel();
@@ -372,6 +395,7 @@ impl<I: Instance> Engine<I> {
             actors: Mutex::new(HashMap::new()),
             members: Mutex::new(HashMap::new()),
             listed: Mutex::new(HashMap::new()),
+            claims_after: Mutex::new(HashMap::new()),
             keys: Mutex::new(Keys::default()),
             barriers: AtomicU64::new(0),
             tokens,
@@ -413,6 +437,25 @@ impl<I: Instance> Engine<I> {
             .send(conversation, Input::Trigger(Trigger::RetryCreation));
     }
 
+    /// This device reserved `conversation` (`POST /v1/conversations`) with
+    /// these `members`, and it has no group: it creates it at once.
+    pub(crate) fn reserved(&self, conversation: Uuid, members: &[Uuid]) {
+        lock(&self.shared.members).insert(
+            conversation,
+            Members(members.iter().map(|user| *user.as_bytes()).collect()),
+        );
+        self.shared
+            .send(conversation, Input::Trigger(Trigger::Reserved));
+    }
+
+    /// Whether the instance is too old for the engine (gateway minor below
+    /// 9): it reads, and neither commits nor sends. Unknown before the first
+    /// connection.
+    pub(crate) fn instance_too_old(&self) -> bool {
+        let minor = self.shared.minor();
+        minor != 0 && minor < 9
+    }
+
     /// Queues `body` to send in `conversation`; returns its local id, which
     /// is its place in the conversation until the instance numbers it. Sent
     /// at the engine's pace, kept across restarts (invariant 6).
@@ -429,7 +472,7 @@ impl<I: Instance> Engine<I> {
                 kept::queue_message(transaction, conversation, Uuid::new_v4(), &body, now_ms)
             })
             .await?;
-        self.shared.tell(EngineEvent::Conversation(conversation));
+        self.shared.tell(SyncEvent::Conversation(conversation));
         self.shared.send(conversation, Input::Flush);
         Ok(id)
     }
@@ -727,6 +770,17 @@ impl<I: Instance> Shared<I> {
         }
     }
 
+    /// The instance's external sender key; `None` if it cannot be read now.
+    async fn external_sender(&self) -> Option<[u8; PUBLIC_KEY_LEN]> {
+        match self.instance.external_sender().await {
+            Ok(key) => Some(key),
+            Err(error) => {
+                tracing::warn!(%error, "cannot read the instance's external sender key");
+                None
+            }
+        }
+    }
+
     /// The identity keys of `members`, read once; `None` if they cannot
     /// be read now.
     async fn roster(&self, members: &Members) -> Option<Keys> {
@@ -761,24 +815,24 @@ impl<I: Instance> Shared<I> {
     /// Hands `event` to the application without waiting for it: a
     /// conversation's change once until it is taken, a gateway event in
     /// order. Beyond [`RELAY_LIMIT`] waiting events, they are all dropped
-    /// for one [`EngineEvent::Reload`], and the connection is replayed so
+    /// for one [`SyncEvent::Reload`], and the connection is replayed so
     /// that the next `Ready` gives again what was dropped: once, until the
     /// application emptied the queue, and never for a `Connected`, which
     /// is itself what a reload stands for (review of a8b802d..da59e63, 1).
-    fn tell(&self, event: EngineEvent) {
+    fn tell(&self, event: SyncEvent) {
         let mut outgoing = lock(&self.outgoing);
         let mut replay = false;
         match event {
-            EngineEvent::Conversation(id) => {
+            SyncEvent::Conversation(id) => {
                 if !outgoing.conversations.contains(&id) {
                     outgoing.conversations.push(id);
                 }
             }
-            EngineEvent::Gateway(event) if outgoing.gateway.len() >= RELAY_LIMIT => {
+            SyncEvent::Gateway(event) if outgoing.gateway.len() >= RELAY_LIMIT => {
                 outgoing.gateway.clear();
-                outgoing.gateway.push_back(EngineEvent::Reload);
+                outgoing.gateway.push_back(SyncEvent::Reload);
                 if matches!(event, GatewayEvent::Connected { .. }) {
-                    outgoing.gateway.push_back(EngineEvent::Gateway(event));
+                    outgoing.gateway.push_back(SyncEvent::Gateway(event));
                 } else if !outgoing.replay_asked {
                     outgoing.replay_asked = true;
                     replay = true;
@@ -837,7 +891,7 @@ impl<I: Instance> Shared<I> {
             lock(&self.stalled).remove(&conversation)
         };
         if changed {
-            self.tell(EngineEvent::Conversation(conversation));
+            self.tell(SyncEvent::Conversation(conversation));
         }
     }
 
@@ -852,7 +906,7 @@ impl<I: Instance> Shared<I> {
 }
 
 /// Hands what waits to the application, at its pace.
-async fn relay<I: Instance>(shared: Arc<Shared<I>>, events: mpsc::Sender<EngineEvent>) {
+async fn relay<I: Instance>(shared: Arc<Shared<I>>, events: mpsc::Sender<SyncEvent>) {
     loop {
         let next = {
             let mut outgoing = lock(&shared.outgoing);
@@ -866,7 +920,7 @@ async fn relay<I: Instance>(shared: Arc<Shared<I>>, events: mpsc::Sender<EngineE
                     Some(event)
                 }
                 None if !outgoing.conversations.is_empty() => {
-                    Some(EngineEvent::Conversation(outgoing.conversations.remove(0)))
+                    Some(SyncEvent::Conversation(outgoing.conversations.remove(0)))
                 }
                 None => None,
             }
@@ -1025,7 +1079,7 @@ async fn handle_events<I: Instance>(
                     .store(message_retention_days, Ordering::Release);
                 let pass = Arc::clone(shared);
                 spawn(shared, async move { full_pass(pass).await });
-                shared.tell(EngineEvent::Gateway(event));
+                shared.tell(SyncEvent::Gateway(event));
             }
             GatewayEvent::EventsMissed => {
                 let actors: Vec<_> = lock(&shared.actors).keys().copied().collect();
@@ -1044,7 +1098,7 @@ async fn handle_events<I: Instance>(
                 spawn(shared, async move {
                     list(&pass).await;
                 });
-                shared.tell(EngineEvent::Gateway(event));
+                shared.tell(SyncEvent::Gateway(event));
             }
             // A change of circumstances for a creation that could not be
             // made (review of a19dd6d..a8b802d, 6).
@@ -1060,15 +1114,15 @@ async fn handle_events<I: Instance>(
                 for conversation in shared.conversations_of(user_id) {
                     shared.send(conversation, Input::Trigger(Trigger::CircumstancesChanged));
                 }
-                shared.tell(EngineEvent::Gateway(event));
+                shared.tell(SyncEvent::Gateway(event));
             }
             GatewayEvent::SessionEnded(_) => {
-                shared.tell(EngineEvent::Gateway(event));
+                shared.tell(SyncEvent::Gateway(event));
                 // The engine ends with the session; its owner stops it
                 // and waits for it before closing the store.
                 return false;
             }
-            other => shared.tell(EngineEvent::Gateway(other)),
+            other => shared.tell(SyncEvent::Gateway(other)),
         }
     }
     true
@@ -1447,7 +1501,7 @@ async fn read_messages<I: Instance>(
         })
         .await?;
     if read.written > 0 || read.cursor > before {
-        shared.tell(EngineEvent::Conversation(id));
+        shared.tell(SyncEvent::Conversation(id));
         shared.acks.notify_one();
     }
     if let Some((before, step)) = transitioned {
@@ -1524,7 +1578,7 @@ async fn apply<I: Instance>(
 /// What a step does once its transaction is committed.
 fn perform<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid, before: &Conversation, step: Step) {
     if *before != step.conversation {
-        shared.tell(EngineEvent::Conversation(id));
+        shared.tell(SyncEvent::Conversation(id));
     }
     if before.state != State::AwaitingWelcome && step.conversation.state == State::AwaitingWelcome {
         let last = shared.barriers.load(Ordering::Acquire);
@@ -1662,6 +1716,12 @@ async fn create<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid) -> Result<(), Fa
     if members.0.is_empty() || !shared.instance.is_connected() {
         return Ok(());
     }
+    if lock(&shared.claims_after)
+        .get(&id)
+        .is_some_and(|after| (shared.now)() < *after)
+    {
+        return Ok(());
+    }
     let Some(roster) = shared.roster(&members).await else {
         return Ok(());
     };
@@ -1673,12 +1733,28 @@ async fn create<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid) -> Result<(), Fa
             .await
         {
             Ok(packages) => claimed.extend(packages),
+            // The limits per pair (3 an hour, 10 a day): tried again when
+            // the instance says, never before.
+            Err(ClientError::Api {
+                code: rest::ErrorCode::RateLimited,
+                retry_after_ms,
+            }) => {
+                let wait = Duration::from_millis(retry_after_ms.unwrap_or(60_000)).max(RETRY);
+                let after = (shared.now)()
+                    .saturating_add(u64::try_from(wait.as_millis()).unwrap_or(u64::MAX));
+                lock(&shared.claims_after).insert(id, after);
+                later(shared, id, Input::Create, wait);
+                return Ok(());
+            }
             Err(error) => {
                 tracing::warn!(%error, "cannot claim the KeyPackages of a creation");
                 return Ok(());
             }
         }
     }
+    let Some(sender) = shared.external_sender().await else {
+        return Ok(());
+    };
     let again = Arc::clone(shared);
     let now_ms = (shared.now)();
     let made = shared
@@ -1701,7 +1777,7 @@ async fn create<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid) -> Result<(), Fa
                         signer,
                         credential,
                         &expected(&current, &members),
-                        &again.signing.external_sender,
+                        &sender,
                         &claimed,
                         &roster,
                     )
@@ -2130,7 +2206,7 @@ async fn send_outbox<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid) -> Result<(
                 return Ok(());
             }
         };
-        shared.tell(EngineEvent::Conversation(id));
+        shared.tell(SyncEvent::Conversation(id));
         let Some((ciphertext, _, _)) = entry.ciphertext.clone() else {
             return Ok(());
         };
@@ -2186,7 +2262,7 @@ async fn sent<I: Instance>(
                     Ok::<_, LocalStoreError>(())
                 })
                 .await?;
-            shared.tell(EngineEvent::Conversation(id));
+            shared.tell(SyncEvent::Conversation(id));
             Ok(true)
         }
         Err(RequestError::Refused { code, .. }) => match code {
@@ -2194,7 +2270,7 @@ async fn sent<I: Instance>(
             E::InvalidArgument | E::PayloadTooLarge => {
                 entry.status = OutboxStatus::Failed;
                 update(shared, entry).await?;
-                shared.tell(EngineEvent::Conversation(id));
+                shared.tell(SyncEvent::Conversation(id));
                 Ok(true)
             }
             // Of state: paused, nothing counted.
@@ -2237,7 +2313,7 @@ async fn sent<I: Instance>(
                     later(shared, id, Input::Flush, wait);
                 }
                 update(shared, entry).await?;
-                shared.tell(EngineEvent::Conversation(id));
+                shared.tell(SyncEvent::Conversation(id));
                 Ok(false)
             }
         },
@@ -2303,6 +2379,9 @@ async fn join_by_welcome<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid) -> Resu
     let Some(roster) = shared.roster(&members).await else {
         return Ok(());
     };
+    let Some(sender) = shared.external_sender().await else {
+        return Ok(());
+    };
     let waiting: Vec<kept::InboxEntry> = shared
         .store
         .transaction(move |transaction| {
@@ -2344,7 +2423,7 @@ async fn join_by_welcome<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid) -> Resu
                 _ => None,
             },
         };
-        let (again, members, roster) = (Arc::clone(shared), members.clone(), roster.clone());
+        let (members, roster) = (members.clone(), roster.clone());
         let listed_group = lock(&shared.listed)
             .get(&id)
             .is_some_and(|listed| listed.group.is_some());
@@ -2412,14 +2491,8 @@ async fn join_by_welcome<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid) -> Resu
                     identity,
                     participants: &members.0,
                 };
-                let joined = Group::join(
-                    &provider,
-                    &payload,
-                    &expected,
-                    &roster,
-                    &again.signing.external_sender,
-                )
-                .map_err(JoinFailure::Refused)?;
+                let joined = Group::join(&provider, &payload, &expected, &roster, &sender)
+                    .map_err(JoinFailure::Refused)?;
                 if joined.group.identity().map_err(JoinFailure::Refused)? != identity {
                     return Err(JoinFailure::Refused(MlsError::UnexpectedGroup));
                 }
@@ -2551,6 +2624,9 @@ async fn external_commit<I: Instance>(
     let Some(roster) = shared.roster(&members).await else {
         return Ok(());
     };
+    let Some(sender) = shared.external_sender().await else {
+        return Ok(());
+    };
     let (again, now_ms, minor) = (Arc::clone(shared), (shared.now)(), shared.minor());
     let (built, transitioned) = shared
         .store
@@ -2577,7 +2653,7 @@ async fn external_commit<I: Instance>(
                         &group_info.mls_group_info,
                         &expected(&current, &members),
                         &roster,
-                        &again.signing.external_sender,
+                        &sender,
                     )
                 },
             );

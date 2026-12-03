@@ -69,7 +69,7 @@ fn current_platform() -> Platform {
     }
 }
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| {
@@ -1167,24 +1167,39 @@ impl Client {
         Ok(())
     }
 
-    /// Opens the real-time connection of this device. At each connection,
-    /// and on `KeyPackagesLow`, the device keeps its KeyPackages up by
-    /// itself ([`Client::maintain_key_packages`]); every event is passed on.
-    pub fn connect_gateway(
+    /// The instance this client signed in to.
+    pub(crate) fn instance_url(&self) -> &InstanceUrl {
+        self.instance.instance()
+    }
+
+    /// Starts messaging on this device: the real-time connection, owned by
+    /// the sync engine (ADR 0019, task 10b), which makes each conversation
+    /// live and passes on what it does not handle itself, in order. At
+    /// each connection, and on `KeyPackagesLow`, the device keeps its
+    /// KeyPackages up by itself ([`Client::maintain_key_packages`]), and
+    /// every hour whatever the connection. Needs this device's certificate,
+    /// read from the instance once if the store does not keep it yet.
+    pub async fn start_sync(
         &self,
     ) -> Result<
         (
-            Gateway,
-            tokio::sync::mpsc::Receiver<crate::gateway::GatewayEvent>,
+            crate::sync::SyncEngine,
+            tokio::sync::mpsc::Receiver<crate::sync::SyncEvent>,
         ),
         ClientError,
     > {
         use crate::gateway::GatewayEvent;
+        let signing = crate::sync::Signing {
+            key: self.device_key()?,
+            certificate: self.certificate().await?,
+        };
         let (gateway, mut raw) = Gateway::start(
             self.api().instance().gateway_url()?,
             self.session_token.clone(),
         )?;
-        let (events, received) = tokio::sync::mpsc::channel(64);
+        // Between the gateway and the engine: the clock's skew and the
+        // upkeep of KeyPackages; the engine's reader never waits.
+        let (events, gateway_events) = tokio::sync::mpsc::channel(256);
         let client = self.duplicate();
         // What is due locally at once, connected or not; the whole upkeep
         // every hour whatever the connection, the first an hour from now
@@ -1229,7 +1244,16 @@ impl Client {
             }
             hourly.abort();
         });
-        Ok((gateway, received))
+        let live = Arc::new(crate::sync::Live::new(self.duplicate(), gateway));
+        let (engine, received) = crate::sync::Engine::start(
+            self.local.clone(),
+            Arc::clone(&live),
+            self.device_id,
+            signing,
+            gateway_events,
+            now_ms,
+        );
+        Ok((crate::sync::SyncEngine::new(engine, live), received))
     }
 
     /// One run of the upkeep of the KeyPackages, in the background: a

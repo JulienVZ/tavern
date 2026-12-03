@@ -7,14 +7,6 @@
 //! missed). Every function runs in the caller's transaction, so that a
 //! change of state commits with the MLS operation that causes it.
 
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "used by the sync engine, from commit 3 of task 10b"
-    )
-)]
-
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use uuid::Uuid;
 
@@ -937,6 +929,7 @@ pub(crate) fn receive_welcome(
 }
 
 /// The Welcome `welcome_id`, if the inbox has it.
+#[cfg(test)]
 pub(crate) fn welcome(
     connection: &Connection,
     welcome_id: Uuid,
@@ -1063,6 +1056,10 @@ impl AlarmCause {
         }
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "read by the alarm's screen, task 11 of M2")
+    )]
     fn from_code(code: i64) -> Option<Self> {
         Some(match code {
             1 => Self::Leaf,
@@ -1112,6 +1109,10 @@ pub(crate) fn record_alarm(
 }
 
 /// The alarms of `conversation`, oldest first.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "read by the alarm's screen, task 11 of M2")
+)]
 pub(crate) fn alarms(
     connection: &Connection,
     conversation: Uuid,
@@ -1222,4 +1223,50 @@ pub(crate) fn messages(
         .map_err(|error| database(&error))?;
     rows.reverse();
     Ok(rows)
+}
+
+/// The identity keys pinned for `users`, those this device has.
+pub(crate) fn pinned_identity_keys(
+    connection: &Connection,
+    users: &[Uuid],
+) -> Result<Vec<(Uuid, Vec<u8>)>, LocalStoreError> {
+    let mut statement = connection
+        .prepare("SELECT identity_key FROM identity_keys WHERE user_id = ?1")
+        .map_err(|error| database(&error))?;
+    let mut found = Vec::new();
+    for user in users {
+        let key: Option<Vec<u8>> = statement
+            .query_row([user.as_bytes().as_slice()], |row| row.get(0))
+            .optional()
+            .map_err(|error| database(&error))?;
+        if let Some(key) = key {
+            found.push((*user, key));
+        }
+    }
+    Ok(found)
+}
+
+/// Pins `key` for `user` on first use; a key already pinned is never
+/// replaced. Returns whether the pinned key is `key`.
+pub(crate) fn pin_identity_key(
+    connection: &Connection,
+    user: Uuid,
+    key: &[u8],
+    now_ms: u64,
+) -> Result<bool, LocalStoreError> {
+    connection
+        .execute(
+            "INSERT INTO identity_keys (user_id, identity_key, pinned_at_ms) VALUES (?1, ?2, ?3) \
+             ON CONFLICT (user_id) DO NOTHING",
+            params![user.as_bytes().as_slice(), key, int(now_ms)],
+        )
+        .map_err(|error| database(&error))?;
+    let pinned: Vec<u8> = connection
+        .query_row(
+            "SELECT identity_key FROM identity_keys WHERE user_id = ?1",
+            [user.as_bytes().as_slice()],
+            |row| row.get(0),
+        )
+        .map_err(|error| database(&error))?;
+    Ok(pinned == key)
 }

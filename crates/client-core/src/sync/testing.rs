@@ -102,11 +102,10 @@ impl Device {
     }
 
     /// What the engine signs with on this device.
-    pub(crate) fn signing(&self, external_sender: [u8; 32]) -> super::Signing {
+    pub(crate) fn signing(&self) -> super::Signing {
         super::Signing {
             key: DeviceKey::from_seed(&Secret::from_slice(&self.seed).unwrap()),
             certificate: self.certificate.clone(),
-            external_sender,
         }
     }
 
@@ -561,6 +560,10 @@ pub(crate) struct FakeInstance {
     pub(crate) group_info: Mutex<Option<proto::GroupInfo>>,
     /// Answers to `ReportUnjoinable` before the default (`Ack`), in turn.
     pub(crate) reports: Mutex<std::collections::VecDeque<Result<ServerPayload, RequestError>>>,
+    /// The instance's external sender key.
+    pub(crate) external_sender: Mutex<[u8; 32]>,
+    /// Errors the next claims of KeyPackages get, in turn.
+    pub(crate) claim_errors: Mutex<std::collections::VecDeque<ClientError>>,
 }
 
 impl FakeInstance {
@@ -570,6 +573,7 @@ impl FakeInstance {
         *instance.keys.lock().unwrap() = dm.keys.clone();
         *instance.sequence.lock().unwrap() = dm.sequence.clone();
         *instance.device.lock().unwrap() = Some(dm.alice.device_id);
+        *instance.external_sender.lock().unwrap() = dm.external_sender;
         instance
     }
 
@@ -788,6 +792,9 @@ impl Instance for FakeInstance {
         user: Uuid,
         _roster: Keys,
     ) -> Result<Vec<ClaimedKeyPackage>, ClientError> {
+        if let Some(error) = self.claim_errors.lock().unwrap().pop_front() {
+            return Err(error);
+        }
         let mut claims = self.claims.lock().unwrap();
         Ok(match claims.get_mut(&user) {
             Some(turns) if !turns.is_empty() => turns.remove(0),
@@ -797,6 +804,10 @@ impl Instance for FakeInstance {
 
     fn upkeep_key_packages(&self) {
         self.upkeeps.fetch_add(1, Ordering::AcqRel);
+    }
+
+    async fn external_sender(&self) -> Result<[u8; 32], ClientError> {
+        Ok(*self.external_sender.lock().unwrap())
     }
 
     fn replay(&self) {

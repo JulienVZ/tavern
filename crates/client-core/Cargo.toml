@@ -42,6 +42,13 @@ rusqlite = { workspace = true, features = ["bundled-sqlcipher"] }
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 rusqlite = { workspace = true, features = ["bundled-sqlcipher-vendored-openssl"] }
 
+[features]
+# Tests only (task 10b, crash points): the engine can stop at a chosen point,
+# after a durable write and before its effect, and the gateway is reachable
+# beside it. Never in a build that ships: checked in CI
+# (`.github/scripts/test-faults-check.sh`).
+test-faults = []
+
 [dev-dependencies]
 tempfile.workspace = true
 # A simulated clock for the tests of timers.

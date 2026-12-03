@@ -78,6 +78,8 @@ jobs:
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       - name: Tests
         run: cargo test --workspace --locked
+      - name: The client core's test faults are in no shipped build
+        run: .github/scripts/test-faults-check.sh
       # openmls_memory_storage is for tests only (docs/adr/0019). It is in the
       # graph through openmls_rust_crypto, which also re-exports it, so the
       # graph test of crates/crypto/tests is not enough: nothing of it may be

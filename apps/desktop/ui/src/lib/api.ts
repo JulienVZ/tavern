@@ -132,7 +132,57 @@ export type GatewayEvent =
   | { type: "device_removed"; deviceId: string }
   | { type: "security_notice"; notice: SecurityNotice }
   | { type: "disconnected" }
-  | { type: "session_ended"; reason: SessionEndReason };
+  | { type: "session_ended"; reason: SessionEndReason }
+  /** The interface fell behind and events were dropped: read again what is shown. */
+  | { type: "reload" };
+
+/** Where a conversation stands on this device (task 10b). */
+export type ConversationState =
+  | "no_group"
+  | "creating"
+  | "awaiting_welcome"
+  | "joined"
+  | "resyncing"
+  | "joining"
+  | "outside"
+  | "being_removed"
+  | "unjoinable"
+  | "needs_recreation"
+  | "broken_by_alarm"
+  | "broken_by_resyncs";
+
+/** A message of this device not yet in the conversation's sequence. */
+export interface Outgoing {
+  localId: number;
+  text: string;
+  status: "sending" | "failed" | "expired";
+  createdAtMs: number;
+}
+
+/** A conversation, as this device keeps it. */
+export interface ConversationInfo {
+  conversationId: string;
+  state: ConversationState;
+  readOnly: boolean;
+  /** Read only: the instance is too old for messaging. */
+  instanceTooOld: boolean;
+  creationFailed: boolean;
+  stalled: boolean;
+  outgoing: Outgoing[];
+}
+
+/** A row of a conversation, in the order of its sequence. */
+export type MessageRow = {
+  seq: number;
+  senderDeviceId: string | null;
+  sentAtMs: number;
+  localId: number | null;
+} & (
+  | { kind: "text"; text: string }
+  | { kind: "unreadable" }
+  /** Messages missed, from `seq` up to `until`. */
+  | { kind: "gap"; until: number }
+);
 
 /** Failure of a command: a code the interface maps to a localised message. */
 export interface CommandError {
@@ -156,9 +206,19 @@ export function toCommandError(value: unknown): CommandError {
 }
 
 const GATEWAY_EVENT = "tavern://gateway";
+const CONVERSATION_EVENT = "tavern://conversation";
 
 export function onGatewayEvent(handler: (event: GatewayEvent) => void): Promise<UnlistenFn> {
   return listen<GatewayEvent>(GATEWAY_EVENT, (event) => handler(event.payload));
+}
+
+/** A conversation changed: its messages, its state, or its outgoing messages. */
+export function onConversationChanged(
+  handler: (conversationId: string) => void,
+): Promise<UnlistenFn> {
+  return listen<{ conversationId: string }>(CONVERSATION_EVENT, (event) =>
+    handler(event.payload.conversationId),
+  );
 }
 
 export const api = {
@@ -196,4 +256,13 @@ export const api = {
   adminSetUserDisabled: (userId: string, disabled: boolean) =>
     invoke<void>("admin_set_user_disabled", { userId, disabled }),
   adminDisableUserTotp: (userId: string) => invoke<void>("admin_disable_user_totp", { userId }),
+  /** Returns the message's local id, its place until the instance numbers it. */
+  sendText: (conversationId: string, text: string) =>
+    invoke<number>("send_text", { conversationId, text }),
+  messages: (conversationId: string, before: number | null, limit: number) =>
+    invoke<MessageRow[]>("messages", { conversationId, before, limit }),
+  conversation: (conversationId: string) =>
+    invoke<ConversationInfo | null>("conversation", { conversationId }),
+  stalled: (conversationId: string) => invoke<boolean>("stalled", { conversationId }),
+  retryCreation: (conversationId: string) => invoke<void>("retry_creation", { conversationId }),
 };

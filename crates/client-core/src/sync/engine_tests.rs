@@ -51,7 +51,7 @@ pub(super) struct Running {
     pub(super) engine: Engine<FakeInstance>,
     pub(super) instance: Arc<FakeInstance>,
     pub(super) gateway: mpsc::Sender<GatewayEvent>,
-    pub(super) events: mpsc::Receiver<EngineEvent>,
+    pub(super) events: mpsc::Receiver<SyncEvent>,
 }
 
 pub(super) fn start(dm: &Dm, instance: &Arc<FakeInstance>) -> Running {
@@ -60,7 +60,7 @@ pub(super) fn start(dm: &Dm, instance: &Arc<FakeInstance>) -> Running {
         dm.alice.store.clone(),
         Arc::clone(instance),
         dm.alice.device_id,
-        dm.alice.signing(dm.external_sender),
+        dm.alice.signing(),
         gateway_events,
         now,
     );
@@ -439,7 +439,7 @@ async fn the_engine_passes_events_on_and_stops_cleanly() {
         .unwrap();
     assert_eq!(
         running.events.recv().await.unwrap(),
-        EngineEvent::Gateway(GatewayEvent::DeviceAdded(Uuid::from_u128(5)))
+        SyncEvent::Gateway(GatewayEvent::DeviceAdded(Uuid::from_u128(5)))
     );
     running
         .gateway
@@ -450,7 +450,7 @@ async fn the_engine_passes_events_on_and_stops_cleanly() {
         .unwrap();
     assert_eq!(
         running.events.recv().await.unwrap(),
-        EngineEvent::Gateway(GatewayEvent::SessionEnded(
+        SyncEvent::Gateway(GatewayEvent::SessionEnded(
             crate::gateway::SessionEnd::Revoked
         ))
     );
@@ -1106,7 +1106,7 @@ async fn an_application_behind_is_replayed_once() {
     assert_eq!(
         received
             .iter()
-            .filter(|event| **event == EngineEvent::Reload)
+            .filter(|event| **event == SyncEvent::Reload)
             .count(),
         1
     );
@@ -1140,7 +1140,7 @@ async fn a_connection_never_replays() {
     while let Ok(Some(event)) =
         tokio::time::timeout(Duration::from_secs(1), running.events.recv()).await
     {
-        reloads += usize::from(event == EngineEvent::Reload);
+        reloads += usize::from(event == SyncEvent::Reload);
     }
     assert_eq!(reloads, 1);
     stop(running.engine).await;

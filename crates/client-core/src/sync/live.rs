@@ -1,0 +1,405 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! The engine on the real instance (ADR 0019, task 10b, commit 6a): the
+//! gateway's requests and state, the list of conversations, the identity
+//! keys this device trusts, the claim of KeyPackages and their upkeep; and
+//! what the application sees of it, [`SyncEngine`].
+
+use std::sync::Arc;
+
+use tavern_crypto::identity::{IdentityPublicKey, PUBLIC_KEY_LEN};
+use tavern_crypto::mls::ClaimedKeyPackage;
+use tavern_protocol::gateway::v1::client_frame::Payload as ClientPayload;
+use tavern_protocol::gateway::v1::server_frame::Payload as ServerPayload;
+use tavern_protocol::rest;
+use tokio::sync::OnceCell;
+use uuid::Uuid;
+
+use super::{Engine, Instance, Keys};
+use crate::account::{Client, now_ms};
+use crate::error::ClientError;
+use crate::gateway::{Gateway, RequestError};
+use crate::local::sync::{self as kept, BrokenCause, MessageKind, OutboxStatus, State};
+
+/// The instance, as the engine of a signed-in device uses it.
+pub(crate) struct Live {
+    client: Client,
+    gateway: Gateway,
+    external_sender: OnceCell<[u8; PUBLIC_KEY_LEN]>,
+}
+
+impl Live {
+    pub(crate) fn new(client: Client, gateway: Gateway) -> Self {
+        Self {
+            client,
+            gateway,
+            external_sender: OnceCell::new(),
+        }
+    }
+}
+
+impl Instance for Live {
+    fn is_connected(&self) -> bool {
+        self.gateway.is_connected()
+    }
+
+    async fn request(&self, payload: ClientPayload) -> Result<ServerPayload, RequestError> {
+        self.gateway.request(payload).await
+    }
+
+    async fn conversations(&self) -> Result<Vec<rest::Conversation>, ClientError> {
+        Ok(self.client.conversations().await?.conversations)
+    }
+
+    async fn identity_keys(&self, users: Vec<Uuid>) -> Result<Keys, ClientError> {
+        trusted_identity_keys(&self.client, &users).await
+    }
+
+    fn replay(&self) {
+        self.gateway.reconnect();
+    }
+
+    async fn claim_key_packages(
+        &self,
+        user: Uuid,
+        roster: Keys,
+    ) -> Result<Vec<ClaimedKeyPackage>, ClientError> {
+        // Each package is checked under the identity key this device trusts
+        // for its user, for the device the instance named, its lifetime
+        // valid and not too long (`key_package::validate_claimed`).
+        self.client.claim_key_packages(user, &roster).await
+    }
+
+    fn upkeep_key_packages(&self) {
+        // The upkeep of task 10a, with a new last-resort KeyPackage: the
+        // one the Welcome used is deleted.
+        let client = self.client.clone();
+        tokio::spawn(async move {
+            if let Err(error) = client.maintain_key_packages(true).await {
+                tracing::warn!(%error, "cannot keep the KeyPackages up");
+            }
+        });
+    }
+
+    async fn external_sender(&self) -> Result<[u8; PUBLIC_KEY_LEN], ClientError> {
+        self.external_sender
+            .get_or_try_init(|| async {
+                let version = crate::instance::fetch_version(self.client.instance_url()).await?;
+                <[u8; PUBLIC_KEY_LEN]>::try_from(version.mls_external_sender_key.as_slice())
+                    .map_err(|_| ClientError::UntrustedKeyMaterial)
+            })
+            .await
+            .copied()
+    }
+}
+
+/// The identity keys this device trusts for `users` (ADR 0019, section 10):
+/// those pinned in its store; a user not pinned yet is pinned on first use,
+/// a friend from the friend list, this account from the instance. A key the
+/// instance serves later never replaces a pinned one: every leaf of that
+/// user is then checked against the pinned key (the warning of a changed
+/// key is task 11's).
+pub(crate) async fn trusted_identity_keys(
+    client: &Client,
+    users: &[Uuid],
+) -> Result<Keys, ClientError> {
+    let store = client.local_store();
+    let wanted = users.to_vec();
+    let pinned = store
+        .transaction(move |transaction| kept::pinned_identity_keys(transaction, &wanted))
+        .await?;
+    let missing: Vec<Uuid> = users
+        .iter()
+        .filter(|user| !pinned.iter().any(|(pinned, _)| pinned == *user))
+        .copied()
+        .collect();
+    let mut keys = pinned;
+    if !missing.is_empty() {
+        let mut served: Vec<(Uuid, Vec<u8>)> = Vec::new();
+        if missing.contains(&client.user_id()) {
+            served.push((client.user_id(), client.me().await?.identity_key.0));
+        }
+        if missing.iter().any(|user| *user != client.user_id()) {
+            for friend in client.friends().await?.friends {
+                if missing.contains(&friend.user_id) {
+                    served.push((friend.user_id, friend.identity_key.0));
+                }
+            }
+        }
+        let now = now_ms();
+        let to_pin = served.clone();
+        let changed = store
+            .transaction(move |transaction| {
+                let mut changed = Vec::new();
+                for (user, key) in &to_pin {
+                    if !kept::pin_identity_key(transaction, *user, key, now)? {
+                        changed.push(*user);
+                    }
+                }
+                Ok::<_, crate::local::LocalStoreError>(changed)
+            })
+            .await?;
+        if !changed.is_empty() {
+            tracing::warn!(
+                users = changed.len(),
+                "the instance serves another identity key than the one pinned"
+            );
+        }
+        let wanted = missing.clone();
+        keys.extend(
+            store
+                .transaction(move |transaction| kept::pinned_identity_keys(transaction, &wanted))
+                .await?,
+        );
+    }
+    Ok(Keys(
+        keys.into_iter()
+            .filter_map(|(user, key)| {
+                Some((*user.as_bytes(), IdentityPublicKey::from_bytes(&key).ok()?))
+            })
+            .collect(),
+    ))
+}
+
+/// Messaging on this device: the sync engine, which owns the gateway
+/// (ADR 0019, task 10b). Started by [`Client::start_sync`]. Stop it with
+/// [`SyncEngine::stop`] before the local store closes (signing out), before
+/// erasing the device, and when the session ended.
+pub struct SyncEngine {
+    engine: Engine<Live>,
+    live: Arc<Live>,
+}
+
+/// Where a conversation stands on this device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConversationState {
+    /// No group yet: one of its devices creates it.
+    NoGroup,
+    /// This device's creation of the group waits for its outcome.
+    Creating,
+    /// This device is in the group; its Welcome is awaited.
+    AwaitingWelcome,
+    /// A member: it reads and sends.
+    Joined,
+    /// Joining again after its state was lost or found out of sync.
+    Resyncing,
+    /// Joining from outside the group.
+    Joining,
+    /// Outside the group (a read-only DM, or waiting for another epoch).
+    Outside,
+    /// Removed from the group, reading up to its removal.
+    BeingRemoved,
+    /// Neither a Welcome nor an external commit can join: waiting.
+    Unjoinable,
+    /// The group must be recreated.
+    NeedsRecreation,
+    /// A security alarm: a member or a commit broke the rules.
+    BrokenByAlarm,
+    /// Too many resyncs.
+    BrokenByResyncs,
+}
+
+impl From<State> for ConversationState {
+    fn from(state: State) -> Self {
+        match state {
+            State::NoGroup => Self::NoGroup,
+            State::Creating => Self::Creating,
+            State::AwaitingWelcome => Self::AwaitingWelcome,
+            State::Joined => Self::Joined,
+            State::Resyncing => Self::Resyncing,
+            State::Joining => Self::Joining,
+            State::Outside => Self::Outside,
+            State::BeingRemoved { .. } => Self::BeingRemoved,
+            State::Unjoinable => Self::Unjoinable,
+            State::NeedsRecreation => Self::NeedsRecreation,
+            State::Broken(BrokenCause::Alarm) => Self::BrokenByAlarm,
+            State::Broken(BrokenCause::ResyncBounds) => Self::BrokenByResyncs,
+        }
+    }
+}
+
+/// A conversation, as this device keeps it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConversationView {
+    pub conversation_id: Uuid,
+    pub state: ConversationState,
+    /// A DM after unfriending or a block: read only.
+    pub read_only: bool,
+    /// The instance runs a version too old for messaging (gateway minor
+    /// below 9): read only, "instance too old".
+    pub instance_too_old: bool,
+    /// The group could not be created: tried again after a change of
+    /// circumstances, or with [`SyncEngine::retry_creation`].
+    pub creation_failed: bool,
+    /// Its steps fail on this device again and again (they are still
+    /// tried).
+    pub stalled: bool,
+    /// Its messages not yet in the sequence, in order.
+    pub outgoing: Vec<OutgoingView>,
+}
+
+/// Where a message of this device not yet in the sequence stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutgoingStatus {
+    /// Sending, or waiting to be sent.
+    Sending,
+    /// Not sent: refused, or three transient failures.
+    Failed,
+    /// Past the retention since its first send: never sent again.
+    Expired,
+}
+
+/// A message of this device not yet in the sequence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutgoingView {
+    /// Its local id: its place until the instance numbers it.
+    pub local_id: i64,
+    pub text: String,
+    pub status: OutgoingStatus,
+    pub created_at_ms: u64,
+}
+
+/// What a row of a conversation holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MessageContent {
+    Text(String),
+    /// A message this device could not decrypt.
+    Unreadable,
+    /// Messages missed, from the row's number up to this one: a resync, a
+    /// return after a removal, or a purge.
+    Gap {
+        until: u64,
+    },
+}
+
+/// A row of a conversation, in the order of its sequence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MessageView {
+    pub seq: u64,
+    pub sender_device: Option<Uuid>,
+    pub sent_at_ms: u64,
+    /// The local id of this device's own message.
+    pub local_id: Option<i64>,
+    pub content: MessageContent,
+}
+
+fn text(body: &[u8]) -> String {
+    String::from_utf8_lossy(body).into_owned()
+}
+
+impl SyncEngine {
+    pub(crate) fn new(engine: Engine<Live>, live: Arc<Live>) -> Self {
+        Self { engine, live }
+    }
+
+    /// Stops the engine and waits for its tasks; the gateway closes.
+    pub async fn stop(self) {
+        self.engine.stop().await;
+        drop(self.live);
+    }
+
+    /// Queues `text` to send in `conversation`; returns its local id. Sent
+    /// in order, at the engine's pace, kept across restarts.
+    pub async fn send_text(&self, conversation: Uuid, text: &str) -> Result<i64, ClientError> {
+        Ok(self
+            .engine
+            .send_text(conversation, text.as_bytes().to_vec())
+            .await?)
+    }
+
+    /// The rows of `conversation` numbered before `before` (all if `None`),
+    /// the latest `limit` of them, in order.
+    pub async fn messages(
+        &self,
+        conversation: Uuid,
+        before: Option<u64>,
+        limit: u32,
+    ) -> Result<Vec<MessageView>, ClientError> {
+        Ok(self
+            .engine
+            .messages(conversation, before, limit)
+            .await?
+            .into_iter()
+            .map(|row| MessageView {
+                seq: row.seq,
+                sender_device: row.sender_device,
+                sent_at_ms: row.sent_at_ms,
+                local_id: row.outbox_id,
+                content: match row.kind {
+                    MessageKind::Text(body) => MessageContent::Text(text(&body)),
+                    MessageKind::Unreadable => MessageContent::Unreadable,
+                    MessageKind::Gap { until } => MessageContent::Gap { until },
+                },
+            })
+            .collect())
+    }
+
+    /// `conversation` as this device keeps it; `None` before it is known.
+    pub async fn conversation(
+        &self,
+        conversation: Uuid,
+    ) -> Result<Option<ConversationView>, ClientError> {
+        let Some((kept, outbox)) = self.engine.conversation(conversation).await? else {
+            return Ok(None);
+        };
+        Ok(Some(ConversationView {
+            conversation_id: conversation,
+            state: kept.state.into(),
+            read_only: kept.read_only,
+            instance_too_old: self.engine.instance_too_old(),
+            creation_failed: kept.creation_failed(),
+            stalled: self.engine.stalled(conversation),
+            outgoing: outbox
+                .into_iter()
+                .map(|entry| OutgoingView {
+                    local_id: entry.id,
+                    text: text(&entry.body),
+                    status: match entry.status {
+                        OutboxStatus::Waiting => OutgoingStatus::Sending,
+                        OutboxStatus::Failed => OutgoingStatus::Failed,
+                        OutboxStatus::Expired => OutgoingStatus::Expired,
+                    },
+                    created_at_ms: entry.created_at_ms,
+                })
+                .collect(),
+        }))
+    }
+
+    /// Whether the steps of `conversation` fail on this device again and
+    /// again (they are still tried).
+    pub fn stalled(&self, conversation: Uuid) -> bool {
+        self.engine.stalled(conversation)
+    }
+
+    /// The user asks to try again the creation of `conversation`'s group.
+    pub fn retry_creation(&self, conversation: Uuid) {
+        self.engine.retry_creation(conversation);
+    }
+
+    /// Acknowledges the devices the user saw, as listed at connection.
+    pub async fn ack_device_list(&self) -> Result<(), ClientError> {
+        self.live.gateway.ack_device_list().await
+    }
+
+    /// Acknowledges the security notices the user saw.
+    pub async fn ack_security_notices(&self, notice_ids: &[Uuid]) -> Result<(), ClientError> {
+        self.live.gateway.ack_security_notices(notice_ids).await
+    }
+
+    /// Tests only: the gateway the engine owns, for requests beside it.
+    #[cfg(feature = "test-faults")]
+    pub fn gateway(&self) -> &Gateway {
+        &self.live.gateway
+    }
+
+    /// Creates the DM with a friend, or returns it if it exists (one per
+    /// pair of users); without a group, this device creates it at once.
+    pub async fn create_dm(&self, user_id: Uuid) -> Result<rest::Conversation, ClientError> {
+        let conversation = self.live.client.create_dm(user_id).await?;
+        if conversation.epoch.is_none() {
+            self.engine
+                .reserved(conversation.conversation_id, &conversation.members);
+        }
+        Ok(conversation)
+    }
+}

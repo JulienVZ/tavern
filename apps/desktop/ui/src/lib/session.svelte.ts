@@ -144,6 +144,19 @@ export function handleGatewayEvent(event: GatewayEvent): void {
       void api.sessionEnded().catch(() => undefined);
       signedOut(`ended.${event.reason}`);
       break;
+    case "reload":
+      // Events were dropped: the account is read again now (a dropped
+      // notice may have changed it); the devices and notices come again
+      // with the next `connected`, which the instance replays.
+      void api
+        .account()
+        .then((account) => {
+          if (session.account !== null) {
+            session.account = account;
+          }
+        })
+        .catch(() => undefined);
+      break;
   }
 }
 

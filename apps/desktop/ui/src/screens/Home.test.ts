@@ -38,6 +38,19 @@ beforeEach(() => {
   onCommand("session_ended", () => undefined);
 });
 
+describe("a reload", () => {
+  it("reads the account again", async () => {
+    onCommand("account", () => ({ ...session.account, totpEnabled: false }));
+    render(Home);
+    handleGatewayEvent({ type: "reload" });
+
+    await vi.waitFor(() => {
+      expect(session.account?.totpEnabled).toBe(false);
+    });
+    expect(callsTo("account")).toHaveLength(1);
+  });
+});
+
 describe("security notices", () => {
   it("are shown when pushed, and update what the notice changed", () => {
     render(Home);

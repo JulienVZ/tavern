@@ -675,3 +675,20 @@ async fn alarms_are_kept_apart() {
     assert_eq!(alarms, [first, second]);
     assert_eq!(read, Some(conversation));
 }
+
+/// An identity key is pinned on first use and never replaced.
+#[tokio::test]
+async fn identity_keys_are_pinned_once() {
+    let (_dir, store) = store();
+    let (alice, bob) = (Uuid::from_u128(1), Uuid::from_u128(2));
+    let (first, kept, pinned) = with(&store, move |tx| {
+        let first = pin_identity_key(tx, alice, &[1; 32], NOW_MS)?;
+        let kept = pin_identity_key(tx, alice, &[2; 32], NOW_MS + 1)?;
+        Ok::<_, LocalStoreError>((first, kept, pinned_identity_keys(tx, &[alice, bob])?))
+    })
+    .await
+    .unwrap();
+    assert!(first);
+    assert!(!kept, "another key is never pinned over the first");
+    assert_eq!(pinned, vec![(alice, vec![1; 32])]);
+}

@@ -99,7 +99,7 @@ async fn a_user_registers_with_an_invitation_and_logs_in_from_two_devices() {
     // First login: the laptop is enrolled as a new device.
     let (laptop_client, new_device) = login(&laptop, &handle).await;
     assert!(new_device, "the first login on a computer enrols it");
-    let (laptop_gateway, mut laptop_events) = laptop_client.connect_gateway().unwrap();
+    let (laptop_gateway, mut laptop_events) = laptop_client.start_sync().await.unwrap();
     assert_connected_with_nothing_to_tell(&server, next_event(&mut laptop_events).await).await;
 
     // Second login, from another computer: a second device.
@@ -127,7 +127,7 @@ async fn a_user_registers_with_an_invitation_and_logs_in_from_two_devices() {
                 .any(|d| d.current && d.device_id == client.device_id())
         );
     }
-    drop(laptop_gateway);
+    laptop_gateway.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -173,7 +173,7 @@ async fn a_device_that_was_away_learns_about_new_devices_when_it_reconnects() {
     // Enrolled while the laptop has no connection.
     let (desktop_client, _) = login(&server.new_computer(), &handle).await;
 
-    let (gateway, mut events) = laptop_client.connect_gateway().unwrap();
+    let (gateway, mut events) = laptop_client.start_sync().await.unwrap();
     let GatewayEvent::Connected { new_devices, .. } = next_event(&mut events).await else {
         panic!("expected Connected");
     };
@@ -185,8 +185,8 @@ async fn a_device_that_was_away_learns_about_new_devices_when_it_reconnects() {
     // Once the user has seen it, it is not reported again.
     gateway.ack_device_list().await.unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    drop(gateway);
-    let (_gateway, mut events) = laptop_client.connect_gateway().unwrap();
+    gateway.stop().await;
+    let (_gateway, mut events) = laptop_client.start_sync().await.unwrap();
     assert_connected_with_nothing_to_tell(&server, next_event(&mut events).await).await;
 }
 
@@ -428,7 +428,7 @@ async fn a_revoked_device_is_signed_out_and_must_enrol_again() {
     let handle = register(&server, &laptop, "revoke", false).await;
     let (laptop_client, _) = login(&laptop, &handle).await;
     let (desktop_client, _) = login(&desktop, &handle).await;
-    let (_gateway, mut desktop_events) = desktop_client.connect_gateway().unwrap();
+    let (_gateway, mut desktop_events) = desktop_client.start_sync().await.unwrap();
     assert!(matches!(
         next_event(&mut desktop_events).await,
         GatewayEvent::Connected { .. }

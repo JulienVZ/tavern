@@ -19,9 +19,10 @@ use tavern_client_core::local::{LocalStoreError, ProfileLock};
 use tavern_client_core::password::{self, PasswordStrength};
 use tavern_client_core::qr::{self, QrMatrix};
 use tavern_client_core::{
-    Client, ClientError, Compatibility, Gateway, GatewayEvent, InstanceClient, InstanceUrl,
-    KeychainStore, LoginStep, NewAccount, PendingTotp, SecretStore, SecurityNotice,
-    SecurityNoticeKind, SessionEnd, SignedIn, compatibility, fetch_health, fetch_version,
+    Client, ClientError, Compatibility, ConversationState, ConversationView, GatewayEvent,
+    InstanceClient, InstanceUrl, KeychainStore, LoginStep, MessageContent, MessageView, NewAccount,
+    OutgoingStatus, PendingTotp, SecretStore, SecurityNotice, SecurityNoticeKind, SessionEnd,
+    SignedIn, SyncEngine, SyncEvent, compatibility, fetch_health, fetch_version,
 };
 use tavern_protocol::rest::{
     AdminUser, CreatedInvite, DeviceInfo, HealthResponse, InviteInfo, Platform,
@@ -33,6 +34,9 @@ use crate::error::CommandError;
 
 /// Name of the event that carries gateway notifications to the webview.
 const GATEWAY_EVENT: &str = "tavern://gateway";
+/// Name of the event that tells the webview a conversation changed: its
+/// messages, its state, or its outgoing messages.
+const CONVERSATION_EVENT: &str = "tavern://conversation";
 
 /// What the shell keeps between commands.
 #[derive(Default)]
@@ -43,8 +47,23 @@ struct Session {
     pending_totp: Option<Box<PendingTotp>>,
     /// The signed-in client.
     client: Option<Client>,
-    /// The real-time connection. Dropping it closes the connection.
-    gateway: Option<Gateway>,
+    /// Messaging: the sync engine, which owns the real-time connection.
+    /// Stopped before the local store closes (sign-out, the end of the
+    /// session) and before the device is erased.
+    sync: Option<SyncEngine>,
+    /// Counts the engines started: an engine's end of session stops that
+    /// engine only, never one started after it.
+    syncs_started: u64,
+}
+
+impl Session {
+    /// Stops the sync engine, and waits for it: its tasks write to the
+    /// local store.
+    async fn stop_sync(&mut self) {
+        if let Some(sync) = self.sync.take() {
+            sync.stop().await;
+        }
+    }
 }
 
 struct Shell {
@@ -199,6 +218,9 @@ enum GatewayView {
     SessionEnded {
         reason: &'static str,
     },
+    /// The interface fell behind and events were dropped: it reads again
+    /// everything it shows, as at a connection.
+    Reload,
 }
 
 impl GatewayView {
@@ -266,31 +288,50 @@ async fn account_view(client: &Client) -> Result<AccountView> {
     })
 }
 
-/// Stores the signed-in client and starts forwarding gateway events.
-fn attach(app: &AppHandle, session: &mut Session, client: Client) -> Result<()> {
-    let (gateway, mut events) = client.connect_gateway()?;
+/// Stores the signed-in client, starts its sync engine and forwards what it
+/// tells to the webview. On `SessionEnded` the engine stops at once.
+async fn attach(app: &AppHandle, session: &mut Session, client: Client) -> Result<()> {
+    session.stop_sync().await;
+    let (sync, mut events) = client.start_sync().await?;
+    session.syncs_started += 1;
+    let started = session.syncs_started;
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         while let Some(event) = events.recv().await {
-            let ended = matches!(event, GatewayEvent::SessionEnded(_));
             // The window may be closing; nothing to do about a failed emit.
-            if let Some(view) = GatewayView::of(event) {
-                let _ = app.emit(GATEWAY_EVENT, view);
-            }
-            if ended {
-                break;
+            match event {
+                SyncEvent::Gateway(event) => {
+                    let ended = matches!(event, GatewayEvent::SessionEnded(_));
+                    if let Some(view) = GatewayView::of(event) {
+                        let _ = app.emit(GATEWAY_EVENT, view);
+                    }
+                    if ended {
+                        let shell = app.state::<Shell>();
+                        let mut session = shell.session.lock().await;
+                        if session.syncs_started == started {
+                            session.stop_sync().await;
+                        }
+                        break;
+                    }
+                }
+                SyncEvent::Conversation(conversation_id) => {
+                    let _ = app.emit(CONVERSATION_EVENT, ConversationChanged { conversation_id });
+                }
+                SyncEvent::Reload => {
+                    let _ = app.emit(GATEWAY_EVENT, GatewayView::Reload);
+                }
             }
         }
     });
     session.pending_totp = None;
     session.client = Some(client);
-    session.gateway = Some(gateway);
+    session.sync = Some(sync);
     Ok(())
 }
 
 async fn signed_in(app: &AppHandle, session: &mut Session, done: SignedIn) -> Result<LoginView> {
     let account = account_view(&done.client).await?;
-    attach(app, session, done.client)?;
+    attach(app, session, done.client).await?;
     Ok(LoginView::SignedIn {
         account,
         new_device: done.new_device,
@@ -345,13 +386,18 @@ async fn probe_instance(
     let instance = InstanceClient::new(instance_url, shell.store.clone(), profile_lock)?;
 
     let mut session = shell.session.lock().await;
-    *session = Session::default();
+    session.stop_sync().await;
+    let syncs_started = session.syncs_started;
+    *session = Session {
+        syncs_started,
+        ..Session::default()
+    };
     let remembered_handle = instance.remembered_handle()?;
     let known_handles = known_handles(&instance)?;
     let (account, store_reset) = match instance.resume().await? {
         Some(resumed) => {
             let view = account_view(&resumed.client).await?;
-            attach(&app, &mut session, resumed.client)?;
+            attach(&app, &mut session, resumed.client).await?;
             (Some(view), resumed.store_reset)
         }
         None => (None, false),
@@ -457,7 +503,7 @@ async fn submit_totp(app: AppHandle, shell: State<'_, Shell>, code: String) -> R
 #[tauri::command]
 async fn logout(shell: State<'_, Shell>) -> Result<()> {
     let mut session = shell.session.lock().await;
-    session.gateway = None;
+    session.stop_sync().await;
     session.pending_totp = None;
     if let Some(client) = session.client.take() {
         client.logout().await?;
@@ -473,16 +519,21 @@ async fn logout(shell: State<'_, Shell>) -> Result<()> {
 /// them out itself: the instance's revocation notice reaches it through the
 /// gateway, often before this answer, and signs it out first.
 #[tauri::command]
-async fn erase_device(shell: State<'_, Shell>) -> Result<Vec<String>> {
+async fn erase_device(app: AppHandle, shell: State<'_, Shell>) -> Result<Vec<String>> {
     let mut session = shell.session.lock().await;
     let client = session
         .client
         .clone()
         .ok_or(CommandError::code("not_signed_in"))?;
-    // Revoke first: if the instance cannot be reached, nothing is erased and
-    // the user is still signed in, so the action can be retried.
-    client.erase_device().await?;
-    session.gateway = None;
+    // The engine stops first: it writes to the store the erasure deletes.
+    // Revoked first: if the instance cannot be reached, nothing is erased
+    // and the user is still signed in, the engine started again, so the
+    // action can be retried.
+    session.stop_sync().await;
+    if let Err(error) = client.clone().erase_device().await {
+        attach(&app, &mut session, client).await?;
+        return Err(error.into());
+    }
     session.pending_totp = None;
     session.client = None;
     match session.instance.as_ref() {
@@ -495,7 +546,7 @@ async fn erase_device(shell: State<'_, Shell>) -> Result<Vec<String>> {
 #[tauri::command]
 async fn session_ended(shell: State<'_, Shell>) -> Result<()> {
     let mut session = shell.session.lock().await;
-    session.gateway = None;
+    session.stop_sync().await;
     if let Some(client) = session.client.take() {
         client.forget_session()?;
     }
@@ -518,17 +569,28 @@ async fn devices(shell: State<'_, Shell>) -> Result<Vec<DeviceView>> {
 }
 
 #[tauri::command]
-async fn revoke_device(shell: State<'_, Shell>, device_id: Uuid) -> Result<()> {
-    let session = shell.session.lock().await;
-    Ok(client(&session)?.revoke_device(device_id).await?)
+async fn revoke_device(app: AppHandle, shell: State<'_, Shell>, device_id: Uuid) -> Result<()> {
+    let mut session = shell.session.lock().await;
+    let client = client(&session)?.clone();
+    if device_id != client.device_id() {
+        return Ok(client.revoke_device(device_id).await?);
+    }
+    // This device: its store closes and is deleted, the engine stops first
+    // (and starts again if the instance refused).
+    session.stop_sync().await;
+    if let Err(error) = client.revoke_device(device_id).await {
+        attach(&app, &mut session, client).await?;
+        return Err(error.into());
+    }
+    Ok(())
 }
 
 /// The user has seen the devices announced by the gateway.
 #[tauri::command]
 async fn ack_new_devices(shell: State<'_, Shell>) -> Result<()> {
     let session = shell.session.lock().await;
-    match &session.gateway {
-        Some(gateway) => Ok(gateway.ack_device_list().await?),
+    match &session.sync {
+        Some(sync) => Ok(sync.ack_device_list().await?),
         None => Ok(()),
     }
 }
@@ -537,10 +599,175 @@ async fn ack_new_devices(shell: State<'_, Shell>) -> Result<()> {
 #[tauri::command]
 async fn ack_security_notices(shell: State<'_, Shell>, notice_ids: Vec<Uuid>) -> Result<()> {
     let session = shell.session.lock().await;
-    match &session.gateway {
-        Some(gateway) => Ok(gateway.ack_security_notices(&notice_ids).await?),
+    match &session.sync {
+        Some(sync) => Ok(sync.ack_security_notices(&notice_ids).await?),
         None => Err(CommandError::code("not_signed_in")),
     }
+}
+
+// --- Messaging (task 10b; the screens are task 12's) ------------------------------
+
+fn sync(session: &Session) -> Result<&SyncEngine> {
+    session
+        .sync
+        .as_ref()
+        .ok_or(CommandError::code("not_signed_in"))
+}
+
+/// A conversation changed, as sent to the webview.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ConversationChanged {
+    conversation_id: Uuid,
+}
+
+/// A conversation, as displayed.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ConversationItem {
+    conversation_id: Uuid,
+    state: &'static str,
+    read_only: bool,
+    /// Read only: the instance is too old for messaging.
+    instance_too_old: bool,
+    creation_failed: bool,
+    stalled: bool,
+    outgoing: Vec<OutgoingItem>,
+}
+
+/// A message of this device not yet in the conversation's sequence.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OutgoingItem {
+    local_id: i64,
+    text: String,
+    status: &'static str,
+    created_at_ms: u64,
+}
+
+/// A row of a conversation.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MessageItem {
+    seq: u64,
+    sender_device_id: Option<Uuid>,
+    sent_at_ms: u64,
+    local_id: Option<i64>,
+    #[serde(flatten)]
+    content: MessageItemContent,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum MessageItemContent {
+    Text { text: String },
+    Unreadable,
+    Gap { until: u64 },
+}
+
+impl From<ConversationView> for ConversationItem {
+    fn from(view: ConversationView) -> Self {
+        Self {
+            conversation_id: view.conversation_id,
+            state: match view.state {
+                ConversationState::NoGroup => "no_group",
+                ConversationState::Creating => "creating",
+                ConversationState::AwaitingWelcome => "awaiting_welcome",
+                ConversationState::Joined => "joined",
+                ConversationState::Resyncing => "resyncing",
+                ConversationState::Joining => "joining",
+                ConversationState::Outside => "outside",
+                ConversationState::BeingRemoved => "being_removed",
+                ConversationState::Unjoinable => "unjoinable",
+                ConversationState::NeedsRecreation => "needs_recreation",
+                ConversationState::BrokenByAlarm => "broken_by_alarm",
+                ConversationState::BrokenByResyncs => "broken_by_resyncs",
+            },
+            read_only: view.read_only,
+            instance_too_old: view.instance_too_old,
+            creation_failed: view.creation_failed,
+            stalled: view.stalled,
+            outgoing: view
+                .outgoing
+                .into_iter()
+                .map(|outgoing| OutgoingItem {
+                    local_id: outgoing.local_id,
+                    text: outgoing.text,
+                    status: match outgoing.status {
+                        OutgoingStatus::Sending => "sending",
+                        OutgoingStatus::Failed => "failed",
+                        OutgoingStatus::Expired => "expired",
+                    },
+                    created_at_ms: outgoing.created_at_ms,
+                })
+                .collect(),
+        }
+    }
+}
+
+impl From<MessageView> for MessageItem {
+    fn from(view: MessageView) -> Self {
+        Self {
+            seq: view.seq,
+            sender_device_id: view.sender_device,
+            sent_at_ms: view.sent_at_ms,
+            local_id: view.local_id,
+            content: match view.content {
+                MessageContent::Text(text) => MessageItemContent::Text { text },
+                MessageContent::Unreadable => MessageItemContent::Unreadable,
+                MessageContent::Gap { until } => MessageItemContent::Gap { until },
+            },
+        }
+    }
+}
+
+/// Queues a text to send; returns its local id, its place until the
+/// instance numbers it.
+#[tauri::command]
+async fn send_text(shell: State<'_, Shell>, conversation_id: Uuid, text: String) -> Result<i64> {
+    let session = shell.session.lock().await;
+    Ok(sync(&session)?.send_text(conversation_id, &text).await?)
+}
+
+/// The rows of a conversation numbered before `before`, the latest `limit`.
+#[tauri::command]
+async fn messages(
+    shell: State<'_, Shell>,
+    conversation_id: Uuid,
+    before: Option<u64>,
+    limit: u32,
+) -> Result<Vec<MessageItem>> {
+    let session = shell.session.lock().await;
+    let rows = sync(&session)?
+        .messages(conversation_id, before, limit.min(500))
+        .await?;
+    Ok(rows.into_iter().map(MessageItem::from).collect())
+}
+
+/// A conversation as this device keeps it; `null` before it is known.
+#[tauri::command]
+async fn conversation(
+    shell: State<'_, Shell>,
+    conversation_id: Uuid,
+) -> Result<Option<ConversationItem>> {
+    let session = shell.session.lock().await;
+    let view = sync(&session)?.conversation(conversation_id).await?;
+    Ok(view.map(ConversationItem::from))
+}
+
+/// Whether a conversation's steps fail on this device again and again.
+#[tauri::command]
+async fn stalled(shell: State<'_, Shell>, conversation_id: Uuid) -> Result<bool> {
+    let session = shell.session.lock().await;
+    Ok(sync(&session)?.stalled(conversation_id))
+}
+
+/// Tries again the creation of a conversation's group.
+#[tauri::command]
+async fn retry_creation(shell: State<'_, Shell>, conversation_id: Uuid) -> Result<()> {
+    let session = shell.session.lock().await;
+    sync(&session)?.retry_creation(conversation_id);
+    Ok(())
 }
 
 /// What the user needs to add the account to an authenticator app.
@@ -743,6 +970,11 @@ pub fn run() -> std::result::Result<(), tauri::Error> {
             admin_users,
             admin_set_user_disabled,
             admin_disable_user_totp,
+            send_text,
+            messages,
+            conversation,
+            stalled,
+            retry_creation,
         ])
         .run(tauri::generate_context!())
 }
@@ -809,6 +1041,64 @@ mod tests {
             })),
             format!(
                 r#"{{"type":"security_notice","notice":{{"noticeId":"{id}","kind":"instance_restored","createdAtMs":5,"backupTakenAtMs":2}}}}"#
+            )
+        );
+    }
+
+    #[test]
+    fn engine_events_and_rows_are_tagged_for_the_webview() {
+        assert_eq!(
+            serde_json::to_string(&GatewayView::Reload).unwrap(),
+            r#"{"type":"reload"}"#
+        );
+        let id = Uuid::from_u128(7);
+        assert_eq!(
+            serde_json::to_string(&ConversationChanged {
+                conversation_id: id
+            })
+            .unwrap(),
+            format!(r#"{{"conversationId":"{id}"}}"#)
+        );
+        let row = |content| {
+            serde_json::to_string(&MessageItem::from(MessageView {
+                seq: 4,
+                sender_device: None,
+                sent_at_ms: 9,
+                local_id: Some(2),
+                content,
+            }))
+            .unwrap()
+        };
+        assert_eq!(
+            row(MessageContent::Text("hi".to_owned())),
+            r#"{"seq":4,"senderDeviceId":null,"sentAtMs":9,"localId":2,"kind":"text","text":"hi"}"#
+        );
+        assert_eq!(
+            row(MessageContent::Gap { until: 6 }),
+            r#"{"seq":4,"senderDeviceId":null,"sentAtMs":9,"localId":2,"kind":"gap","until":6}"#
+        );
+        assert_eq!(
+            row(MessageContent::Unreadable),
+            r#"{"seq":4,"senderDeviceId":null,"sentAtMs":9,"localId":2,"kind":"unreadable"}"#
+        );
+        let item = ConversationItem::from(ConversationView {
+            conversation_id: id,
+            state: ConversationState::BrokenByAlarm,
+            read_only: false,
+            instance_too_old: true,
+            creation_failed: false,
+            stalled: true,
+            outgoing: vec![tavern_client_core::OutgoingView {
+                local_id: 1,
+                text: "later".to_owned(),
+                status: OutgoingStatus::Failed,
+                created_at_ms: 3,
+            }],
+        });
+        assert_eq!(
+            serde_json::to_string(&item).unwrap(),
+            format!(
+                r#"{{"conversationId":"{id}","state":"broken_by_alarm","readOnly":false,"instanceTooOld":true,"creationFailed":false,"stalled":true,"outgoing":[{{"localId":1,"text":"later","status":"failed","createdAtMs":3}}]}}"#
             )
         );
     }

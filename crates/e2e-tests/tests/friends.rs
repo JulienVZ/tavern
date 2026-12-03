@@ -56,7 +56,7 @@ async fn signed_in(server: &Server, computer: &InstanceClient) -> (Client, Strin
 }
 
 async fn expect_relation(
-    events: &mut tokio::sync::mpsc::Receiver<GatewayEvent>,
+    events: &mut tokio::sync::mpsc::Receiver<tavern_client_core::SyncEvent>,
     user_id: Uuid,
     relation: Relation,
 ) {
@@ -77,8 +77,8 @@ async fn two_users_become_friends_and_a_block_ends_it() {
     let server = Server::spawn().await;
     let (alice, alice_handle) = signed_in(&server, &server.new_computer()).await;
     let (bob, bob_handle) = signed_in(&server, &server.new_computer()).await;
-    let (_alice_gateway, mut alice_events) = alice.connect_gateway().unwrap();
-    let (_bob_gateway, mut bob_events) = bob.connect_gateway().unwrap();
+    let (_alice_gateway, mut alice_events) = alice.start_sync().await.unwrap();
+    let (_bob_gateway, mut bob_events) = bob.start_sync().await.unwrap();
     // Connected before anything happens.
     assert!(matches!(
         next_event(&mut alice_events).await,

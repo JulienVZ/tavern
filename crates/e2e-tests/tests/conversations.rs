@@ -36,7 +36,7 @@ async fn signed_in(server: &Server, computer: &InstanceClient) -> (Client, Strin
 
 /// The next event that is not about the connection or the friendship.
 async fn conversation_event(
-    events: &mut tokio::sync::mpsc::Receiver<GatewayEvent>,
+    events: &mut tokio::sync::mpsc::Receiver<tavern_client_core::SyncEvent>,
 ) -> GatewayEvent {
     loop {
         match next_event(events).await {
@@ -52,8 +52,8 @@ async fn two_friends_get_one_dm() {
     let server = Server::spawn().await;
     let (alice, _) = signed_in(&server, &server.new_computer()).await;
     let (bob, bob_handle) = signed_in(&server, &server.new_computer()).await;
-    let (_alice_gateway, mut alice_events) = alice.connect_gateway().unwrap();
-    let (_bob_gateway, mut bob_events) = bob.connect_gateway().unwrap();
+    let (_alice_gateway, mut alice_events) = alice.start_sync().await.unwrap();
+    let (_bob_gateway, mut bob_events) = bob.start_sync().await.unwrap();
 
     let refused = alice.create_dm(bob.user_id()).await.unwrap_err();
     assert_eq!(refused.api_code(), Some(ErrorCode::NotFriends));

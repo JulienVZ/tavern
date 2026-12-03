@@ -24,7 +24,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tavern_client_core::local::ProfileLock;
-use tavern_client_core::{GatewayEvent, InstanceClient, InstanceUrl, MemoryStore};
+use tavern_client_core::{GatewayEvent, InstanceClient, InstanceUrl, MemoryStore, SyncEvent};
 use tavern_server::secrets::InstanceSecrets;
 use tavern_server::{AppState, Settings, app, db, routes};
 use tokio::net::TcpListener;
@@ -183,10 +183,17 @@ pub fn random_handle(prefix: &str) -> String {
     )
 }
 
-/// Waits for the next gateway event, failing the test after five seconds.
-pub async fn next_event(events: &mut Receiver<GatewayEvent>) -> GatewayEvent {
-    tokio::time::timeout(Duration::from_secs(5), events.recv())
-        .await
-        .expect("no gateway event arrived in time")
-        .expect("the gateway stopped")
+/// Waits for the next event of the gateway the sync engine passes on (its
+/// own events skipped), failing the test after five seconds.
+pub async fn next_event(events: &mut Receiver<SyncEvent>) -> GatewayEvent {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match events.recv().await.expect("the engine stopped") {
+                SyncEvent::Gateway(event) => return event,
+                SyncEvent::Conversation(_) | SyncEvent::Reload => {}
+            }
+        }
+    })
+    .await
+    .expect("no gateway event arrived in time")
 }

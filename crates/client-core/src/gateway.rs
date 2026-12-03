@@ -353,6 +353,9 @@ impl RequestState {
 
 #[derive(Debug)]
 enum Command {
+    /// Closes the connection, which reconnects with its backoff: the next
+    /// `Ready` gives again what the application dropped.
+    Reconnect,
     AckDeviceList,
     AckSecurityNotices(Vec<Uuid>),
     Request {
@@ -458,6 +461,14 @@ impl Gateway {
                 RequestError::TimedOut
             }),
         }
+    }
+
+    /// Closes the connection, which reconnects with its usual backoff (the
+    /// limit of `Hello` per minute holds), without waiting: the next
+    /// `Ready` gives again everything this device did not acknowledge. For
+    /// an application that fell behind and dropped events.
+    pub(crate) fn reconnect(&self) {
+        let _ = self.commands.try_send(Command::Reconnect);
     }
 
     /// `SendMessage`: an application message for the group's current epoch.
@@ -819,6 +830,10 @@ async fn connection(
                         }
                         pending.insert(request_id, reply);
                         continue;
+                    }
+                    Some(Command::Reconnect) => {
+                        let _ = socket.close(None).await;
+                        return Ended::Dropped;
                     }
                     Some(Command::AckDeviceList) => {
                         ClientPayload::AckDeviceList(proto::AckDeviceList {})
