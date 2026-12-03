@@ -694,3 +694,94 @@ async fn a_pending_commit_past_the_retention_is_never_sent_blindly() {
     );
     stop(running.engine).await;
 }
+
+/// The times at which requests matching `matching` were sent.
+fn times(instance: &FakeInstance, matching: impl Fn(&ClientPayload) -> bool) -> Vec<Instant> {
+    instance
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, payload)| matching(payload))
+        .map(|(at, _)| *at)
+        .fold(Vec::new(), |mut distinct, at| {
+            // Two passes may send at the same instant: one try.
+            if distinct.last() != Some(&at) {
+                distinct.push(at);
+            }
+            distinct
+        })
+}
+
+/// Whether each wait between `times` is longer than the one before, the
+/// first at least a second.
+fn waits_grow(times: &[Instant]) -> bool {
+    let waits: Vec<Duration> = times.windows(2).map(|pair| pair[1] - pair[0]).collect();
+    waits
+        .first()
+        .is_some_and(|first| *first >= Duration::from_secs(1))
+        && waits.windows(2).all(|pair| pair[1] > pair[0])
+}
+
+/// Review of a8b802d..da59e63, 2: the gateway stays connected but sends
+/// nothing (its queue full, a slow link): the pending commit is sent again
+/// later and later without waiting for a pass, and accepted once the link
+/// moves; the outbox, paused meanwhile, then goes on.
+#[tokio::test(start_paused = true)]
+async fn a_commit_never_sent_while_connected_is_sent_again_later() {
+    let dm = Dm::new().await;
+    joined(&dm).await;
+    // Not taking commits: `NotSent`, connected.
+    let instance = FakeInstance::of(&dm);
+    *instance.conversations.lock().unwrap() = vec![dm.listed().await];
+    let running = start(&dm, &instance);
+    running.gateway.send(connected(9)).await.unwrap();
+    running
+        .engine
+        .send_text(CONVERSATION, b"after the update".to_vec())
+        .await
+        .unwrap();
+    let is_commit = |payload: &ClientPayload| matches!(payload, ClientPayload::SubmitCommit(_));
+    until("four tries", || async {
+        times(&instance, is_commit).len() >= 4
+    })
+    .await;
+    let tried = times(&instance, is_commit);
+    let waits: Vec<_> = tried.windows(2).map(|pair| pair[1] - pair[0]).collect();
+    assert!(waits_grow(&tried[..4]), "{waits:?}");
+    assert!(sends(&instance).is_empty(), "the outbox waits");
+    instance.takes_commits.store(true, Ordering::Release);
+    until("sent after the commit", || async {
+        outbox(&dm).await.is_empty()
+    })
+    .await;
+    assert!(pending(&dm).await.is_none());
+    stop(running.engine).await;
+}
+
+/// Review of a8b802d..da59e63, 2 and minor 6: a message never sent though
+/// connected, or sent without an answer, goes again later and later
+/// (nothing counted), without waiting for a pass.
+#[tokio::test(start_paused = true)]
+async fn the_outbox_unsent_or_unanswered_waits_longer_each_time() {
+    let mut dm = Dm::new().await;
+    updated(&mut dm).await;
+    let (running, instance) = running(&dm).await;
+    instance.answers.lock().unwrap().extend([
+        Err(RequestError::NotSent),
+        Err(RequestError::NotSent),
+        Err(RequestError::TimedOut),
+        Err(RequestError::TimedOut),
+    ]);
+    running
+        .engine
+        .send_text(CONVERSATION, b"slow link".to_vec())
+        .await
+        .unwrap();
+    until("sent", || async { outbox(&dm).await.is_empty() }).await;
+    let is_send = |payload: &ClientPayload| matches!(payload, ClientPayload::SendMessage(_));
+    let sent = times(&instance, is_send);
+    assert_eq!(sent.len(), 5);
+    assert!(waits_grow(&sent), "{sent:?}");
+    stop(running.engine).await;
+}

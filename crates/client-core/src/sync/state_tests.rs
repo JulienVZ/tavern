@@ -487,7 +487,7 @@ fn joined_and_reading() {
         after(&conversation, None, Trigger::JoinConversation),
         (
             State::Joined,
-            vec![PauseOutbox, Read, Then(Trigger::RemovalReached)]
+            vec![PauseOutbox, ReadThen(Trigger::RemovalReached)]
         )
     );
     assert_eq!(
@@ -650,12 +650,33 @@ fn resyncing_and_joining() {
         );
         assert_eq!(step.conversation.state, State::Joined);
         assert_eq!(step.conversation.tries, None);
+        // Its cursor past 0: a member before. The numbers it missed are a
+        // gap, after a resync and when it comes back (review of
+        // a8b802d..da59e63, 3).
+        assert_eq!(
+            step.actions,
+            vec![WriteGap, MergePendingCommit { seq: 20 }, Read],
+            "{state:?}: no update due"
+        );
+        // A new device (cursor 0) has no history before it joined (ADR
+        // 0006): no gap when it joins.
+        let mut new = conversation.clone();
+        new.cursor = 0;
         let expected = if state == State::Resyncing {
-            vec![WriteResyncGap, MergePendingCommit { seq: 20 }, Read]
+            vec![WriteGap, MergePendingCommit { seq: 20 }, Read]
         } else {
             vec![MergePendingCommit { seq: 20 }, Read]
         };
-        assert_eq!(step.actions, expected, "{state:?}: no update due");
+        assert_eq!(
+            step_of(
+                &new,
+                pending,
+                Trigger::CommitAnswered(Answer::Accepted { seq: 20 })
+            )
+            .actions,
+            expected,
+            "{state:?}"
+        );
         assert_eq!(
             after(
                 &conversation,

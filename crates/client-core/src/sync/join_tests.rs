@@ -273,6 +273,15 @@ async fn an_external_commit_joins_without_the_earlier_state() {
     let commits = submitted(&instance);
     assert_eq!((commits[0].epoch, commits[0].external), (1, true));
     assert_eq!(kept_conversation(&dm).await.unwrap().cursor, 2);
+    // A new device: no history before it joined (ADR 0006), no gap.
+    assert!(
+        running
+            .engine
+            .messages(CONVERSATION, None, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     running
         .engine
         .send_text(CONVERSATION, b"back".to_vec())
@@ -406,5 +415,67 @@ async fn an_unjoinable_conversation_is_reported_once() {
     let kept_now = kept_conversation(&dm).await.unwrap();
     assert_eq!(kept_now.state, State::Unjoinable);
     assert_eq!(kept_now.report, kept::Report::Done);
+    stop(running.engine).await;
+}
+
+/// Review of a8b802d..da59e63, 3: a device removed (its removal read up to
+/// the proposal) comes back by external commit; the numbers it missed
+/// between its cursor and its commit are a visible gap. A new device writes
+/// none (`an_external_commit_joins_without_the_earlier_state`).
+#[tokio::test(start_paused = true)]
+async fn a_device_back_after_its_removal_sees_the_gap() {
+    let mut dm = Dm::new().await;
+    super::engine_tests::joined(&dm).await;
+    dm.server_removes_alice();
+    dm.bob_sends(b"while away").await;
+    dm.bob_sends(b"still away").await;
+    let (running, instance) = running(&dm, vec![dm.listed().await]).await;
+    *instance.group_info.lock().unwrap() = Some(dm.creation_group_info());
+    until("back", || async {
+        kept_conversation(&dm)
+            .await
+            .is_some_and(|kept| kept.state == State::Joined && kept.cursor == 5)
+    })
+    .await;
+    let rows = running
+        .engine
+        .messages(CONVERSATION, None, 10)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(
+        (rows[0].seq, rows[0].kind.clone()),
+        (3, kept::MessageKind::Gap { until: 4 })
+    );
+    stop(running.engine).await;
+}
+
+/// Review of a8b802d..da59e63, minor 3: a Welcome of the generation joined,
+/// while the device reads up to its removal, is dropped: the group it reads
+/// with stays.
+#[tokio::test(start_paused = true)]
+async fn a_welcome_of_the_same_generation_is_dropped_while_being_removed() {
+    let dm = Dm::new().await;
+    let mut removed = Conversation::new(OTHER, State::BeingRemoved { proposal: 3 }, NOW_MS);
+    removed.cursor = 1;
+    put(&dm, removed).await;
+    let (running, instance) = running(&dm, vec![dm.listed_other(OTHER).await]).await;
+    running
+        .gateway
+        .send(welcome_event(OTHER, dm.welcome_from_bob(OTHER).await, 1))
+        .await
+        .unwrap();
+    until("dropped", || async {
+        instance
+            .sent(|payload| matches!(payload, ClientPayload::AckWelcome(_)))
+            .len()
+            == 1
+    })
+    .await;
+    assert_eq!(
+        kept_other(&dm, OTHER).await.unwrap().state,
+        State::BeingRemoved { proposal: 3 }
+    );
+    assert!(!has_group(&dm, OTHER, 0).await);
     stop(running.engine).await;
 }

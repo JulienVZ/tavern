@@ -1072,3 +1072,213 @@ async fn a_pending_commit_lost_to_another_is_built_again_after_the_batch() {
     assert_eq!(kept_conversation(&dm).await.unwrap().cursor, 2);
     stop(running.engine).await;
 }
+
+/// Review of a8b802d..da59e63, 1: the application takes nothing while
+/// thousands of events come and the gateway connects again and again. The
+/// queue is replaced by one reload and the connection replayed once; once
+/// the application emptied the queue, the next overflow replays again.
+#[tokio::test(start_paused = true)]
+async fn an_application_behind_is_replayed_once() {
+    let dm = Dm::new().await;
+    let instance = FakeInstance::of(&dm);
+    let mut running = start(&dm, &instance);
+    for round in 0..5u128 {
+        running.gateway.send(connected(9)).await.unwrap();
+        for n in 0..1500u128 {
+            running
+                .gateway
+                .send(GatewayEvent::DeviceAdded(Uuid::from_u128(
+                    round * 10_000 + n,
+                )))
+                .await
+                .unwrap();
+        }
+    }
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(instance.replays.load(Ordering::Acquire), 1);
+    // The application catches up: one reload, never more than the limit.
+    let mut received = Vec::new();
+    while let Ok(Some(event)) =
+        tokio::time::timeout(Duration::from_secs(1), running.events.recv()).await
+    {
+        received.push(event);
+    }
+    assert_eq!(
+        received
+            .iter()
+            .filter(|event| **event == EngineEvent::Reload)
+            .count(),
+        1
+    );
+    assert!(received.len() <= RELAY_LIMIT + 260);
+    // Behind again: replayed again.
+    for n in 0..1500u128 {
+        running
+            .gateway
+            .send(GatewayEvent::DeviceAdded(Uuid::from_u128(100_000 + n)))
+            .await
+            .unwrap();
+    }
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(instance.replays.load(Ordering::Acquire), 2);
+    stop(running.engine).await;
+}
+
+/// Review of a8b802d..da59e63, 1: a `Connected` never replays the
+/// connection, even past the limit: it is what a reload stands for.
+#[tokio::test(start_paused = true)]
+async fn a_connection_never_replays() {
+    let dm = Dm::new().await;
+    let instance = FakeInstance::of(&dm);
+    let mut running = start(&dm, &instance);
+    for _ in 0..1400 {
+        running.gateway.send(connected(9)).await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(instance.replays.load(Ordering::Acquire), 0);
+    let mut reloads = 0;
+    while let Ok(Some(event)) =
+        tokio::time::timeout(Duration::from_secs(1), running.events.recv()).await
+    {
+        reloads += usize::from(event == EngineEvent::Reload);
+    }
+    assert_eq!(reloads, 1);
+    stop(running.engine).await;
+}
+
+/// Review of a8b802d..da59e63, minor 1: `JoinConversation` while joined
+/// reads first; while the reading stops short (never sent though
+/// connected), the device does not leave, and it reads again later; once
+/// the reading reaches the end, it joins again.
+#[tokio::test(start_paused = true)]
+async fn join_conversation_waits_for_the_reading_to_end() {
+    let dm = Dm::new().await;
+    joined(&dm).await;
+    let instance = FakeInstance::of(&dm);
+    *instance.conversations.lock().unwrap() = vec![dm.listed().await];
+    let running = start(&dm, &instance);
+    running.gateway.send(connected(9)).await.unwrap();
+    until("the pass read", || async {
+        !instance.sent(is_fetch).is_empty()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    instance
+        .fetch_errors
+        .lock()
+        .unwrap()
+        .extend([RequestError::NotSent, RequestError::TimedOut]);
+    let fetches = instance.sent(is_fetch).len();
+    running
+        .gateway
+        .send(GatewayEvent::JoinConversation {
+            conversation_id: CONVERSATION,
+        })
+        .await
+        .unwrap();
+    until("read once", || async {
+        instance.sent(is_fetch).len() > fetches
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(kept_conversation(&dm).await.unwrap().state, State::Joined);
+    assert_eq!(group_infos(&instance), 0, "not left before the end");
+    until("joining once read to the end", || async {
+        group_infos(&instance) > 0
+    })
+    .await;
+    assert!(instance.sent(is_fetch).len() >= fetches + 3);
+    stop(running.engine).await;
+}
+
+/// Review of a8b802d..da59e63, minor 2: an unreadable Welcome, come with the
+/// barrier to a conversation awaiting one, is dropped and the device
+/// resyncs; it never waits forever.
+#[tokio::test(start_paused = true)]
+async fn an_unreadable_welcome_awaited_resyncs() {
+    let dm = Dm::new().await;
+    let mut awaiting = Conversation::new(OTHER, State::AwaitingWelcome, NOW_MS);
+    awaiting.generation = 0;
+    dm.alice
+        .store
+        .transaction(move |transaction| kept::put_conversation(transaction, &awaiting, NOW_MS))
+        .await
+        .unwrap();
+    let instance = FakeInstance::of(&dm);
+    *instance.conversations.lock().unwrap() = vec![dm.listed_other(OTHER).await];
+    let running = start(&dm, &instance);
+    // The reader busy when the Welcome and the barrier's answer come: the
+    // barrier concludes while the Welcome still waits in the inbox, before
+    // the actor drops it (the order the review found).
+    *lock(&running.engine.shared.reader_delay) = Duration::from_secs(2);
+    *instance.gateway.lock().unwrap() = Some(running.gateway.clone());
+    *instance.before_heartbeat.lock().unwrap() = vec![GatewayEvent::Welcome(proto::WelcomeEvent {
+        welcome_id: Uuid::from_u128(0xef).as_bytes().to_vec(),
+        conversation_id: OTHER.as_bytes().to_vec(),
+        mls_welcome: vec![0x42; 64],
+        joined_seq: 1,
+    })];
+    running.gateway.send(connected(9)).await.unwrap();
+    until("resyncing", || async {
+        other(&dm)
+            .await
+            .is_some_and(|other| other.state != State::AwaitingWelcome)
+    })
+    .await;
+    assert!(!welcome_kept(&dm).await);
+    stop(running.engine).await;
+}
+
+/// Review of a8b802d..da59e63, minor 5: a commit accepted without a state of
+/// the group to merge it into resyncs (`NoState`), never fails locally
+/// again and again.
+#[tokio::test(start_paused = true)]
+async fn an_accepted_commit_without_a_group_resyncs() {
+    let dm = Dm::new().await;
+    let mut resyncing = Conversation::new(OTHER, State::Resyncing, NOW_MS);
+    resyncing.cursor = 3;
+    let (before, step) = dm
+        .alice
+        .store
+        .transaction(move |transaction| {
+            kept::put_conversation(transaction, &resyncing, NOW_MS)?;
+            kept::keep_pending_commit(
+                transaction,
+                OTHER,
+                &kept::PendingCommit {
+                    kind: kept::CommitKind::Resync,
+                    generation: 0,
+                    epoch: 4,
+                    commit: vec![1; 16],
+                    commit_hash: [1; 32],
+                    welcome: None,
+                    group_info: vec![2; 16],
+                    seq: None,
+                    first_sent: None,
+                },
+                NOW_MS,
+            )?;
+            let transitioned = transition(
+                transaction,
+                OTHER,
+                Trigger::CommitAnswered(state::Answer::Accepted { seq: 9 }),
+                9,
+                NOW_MS,
+            )?;
+            assert!(kept::pending_commit(transaction, OTHER)?.is_none());
+            Ok::<_, Failure>(transitioned)
+        })
+        .await
+        .unwrap();
+    assert_eq!(before.state, State::Resyncing);
+    assert_eq!(step.conversation.state, State::Resyncing);
+    assert!(
+        step.actions
+            .contains(&Action::ExternalCommit(kept::CommitKind::Resync))
+    );
+    assert_eq!(kept_other_state(&dm).await, Some(State::Resyncing));
+}
+
+async fn kept_other_state(dm: &Dm) -> Option<State> {
+    other(dm).await.map(|other| other.state)
+}

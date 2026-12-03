@@ -130,10 +130,10 @@ const SEND_FAILURES: u32 = 3;
 /// to this many milliseconds, so that the members do not all commit them
 /// at once (I10).
 const REMOVAL_DELAY_MS: u128 = 2_000;
-/// Events of the gateway waiting for the application at most: beyond, the
-/// connection is closed so that the next `Ready` gives them again (the
-/// rule of task 10a: the reader of events never waits for the
-/// application).
+/// Events of the gateway waiting for the application at most: beyond, they
+/// are dropped for one [`EngineEvent::Reload`], and the connection is
+/// replayed once (the rule of task 10a: the reader of events never waits
+/// for the application; review of a8b802d..da59e63, 1).
 const RELAY_LIMIT: usize = 1024;
 
 /// What the engine needs of the instance: the gateway's requests, its
@@ -198,6 +198,9 @@ pub(crate) enum EngineEvent {
     /// A conversation changed: messages written, its state, or whether it
     /// is stalled ([`Engine::stalled`]).
     Conversation(Uuid),
+    /// The application fell behind: events of the gateway were dropped
+    /// for this one. It reads everything again, as at a `Connected`.
+    Reload,
 }
 
 /// The members of a conversation, from the list.
@@ -213,6 +216,9 @@ enum Input {
     Live(proto::StoredMessage),
     /// Read the sequence from the cursor.
     Read,
+    /// Read the sequence to its end, then the trigger (never if the reading
+    /// stopped short).
+    ReadThen(Trigger),
     /// The barrier numbered so came back, and the reader of events wrote
     /// every Welcome queued before it: none is still to come.
     Barrier(u64),
@@ -258,12 +264,30 @@ struct Token {
     number: u64,
 }
 
-/// What waits for the application: the events of the gateway in order, and
-/// the conversations that changed, each once.
+/// What waits for the application: the events of the gateway in order (or
+/// the reload that replaced them), and the conversations that changed, each
+/// once.
 #[derive(Debug, Default)]
 struct Outgoing {
-    gateway: VecDeque<GatewayEvent>,
+    gateway: VecDeque<EngineEvent>,
     conversations: Vec<Uuid>,
+    /// A replay was asked since the application last emptied the queue: no
+    /// other until it does.
+    replay_asked: bool,
+}
+
+/// What is tried again later and later while the gateway stays connected,
+/// one count per conversation and kind (review of a8b802d..da59e63, 2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Retry {
+    /// The pending commit, or the GroupInfo of an external commit.
+    Commit,
+    /// The outbox.
+    Send,
+    /// A reading of the sequence.
+    Read,
+    /// `ReportUnjoinable`.
+    Report,
 }
 
 /// What every task of the engine shares.
@@ -279,12 +303,16 @@ struct Shared<I: Instance> {
     /// The message retention the instance announced at the last
     /// `Connected`, in days; 0 before.
     retention: AtomicU32,
-    /// Transient refusals of each conversation's pending commit in a row.
-    commit_retries: Mutex<HashMap<Uuid, u32>>,
+    /// Tries in a row without an answer, or with a transient refusal, by
+    /// conversation and kind (the next waits longer, 1 to 60 s), and
+    /// whether one waits now.
+    retries: Mutex<HashMap<(Uuid, Retry), (u32, bool)>>,
     /// The actor of each conversation.
     actors: Mutex<HashMap<Uuid, mpsc::UnboundedSender<Input>>>,
     /// The members of each conversation, from the last list.
     members: Mutex<HashMap<Uuid, Members>>,
+    /// Each conversation as the last list showed it.
+    listed: Mutex<HashMap<Uuid, Listed>>,
     /// The identity keys read so far, by user.
     keys: Mutex<Keys>,
     /// The number of the last barrier sent.
@@ -340,9 +368,10 @@ impl<I: Instance> Engine<I> {
             signing,
             minor: AtomicU32::new(0),
             retention: AtomicU32::new(0),
-            commit_retries: Mutex::new(HashMap::new()),
+            retries: Mutex::new(HashMap::new()),
             actors: Mutex::new(HashMap::new()),
             members: Mutex::new(HashMap::new()),
+            listed: Mutex::new(HashMap::new()),
             keys: Mutex::new(Keys::default()),
             barriers: AtomicU64::new(0),
             tokens,
@@ -551,18 +580,24 @@ fn transition(
                 }
             }
             Action::MergePendingCommit { .. } => {
-                match load_group(&provider, &step.conversation)? {
-                    Some(mut group) => group.merge_pending_commit(&provider).or_else(local)?,
-                    None => return Err(Failure::Mls(MlsError::Malformed)),
-                }
+                let Some(mut group) = load_group(&provider, &step.conversation)? else {
+                    // Accepted, but no state of the group to merge it into
+                    // (review of a8b802d..da59e63, minor 5): a state it
+                    // cannot use, so a resync, never a local failure tried
+                    // again forever. The commit is spent.
+                    kept::drop_pending_commit(transaction, id)?;
+                    let (_, resync) = transition(transaction, id, Trigger::NoState, minor, now_ms)?;
+                    return Ok((current, resync));
+                };
+                group.merge_pending_commit(&provider).or_else(local)?;
                 kept::drop_pending_commit(transaction, id)?;
             }
             Action::AcknowledgePending { seq } => {
                 kept::pending_commit_acknowledged(transaction, id, seq)?;
             }
-            // The numbers between the earlier cursor and the resync's commit
-            // were never read: a visible gap.
-            Action::WriteResyncGap => {
+            // The numbers between the earlier cursor and the external
+            // commit's were never read: a visible gap.
+            Action::WriteGap => {
                 let seq = step.conversation.cursor;
                 if seq > current.cursor + 1 {
                     kept::store_gap(transaction, id, current.cursor + 1, seq - 1, now_ms)?;
@@ -725,28 +760,73 @@ impl<I: Instance> Shared<I> {
 
     /// Hands `event` to the application without waiting for it: a
     /// conversation's change once until it is taken, a gateway event in
-    /// order. Beyond [`RELAY_LIMIT`] waiting events, the connection is
-    /// closed so that the next `Ready` gives them again.
+    /// order. Beyond [`RELAY_LIMIT`] waiting events, they are all dropped
+    /// for one [`EngineEvent::Reload`], and the connection is replayed so
+    /// that the next `Ready` gives again what was dropped: once, until the
+    /// application emptied the queue, and never for a `Connected`, which
+    /// is itself what a reload stands for (review of a8b802d..da59e63, 1).
     fn tell(&self, event: EngineEvent) {
         let mut outgoing = lock(&self.outgoing);
+        let mut replay = false;
         match event {
             EngineEvent::Conversation(id) => {
                 if !outgoing.conversations.contains(&id) {
                     outgoing.conversations.push(id);
                 }
             }
-            EngineEvent::Gateway(event) => {
-                if outgoing.gateway.len() >= RELAY_LIMIT {
-                    drop(outgoing);
-                    tracing::warn!("the application is behind: the connection is replayed");
-                    self.instance.replay();
-                    return;
+            EngineEvent::Gateway(event) if outgoing.gateway.len() >= RELAY_LIMIT => {
+                outgoing.gateway.clear();
+                outgoing.gateway.push_back(EngineEvent::Reload);
+                if matches!(event, GatewayEvent::Connected { .. }) {
+                    outgoing.gateway.push_back(EngineEvent::Gateway(event));
+                } else if !outgoing.replay_asked {
+                    outgoing.replay_asked = true;
+                    replay = true;
                 }
-                outgoing.gateway.push_back(event);
             }
+            event => outgoing.gateway.push_back(event),
         }
         drop(outgoing);
+        if replay {
+            tracing::warn!("the application is behind: the connection is replayed");
+            self.instance.replay();
+        }
         self.outgoing_ready.notify_one();
+    }
+
+    /// Hands `input` to the actor of `conversation` later and later while
+    /// the gateway stays connected (not connected, the next pass does it):
+    /// a request never sent, its queue full or its link slow, or one sent
+    /// without an answer (review of a8b802d..da59e63, 2 and minor 6).
+    fn retry(self: &Arc<Self>, conversation: Uuid, kind: Retry, input: Input) {
+        if !self.instance.is_connected() {
+            return;
+        }
+        // One try waits at a time for each kind: another failure meanwhile
+        // only makes the next wait longer.
+        let wait = {
+            let mut retries = lock(&self.retries);
+            let (count, waiting) = retries.entry((conversation, kind)).or_insert((0, false));
+            *count = count.saturating_add(1);
+            if *waiting {
+                return;
+            }
+            *waiting = true;
+            backoff(*count)
+        };
+        let again = Arc::clone(self);
+        spawn(self, async move {
+            tokio::time::sleep(wait).await;
+            if let Some((_, waiting)) = lock(&again.retries).get_mut(&(conversation, kind)) {
+                *waiting = false;
+            }
+            again.send(conversation, input);
+        });
+    }
+
+    /// An answer came: the next try of `kind` waits from the start again.
+    fn answered(&self, conversation: Uuid, kind: Retry) {
+        lock(&self.retries).remove(&(conversation, kind));
     }
 
     /// Marks `conversation` as stalled or not, and says so.
@@ -777,7 +857,14 @@ async fn relay<I: Instance>(shared: Arc<Shared<I>>, events: mpsc::Sender<EngineE
         let next = {
             let mut outgoing = lock(&shared.outgoing);
             match outgoing.gateway.pop_front() {
-                Some(event) => Some(EngineEvent::Gateway(event)),
+                Some(event) => {
+                    if outgoing.gateway.is_empty() {
+                        // The application caught up: a replay may be asked
+                        // again.
+                        outgoing.replay_asked = false;
+                    }
+                    Some(event)
+                }
                 None if !outgoing.conversations.is_empty() => {
                     Some(EngineEvent::Conversation(outgoing.conversations.remove(0)))
                 }
@@ -991,14 +1078,20 @@ async fn handle_events<I: Instance>(
 /// conversation reads (invariant 5). Done at each `Connected`, even without
 /// a `Disconnected` before it.
 async fn full_pass<I: Instance>(shared: Arc<Shared<I>>) {
-    if !list(&shared).await {
-        return;
+    // The list, then the barrier: its answer comes after every event the
+    // instance queued before it, the Welcomes it replays included; the
+    // reader concludes it, and each conversation then reads. Either fails
+    // while the gateway stays connected: tried again later and later (review
+    // of a8b802d..da59e63, 2); not connected any more: the next `Connected`
+    // does it again.
+    let mut attempt = 0;
+    while !(list(&shared).await && shared.barrier(None).await) {
+        if !shared.instance.is_connected() || shared.stopped() {
+            return;
+        }
+        attempt += 1;
+        tokio::time::sleep(backoff(attempt)).await;
     }
-    // The barrier: its answer comes after every event the instance queued
-    // before it, the Welcomes it replays included; the reader concludes it,
-    // and each conversation then reads. Not connected any more: the next
-    // `Connected` does it again.
-    shared.barrier(None).await;
 }
 
 /// Reads the list of conversations and hands each to its actor. Returns
@@ -1023,6 +1116,7 @@ async fn list<I: Instance>(shared: &Arc<Shared<I>>) -> bool {
             read_only: listed.read_only,
             needs_recreation: listed.needs_recreation,
         };
+        lock(&shared.listed).insert(listed.conversation_id, row);
         shared.send(listed.conversation_id, Input::Listed(row, members));
     }
     true
@@ -1177,9 +1271,25 @@ async fn handle<I: Instance>(
                 return read_messages(shared, &current, std::slice::from_ref(message)).await;
             }
             // Ahead of the cursor: the numbers between are fetched first.
-            catch_up(shared, id).await
+            if catch_up(shared, id).await? == Reading::Short {
+                shared.retry(id, Retry::Read, Input::Read);
+            }
+            Ok(())
         }
-        Input::Read => catch_up(shared, id).await,
+        Input::Read => {
+            if catch_up(shared, id).await? == Reading::Short {
+                shared.retry(id, Retry::Read, Input::Read);
+            }
+            Ok(())
+        }
+        Input::ReadThen(trigger) => match catch_up(shared, id).await? {
+            Reading::End => apply(shared, id, *trigger).await,
+            Reading::Stopped => Ok(()),
+            Reading::Short => {
+                shared.retry(id, Retry::Read, Input::ReadThen(*trigger));
+                Ok(())
+            }
+        },
         Input::CheckRemoval => check_removal(shared, id).await,
         Input::Create => create(shared, id).await,
         Input::Build => {
@@ -1219,18 +1329,30 @@ fn identity(conversation: &Conversation) -> GroupIdentity {
     }
 }
 
+/// How a reading of the sequence ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reading {
+    /// The instance has no more: the cursor is at the end.
+    End,
+    /// The state changed, or does not read.
+    Stopped,
+    /// Not sent, or no answer: the reading stopped short.
+    Short,
+}
+
 /// Reads the sequence from the cursor, batch after batch, until the
 /// instance has no more or reading stops.
-async fn catch_up<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid) -> Result<(), Failure> {
+async fn catch_up<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid) -> Result<Reading, Failure> {
     loop {
         let current = conversation(shared, id, (shared.now)()).await?;
         if !reads(current.state) {
-            return Ok(());
+            return Ok(Reading::Stopped);
         }
         if let State::BeingRemoved { proposal } = current.state
             && current.cursor >= proposal
         {
-            return apply(shared, id, Trigger::RemovalReached).await;
+            apply(shared, id, Trigger::RemovalReached).await?;
+            return Ok(Reading::Stopped);
         }
         let request = ClientPayload::FetchMessages(proto::FetchMessages {
             conversation_id: id.as_bytes().to_vec(),
@@ -1238,28 +1360,42 @@ async fn catch_up<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid) -> Result<(), 
             limit: FETCH_LIMIT,
         });
         let batch = match shared.request(Priority::Read, request).await {
-            Ok(ServerPayload::MessageBatch(batch)) => batch,
-            // Never a member of the conversation's group: nothing to read,
-            // it joins (a device being removed reads up to its removal).
+            Ok(ServerPayload::MessageBatch(batch)) => {
+                shared.answered(id, Retry::Read);
+                batch
+            }
+            // Never a member of the conversation's group, or read up to its
+            // removal: nothing more to read, it joins.
             Err(RequestError::Refused {
                 code: proto::ErrorCode::NotAMember,
                 ..
-            }) => return apply(shared, id, Trigger::RemovalReached).await,
+            }) => {
+                shared.answered(id, Retry::Read);
+                apply(shared, id, Trigger::RemovalReached).await?;
+                return Ok(Reading::Stopped);
+            }
             Err(RequestError::Refused {
                 code: proto::ErrorCode::GroupRecreationRequired,
                 ..
-            }) => return apply(shared, id, Trigger::Recreate).await,
-            // Not connected, or no answer: the next pass reads again.
-            Ok(_) | Err(_) => return Ok(()),
+            }) => {
+                shared.answered(id, Retry::Read);
+                apply(shared, id, Trigger::Recreate).await?;
+                return Ok(Reading::Stopped);
+            }
+            // Not sent, no answer, or another refusal: stopped short.
+            Ok(_) | Err(_) => return Ok(Reading::Short),
         };
         if batch.messages.is_empty() {
-            return Ok(());
+            return Ok(Reading::End);
         }
         let before = current.cursor;
         read_messages(shared, &current, &batch.messages).await?;
         let after = conversation(shared, id, (shared.now)()).await?;
-        if after.state != current.state || after.cursor == before || !batch.more {
-            return Ok(());
+        if after.state != current.state || after.cursor == before {
+            return Ok(Reading::Stopped);
+        }
+        if !batch.more {
+            return Ok(Reading::End);
         }
     }
 }
@@ -1399,20 +1535,13 @@ fn perform<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid, before: &Conversation
             Action::Read => shared.send(id, Input::Read),
             Action::Create => shared.send(id, Input::Create),
             Action::RebuildPendingCommit | Action::UpdateDue => shared.send(id, Input::Build),
-            Action::ResendPendingCommit => {
-                let retries = {
-                    let mut retries = lock(&shared.commit_retries);
-                    let count = retries.entry(id).or_insert(0);
-                    *count = count.saturating_add(1);
-                    *count
-                };
-                later(shared, id, Input::Flush, backoff(retries));
-            }
+            Action::ResendPendingCommit => shared.retry(id, Retry::Commit, Input::Flush),
             // Merged in the transaction: the outbox goes on.
             Action::MergePendingCommit { .. } => {
-                lock(&shared.commit_retries).remove(&id);
+                shared.answered(id, Retry::Commit);
                 shared.send(id, Input::Flush);
             }
+            Action::ReadThen(trigger) => shared.send(id, Input::ReadThen(trigger)),
             Action::CheckRemoval => shared.send(id, Input::CheckRemoval),
             Action::Then(trigger) => shared.send(id, Input::Trigger(trigger)),
             Action::ReadList => {
@@ -1433,7 +1562,7 @@ fn perform<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid, before: &Conversation
             Action::SendReport => shared.send(id, Input::Report),
             // Written in the transition's transaction.
             Action::DropPendingCommit
-            | Action::WriteResyncGap
+            | Action::WriteGap
             | Action::DeleteGroup
             | Action::AcknowledgePending { .. }
             | Action::RecordResync
@@ -1823,7 +1952,7 @@ async fn send_pending<I: Instance>(
         .await;
     let answer = match answer {
         Ok(ServerPayload::CommitAck(ack)) => {
-            lock(&shared.commit_retries).remove(&id);
+            shared.answered(id, Retry::Commit);
             state::Answer::Accepted { seq: ack.seq }
         }
         Err(RequestError::Refused {
@@ -1834,8 +1963,13 @@ async fn send_pending<I: Instance>(
             code: refusal(code),
             retry_after_ms,
         },
-        // Never sent: sent at the next pass.
-        Err(RequestError::NotSent) => state::Answer::NotSent,
+        // Never sent: the instance knows nothing of it. Sent again later
+        // and later while connected (its queue full, a slow link), else at
+        // the next pass (review of a8b802d..da59e63, 2).
+        Err(RequestError::NotSent) => {
+            shared.retry(id, Retry::Commit, Input::Flush);
+            state::Answer::NotSent
+        }
         Ok(_) | Err(_) => state::Answer::Unknown,
     };
     apply(shared, id, Trigger::CommitAnswered(answer)).await
@@ -2027,6 +2161,12 @@ async fn sent<I: Instance>(
 ) -> Result<bool, Failure> {
     use proto::ErrorCode as E;
     let device = shared.device;
+    if matches!(
+        answer,
+        Ok(ServerPayload::SendMessageAck(_)) | Err(RequestError::Refused { .. })
+    ) {
+        shared.answered(id, Retry::Send);
+    }
     match answer {
         Ok(ServerPayload::SendMessageAck(ack)) => {
             let local = entry.id;
@@ -2101,12 +2241,12 @@ async fn sent<I: Instance>(
                 Ok(false)
             }
         },
-        // Never sent (offline): nothing spent, sent at the next pass.
-        Err(RequestError::NotSent) => Ok(false),
-        // Sent without an answer: the same id and bytes again, nothing
-        // counted; the instance keeps one.
-        Ok(_) | Err(_) => {
-            later(shared, id, Input::Flush, RETRY);
+        // Never sent: nothing spent. Sent without an answer: the same id
+        // and bytes again, nothing counted; the instance keeps one. Either
+        // way later and later while connected, else at the next pass
+        // (review of a8b802d..da59e63, 2 and minor 6).
+        Err(RequestError::NotSent) | Ok(_) | Err(_) => {
+            shared.retry(id, Retry::Send, Input::Flush);
             Ok(false)
         }
     }
@@ -2205,6 +2345,9 @@ async fn join_by_welcome<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid) -> Resu
             },
         };
         let (again, members, roster) = (Arc::clone(shared), members.clone(), roster.clone());
+        let listed_group = lock(&shared.listed)
+            .get(&id)
+            .is_some_and(|listed| listed.group.is_some());
         let (now_ms, minor, welcome_id, joined_seq) = (
             (shared.now)(),
             shared.minor(),
@@ -2229,12 +2372,27 @@ async fn join_by_welcome<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid) -> Resu
                     Ok::<_, JoinFailure>((Welcomed::Dropped, None))
                 };
                 let Some(identity) = peeked else {
+                    // Unreadable, or another conversation's: dropped. A
+                    // device that counts on it resyncs (review of
+                    // a8b802d..da59e63, minor 2).
+                    if current.state == State::AwaitingWelcome
+                        || (current.state == State::NoGroup && listed_group)
+                    {
+                        kept::settle_welcome(transaction, welcome_id)?;
+                        let failed =
+                            transition(transaction, id, Trigger::WelcomeFailed, minor, now_ms)?;
+                        return Ok((Welcomed::Dropped, Some(failed)));
+                    }
                     return drop_it(transaction);
                 };
                 let generation = u64::from(identity.generation);
+                // The generation joined is dropped too while the device reads
+                // up to its removal: its group is still the one it reads
+                // with (review of a8b802d..da59e63, minor 3).
                 if current.state == State::Broken(kept::BrokenCause::Alarm)
                     || generation < current.generation
-                    || (generation == current.generation && current.state == State::Joined)
+                    || (generation == current.generation
+                        && matches!(current.state, State::Joined | State::BeingRemoved { .. }))
                 {
                     return drop_it(transaction);
                 }
@@ -2294,7 +2452,12 @@ async fn join_by_welcome<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid) -> Resu
                 }
                 shared.acks.notify_one();
             }
-            Ok((Welcomed::Dropped, _)) => shared.acks.notify_one(),
+            Ok((Welcomed::Dropped, transitioned)) => {
+                if let Some((before, step)) = transitioned {
+                    perform(shared, id, &before, step);
+                }
+                shared.acks.notify_one();
+            }
             Ok((Welcomed::Waits, _)) => return Ok(()),
             Err(JoinFailure::Local(failure)) => return Err(failure),
             // Refused: dropped, and the state says what follows.
@@ -2377,10 +2540,10 @@ async fn external_commit<I: Instance>(
                 .await;
             }
         },
-        // Not sent: at the next pass; no answer: tried again.
-        Err(RequestError::NotSent) => return Ok(()),
-        Ok(_) | Err(_) => {
-            later(shared, id, Input::External(kind), RETRY);
+        // Not sent, or no answer: tried again later and later while
+        // connected, else at the next pass.
+        Err(RequestError::NotSent) | Ok(_) | Err(_) => {
+            shared.retry(id, Retry::Commit, Input::External(kind));
             return Ok(());
         }
     };
@@ -2482,9 +2645,15 @@ async fn report<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid) -> Result<(), Fa
             code: refusal(code),
             retry_after_ms,
         },
-        Err(RequestError::NotSent) => state::Answer::NotSent,
+        Err(RequestError::NotSent) => {
+            shared.retry(id, Retry::Report, Input::Trigger(Trigger::ReportDue));
+            state::Answer::NotSent
+        }
         Ok(_) | Err(_) => state::Answer::Unknown,
     };
+    if answer != state::Answer::NotSent {
+        shared.answered(id, Retry::Report);
+    }
     apply(shared, id, Trigger::Reported(answer)).await
 }
 

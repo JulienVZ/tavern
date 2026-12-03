@@ -209,6 +209,10 @@ pub(crate) enum Action {
     CheckRemoval,
     /// Queued after the actions before it (after a reading): `Trigger`.
     Then(Trigger),
+    /// Reads the sequence to its end, then `Trigger`; never if the reading
+    /// stopped short (not sent, no answer), which is tried again (review
+    /// of a8b802d..da59e63, minor 1).
+    ReadThen(Trigger),
     /// Sends a `Heartbeat` as this conversation's own barrier, the list
     /// read before it (review of v2, e): only a barrier sent after the
     /// conversation entered `AwaitingWelcome` concludes that no Welcome
@@ -219,9 +223,10 @@ pub(crate) enum Action {
     ExternalCommit(CommitKind),
     /// Records a resync caused by `OutOfSync`.
     RecordResync,
-    /// Writes the numbers between the cursor and the resync's commit as a
-    /// gap, once the resync is accepted.
-    WriteResyncGap,
+    /// Writes the numbers between the cursor and the external commit's as
+    /// a gap, once it is accepted: after a resync, and after a device that
+    /// was a member before comes back (review of a8b802d..da59e63, 3).
+    WriteGap,
     /// Sends `ReportUnjoinable`.
     SendReport,
     /// The leaf's update is due (the first pass after a join or creation).
@@ -640,11 +645,11 @@ pub(crate) fn step(
             Step::to(conversation, state, &[PauseOutbox, Read, CheckRemoval])
         }
         // The instance says it is not in the group: read what it allows,
-        // then join (`RemovalReached` once the reading is done).
+        // then join (`RemovalReached` once the reading reached its end).
         (State::Joined, Trigger::JoinConversation) => Step::to(
             conversation,
             state,
-            &[PauseOutbox, Read, Then(Trigger::RemovalReached)],
+            &[PauseOutbox, ReadThen(Trigger::RemovalReached)],
         ),
         (State::Joined, Trigger::CommitNeeded) if pending.is_none() => {
             Step::to(conversation, state, &[RebuildPendingCommit])
@@ -735,9 +740,12 @@ pub(crate) fn step(
             next.cursor = seq;
             next.acked_seq = next.acked_seq.min(seq);
             // A leaf from an external commit: no update due. A Welcome that
-            // waited for the outcome is dropped.
-            let actions: &[Action] = if state == State::Resyncing {
-                &[WriteResyncGap, MergePendingCommit { seq }, Read]
+            // waited for the outcome is dropped. The numbers missed are a
+            // visible gap, after a resync or when a device that was a
+            // member comes back (its cursor past 0); a new device has no
+            // history before it joined (ADR 0006).
+            let actions: &[Action] = if state == State::Resyncing || conversation.cursor > 0 {
+                &[WriteGap, MergePendingCommit { seq }, Read]
             } else {
                 &[MergePendingCommit { seq }, Read]
             };

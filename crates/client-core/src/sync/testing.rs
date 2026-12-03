@@ -522,6 +522,8 @@ pub(crate) struct FakeInstance {
     pub(crate) requests: Mutex<Vec<(Instant, ClientPayload)>>,
     /// The answer to the next `FetchMessages`, instead of the sequence.
     pub(crate) refuse_fetch: Mutex<Option<proto::ErrorCode>>,
+    /// Errors the next `FetchMessages` get, in turn, before the sequence.
+    pub(crate) fetch_errors: Mutex<std::collections::VecDeque<RequestError>>,
     /// How many requests had been sent at each read of the list.
     pub(crate) lists: Mutex<Vec<usize>>,
     /// How many times the engine asked for a replay of the connection.
@@ -681,6 +683,9 @@ impl Instance for FakeInstance {
                 }))
             }
             ClientPayload::FetchMessages(fetch) => {
+                if let Some(error) = self.fetch_errors.lock().unwrap().pop_front() {
+                    return Err(error);
+                }
                 if let Some(code) = self.refuse_fetch.lock().unwrap().take() {
                     return Err(RequestError::Refused {
                         code,
