@@ -527,6 +527,10 @@ pub(crate) struct FakeInstance {
     pub(crate) lists: Mutex<Vec<usize>>,
     /// How many times the engine asked for a replay of the connection.
     pub(crate) replays: AtomicUsize,
+    /// The gateway's queue of commands is full: replays not taken.
+    pub(crate) replays_refused: AtomicBool,
+    /// A Welcome was dropped since the connection began.
+    pub(crate) welcomes_dropped: AtomicBool,
     /// Events the instance queues before answering the next `Heartbeat`,
     /// into `gateway`.
     pub(crate) before_heartbeat: Mutex<Vec<GatewayEvent>>,
@@ -562,6 +566,9 @@ pub(crate) struct FakeInstance {
     pub(crate) reports: Mutex<std::collections::VecDeque<Result<ServerPayload, RequestError>>>,
     /// The instance's external sender key.
     pub(crate) external_sender: Mutex<[u8; 32]>,
+    /// The users whose key the instance serves differently from the one
+    /// pinned.
+    pub(crate) changed_keys: Mutex<Vec<Uuid>>,
     /// Errors the next claims of KeyPackages get, in turn.
     pub(crate) claim_errors: Mutex<std::collections::VecDeque<ClientError>>,
 }
@@ -810,21 +817,37 @@ impl Instance for FakeInstance {
         Ok(*self.external_sender.lock().unwrap())
     }
 
-    fn replay(&self) {
-        self.replays.fetch_add(1, Ordering::AcqRel);
+    fn welcomes_dropped(&self) -> bool {
+        self.welcomes_dropped.load(Ordering::Acquire)
     }
 
-    async fn identity_keys(&self, users: Vec<Uuid>) -> Result<Keys, ClientError> {
+    fn replay(&self) -> bool {
+        if self.replays_refused.load(Ordering::Acquire) {
+            return false;
+        }
+        self.replays.fetch_add(1, Ordering::AcqRel);
+        true
+    }
+
+    async fn identity_keys(&self, users: Vec<Uuid>) -> Result<super::TrustedKeys, ClientError> {
         let keys = self.keys.lock().unwrap();
-        Ok(Keys(
-            users
+        let changed = self.changed_keys.lock().unwrap().clone();
+        Ok(super::TrustedKeys {
+            keys: Keys(
+                users
+                    .iter()
+                    .filter_map(|user| {
+                        keys.0
+                            .get(user.as_bytes())
+                            .map(|key| (*user.as_bytes(), *key))
+                    })
+                    .collect(),
+            ),
+            changed: users
                 .iter()
-                .filter_map(|user| {
-                    keys.0
-                        .get(user.as_bytes())
-                        .map(|key| (*user.as_bytes(), *key))
-                })
+                .filter(|user| changed.contains(user))
+                .copied()
                 .collect(),
-        ))
+        })
     }
 }

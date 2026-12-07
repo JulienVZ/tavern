@@ -150,8 +150,8 @@ pub(crate) fn read_batch<R: Roster>(
                     Ok(_) => {}
                     Err(error) => match classify(error) {
                         MlsOutcome::Local(failure) => return Err(failure),
-                        MlsOutcome::Alarm(cause) => {
-                            read.stop = Some(alarm(cause, message));
+                        MlsOutcome::Alarm(cause, user) => {
+                            read.stop = Some(alarm(cause, user, message, group.as_ref()));
                             break;
                         }
                         MlsOutcome::OutOfSync => {
@@ -188,7 +188,7 @@ pub(crate) fn read_batch<R: Roster>(
                         break;
                     }
                     Err(error) => {
-                        read.stop = Some(refused_handshake(error, message)?);
+                        read.stop = Some(refused_handshake(error, message, group.as_ref())?);
                         break;
                     }
                 }
@@ -201,7 +201,7 @@ pub(crate) fn read_batch<R: Roster>(
                     // Another device's commit took the pending commit's
                     // epoch: OpenMLS's pending state goes with it.
                     if let Err(error) = current.discard_pending_commit(&provider) {
-                        read.stop = Some(refused_handshake(error, message)?);
+                        read.stop = Some(refused_handshake(error, message, group.as_ref())?);
                         break;
                     }
                     read.superseded_pending = true;
@@ -219,7 +219,7 @@ pub(crate) fn read_batch<R: Roster>(
                     // process: what precedes it is kept, and it resyncs (or
                     // raises the alarm).
                     Err(error) => {
-                        read.stop = Some(refused_handshake(error, message)?);
+                        read.stop = Some(refused_handshake(error, message, group.as_ref())?);
                         break;
                     }
                 }
@@ -236,7 +236,7 @@ pub(crate) fn read_batch<R: Roster>(
                     }
                     Ok(_) => {}
                     Err(error) => {
-                        read.stop = Some(refused_handshake(error, message)?);
+                        read.stop = Some(refused_handshake(error, message, group.as_ref())?);
                         break;
                     }
                 }
@@ -268,11 +268,27 @@ pub(crate) fn read_batch<R: Roster>(
     Ok(read)
 }
 
-/// The alarm raised by `message`.
-fn alarm(cause: crate::local::sync::AlarmCause, message: &proto::StoredMessage) -> Trigger {
+/// The alarm raised by `message`: about the user of the leaf it names,
+/// else about its sender's user as the group holds it.
+fn alarm(
+    cause: crate::local::sync::AlarmCause,
+    user: Option<Uuid>,
+    message: &proto::StoredMessage,
+    group: Option<&Group>,
+) -> Trigger {
+    let device = sender(message);
+    let user = user.or_else(|| {
+        let device = device?;
+        group?
+            .devices()
+            .into_iter()
+            .find(|leaf| leaf.device_id == *device.as_bytes())
+            .map(|leaf| Uuid::from_bytes(leaf.user_id))
+    });
     Trigger::Alarm {
         cause,
-        device: sender(message),
+        device,
+        user,
     }
 }
 
@@ -282,10 +298,11 @@ fn alarm(cause: crate::local::sync::AlarmCause, message: &proto::StoredMessage) 
 fn refused_handshake(
     error: tavern_crypto::mls::MlsError,
     message: &proto::StoredMessage,
+    group: Option<&Group>,
 ) -> Result<Trigger, Failure> {
     match classify(error) {
         MlsOutcome::Local(failure) => Err(failure),
-        MlsOutcome::Alarm(cause) => Ok(alarm(cause, message)),
+        MlsOutcome::Alarm(cause, user) => Ok(alarm(cause, user, message, group)),
         MlsOutcome::OutOfSync | MlsOutcome::Expired | MlsOutcome::Refused => Ok(Trigger::OutOfSync),
     }
 }

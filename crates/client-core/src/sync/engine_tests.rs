@@ -320,12 +320,16 @@ async fn many_welcomes_are_kept_and_acknowledged_at_the_pace() {
         .iter()
         .map(|(at, _)| *at)
         .collect();
+    // The bucket: never more than 25 + 2.5 a second (the instance allows a
+    // burst of 60, then 3 a second).
+    let window = Duration::from_secs(10);
     for (i, start) in times.iter().enumerate() {
         let within = times[i..]
             .iter()
-            .take_while(|at| **at < *start + pace::WINDOW)
+            .take_while(|at| **at < *start + window)
             .count();
-        assert!(within <= pace::REQUESTS, "{within} requests in a window");
+        let allowed = pace::CAPACITY + window.as_secs_f64() * pace::REFILL_PER_SECOND;
+        assert!(within as f64 <= allowed, "{within} requests in 10 seconds");
     }
     let unacknowledged = dm
         .alice
@@ -765,6 +769,7 @@ async fn an_alarm_is_recorded_and_holds() {
         Input::Trigger(Trigger::Alarm {
             cause: kept::AlarmCause::UnknownProposal,
             device: Some(bob),
+            user: Some(dm.bob.user_id),
         }),
     );
     until("broken by the alarm", || async {
@@ -809,6 +814,7 @@ async fn an_alarm_is_recorded_and_holds() {
     assert_eq!(alarms.len(), 1);
     assert_eq!(alarms[0].cause, kept::AlarmCause::UnknownProposal);
     assert_eq!(alarms[0].device, Some(bob));
+    assert_eq!(alarms[0].user, Some(dm.bob.user_id));
     assert!(!alarms[0].lifted);
     stop(running.engine).await;
 }
@@ -1281,4 +1287,147 @@ async fn an_accepted_commit_without_a_group_resyncs() {
 
 async fn kept_other_state(dm: &Dm) -> Option<State> {
     other(dm).await.map(|other| other.state)
+}
+
+/// Final review of 10b, minor 5: a replay the gateway does not take (its
+/// queue of commands full) is asked again at the next overflow.
+#[tokio::test(start_paused = true)]
+async fn a_replay_not_taken_is_asked_again() {
+    let dm = Dm::new().await;
+    let instance = FakeInstance::of(&dm);
+    instance.replays_refused.store(true, Ordering::Release);
+    let running = start(&dm, &instance);
+    for n in 0..1500u128 {
+        running
+            .gateway
+            .send(GatewayEvent::DeviceAdded(Uuid::from_u128(n)))
+            .await
+            .unwrap();
+    }
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(instance.replays.load(Ordering::Acquire), 0);
+    instance.replays_refused.store(false, Ordering::Release);
+    for n in 0..1500u128 {
+        running
+            .gateway
+            .send(GatewayEvent::DeviceAdded(Uuid::from_u128(10_000 + n)))
+            .await
+            .unwrap();
+    }
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(instance.replays.load(Ordering::Acquire), 1);
+    stop(running.engine).await;
+}
+
+/// Final review of 10b: Welcomes dropped at a connection. The barrier is not
+/// concluded (no resync of a conversation awaiting one); once the Welcomes
+/// kept are acknowledged, the connection is replayed once.
+#[tokio::test(start_paused = true)]
+async fn missed_welcomes_hold_the_barrier_and_replay_once() {
+    let dm = Dm::new().await;
+    let mut awaiting = Conversation::new(OTHER, State::AwaitingWelcome, NOW_MS);
+    awaiting.generation = 0;
+    dm.alice
+        .store
+        .transaction(move |transaction| kept::put_conversation(transaction, &awaiting, NOW_MS))
+        .await
+        .unwrap();
+    let instance = FakeInstance::of(&dm);
+    *instance.conversations.lock().unwrap() = vec![dm.listed_other(OTHER).await];
+    let running = start(&dm, &instance);
+    *instance.gateway.lock().unwrap() = Some(running.gateway.clone());
+    // One Welcome kept (of another conversation), the others dropped, all
+    // before the barrier's answer; the drop known at once, its signal
+    // later.
+    instance.welcomes_dropped.store(true, Ordering::Release);
+    *instance.before_heartbeat.lock().unwrap() = vec![
+        GatewayEvent::Welcome(proto::WelcomeEvent {
+            welcome_id: Uuid::from_u128(0xe1).as_bytes().to_vec(),
+            conversation_id: Uuid::from_u128(0xe2).as_bytes().to_vec(),
+            mls_welcome: vec![0x42; 8],
+            joined_seq: 1,
+        }),
+        GatewayEvent::WelcomesMissed,
+    ];
+    running.gateway.send(connected(9)).await.unwrap();
+    until("acknowledged", || async {
+        !instance
+            .sent(|payload| matches!(payload, ClientPayload::AckWelcome(_)))
+            .is_empty()
+    })
+    .await;
+    until("replayed", || async {
+        instance.replays.load(Ordering::Acquire) == 1
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    assert_eq!(instance.replays.load(Ordering::Acquire), 1, "once");
+    assert_eq!(group_infos(&instance), 0, "the barrier never concluded");
+    assert_eq!(other(&dm).await.unwrap().state, State::AwaitingWelcome);
+    stop(running.engine).await;
+}
+
+/// Final review of 10b, minor 1: a reading waiting for its next try does not
+/// swallow the reading that `JoinConversation` asks for: both are tried
+/// again, and the device leaves once its reading reaches the end.
+#[tokio::test(start_paused = true)]
+async fn join_conversation_is_not_lost_behind_a_reading_that_waits() {
+    let dm = Dm::new().await;
+    joined(&dm).await;
+    let instance = FakeInstance::of(&dm);
+    *instance.conversations.lock().unwrap() = vec![dm.listed().await];
+    let running = start(&dm, &instance);
+    running.gateway.send(connected(9)).await.unwrap();
+    until("the pass read", || async {
+        !instance.sent(is_fetch).is_empty()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    instance.fetch_errors.lock().unwrap().extend([
+        RequestError::NotSent,
+        RequestError::NotSent,
+        RequestError::NotSent,
+    ]);
+    // A plain reading stops short and waits for its next try...
+    running
+        .gateway
+        .send(GatewayEvent::EventsMissed)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // ...then `JoinConversation` asks for its own.
+    running
+        .gateway
+        .send(GatewayEvent::JoinConversation {
+            conversation_id: CONVERSATION,
+        })
+        .await
+        .unwrap();
+    until("joining", || async { group_infos(&instance) > 0 }).await;
+    stop(running.engine).await;
+}
+
+/// Final review of 10b, minor 2: under gateway minor 9, a Welcome waits in
+/// the inbox (no `joined_seq` to start from); the instance updated, it is
+/// joined.
+#[tokio::test(start_paused = true)]
+async fn a_welcome_waits_for_an_instance_up_to_date() {
+    let dm = Dm::new().await;
+    let instance = FakeInstance::of(&dm);
+    *instance.conversations.lock().unwrap() = vec![dm.listed_other(OTHER).await];
+    let running = start(&dm, &instance);
+    running.gateway.send(connected(8)).await.unwrap();
+    running.gateway.send(welcome(&dm).await).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    assert!(!welcome_kept(&dm).await, "not joined under minor 9");
+    let waiting = dm
+        .alice
+        .store
+        .transaction(|transaction| kept::waiting_welcomes(transaction))
+        .await
+        .unwrap();
+    assert_eq!(waiting.len(), 1, "kept in the inbox");
+    running.gateway.send(connected(9)).await.unwrap();
+    until("joined", || async { welcome_kept(&dm).await }).await;
+    stop(running.engine).await;
 }

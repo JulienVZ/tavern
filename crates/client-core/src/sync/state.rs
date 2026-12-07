@@ -100,6 +100,8 @@ pub(crate) enum Trigger {
     Alarm {
         cause: AlarmCause,
         device: Option<Uuid>,
+        /// The user it is about: the leaf's, or the sender's.
+        user: Option<Uuid>,
     },
     /// The conversation as the list shows it.
     Listed(Listed),
@@ -199,6 +201,7 @@ pub(crate) enum Action {
     RecordAlarm {
         cause: AlarmCause,
         device: Option<Uuid>,
+        user: Option<Uuid>,
     },
     /// Acknowledges and drops the Welcomes of the conversation waiting in
     /// the inbox, unprocessed.
@@ -362,12 +365,20 @@ pub(crate) fn step(
             }
             return Step::to(conversation, State::NeedsRecreation, &actions);
         }
-        Trigger::Alarm { cause, device } => {
+        Trigger::Alarm {
+            cause,
+            device,
+            user,
+        } => {
             let mut actions = Vec::new();
             if pending.is_some() {
                 actions.push(DropPendingCommit);
             }
-            actions.push(RecordAlarm { cause, device });
+            actions.push(RecordAlarm {
+                cause,
+                device,
+                user,
+            });
             return Step::to(conversation, State::Broken(BrokenCause::Alarm), &actions);
         }
         Trigger::Listed(Listed {

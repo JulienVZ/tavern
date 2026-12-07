@@ -271,7 +271,8 @@ impl GatewayView {
             // Shown by the interface of task 12.
             | GatewayEvent::ClockSkew { .. }
             // The engine of task 10b reads the sequences again.
-            | GatewayEvent::EventsMissed => return None,
+            | GatewayEvent::EventsMissed
+            | GatewayEvent::WelcomesMissed => return None,
         })
     }
 }
@@ -355,6 +356,27 @@ fn client(session: &Session) -> Result<&Client> {
 
 // --- Instance -----------------------------------------------------------------
 
+/// This window's hold of its profile, or why it has none: another window
+/// holds it (`profile_in_use`), or it cannot be locked.
+fn held(lock: &std::result::Result<Arc<ProfileLock>, LocalStoreError>) -> Result<Arc<ProfileLock>> {
+    match lock {
+        Ok(lock) => Ok(Arc::clone(lock)),
+        Err(error) => Err(ClientError::LocalStore(match error {
+            LocalStoreError::ProfileInUse => LocalStoreError::ProfileInUse,
+            _ => LocalStoreError::Database("the profile cannot be locked".to_owned()),
+        })
+        .into()),
+    }
+}
+
+/// The first command of the window, before anything is shown: whether it
+/// holds its profile. A second window on the same profile shows the error
+/// at once, and nothing else (final review of 10b).
+#[tauri::command]
+fn startup_check(shell: State<'_, Shell>) -> Result<()> {
+    held(&shell.profile_lock).map(|_| ())
+}
+
 /// Validates the URL typed by the user, queries the instance's health, and
 /// resumes the saved session when there is one.
 #[tauri::command]
@@ -364,16 +386,7 @@ async fn probe_instance(
     url: String,
 ) -> Result<InstanceProbe> {
     // One window per profile: the first command of every start.
-    let profile_lock = match &shell.profile_lock {
-        Ok(lock) => Arc::clone(lock),
-        Err(error) => {
-            return Err(ClientError::LocalStore(match error {
-                LocalStoreError::ProfileInUse => LocalStoreError::ProfileInUse,
-                _ => LocalStoreError::Database("the profile cannot be locked".to_owned()),
-            })
-            .into());
-        }
-    };
+    let profile_lock = held(&shell.profile_lock)?;
     let instance_url = InstanceUrl::parse(&url)?;
     let health = fetch_health(&instance_url).await?;
     let version = fetch_version(&instance_url).await?;
@@ -632,6 +645,9 @@ struct ConversationItem {
     instance_too_old: bool,
     creation_failed: bool,
     stalled: bool,
+    /// A participant has no identity key this device trusts: read only,
+    /// waiting (never an alarm).
+    keys_unavailable: bool,
     outgoing: Vec<OutgoingItem>,
 }
 
@@ -687,6 +703,7 @@ impl From<ConversationView> for ConversationItem {
             instance_too_old: view.instance_too_old,
             creation_failed: view.creation_failed,
             stalled: view.stalled,
+            keys_unavailable: view.keys_unavailable,
             outgoing: view
                 .outgoing
                 .into_iter()
@@ -945,6 +962,7 @@ pub fn run() -> std::result::Result<(), tauri::Error> {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            startup_check,
             probe_instance,
             assess_password,
             register,
@@ -1088,6 +1106,7 @@ mod tests {
             instance_too_old: true,
             creation_failed: false,
             stalled: true,
+            keys_unavailable: false,
             outgoing: vec![tavern_client_core::OutgoingView {
                 local_id: 1,
                 text: "later".to_owned(),
@@ -1098,8 +1117,50 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&item).unwrap(),
             format!(
-                r#"{{"conversationId":"{id}","state":"broken_by_alarm","readOnly":false,"instanceTooOld":true,"creationFailed":false,"stalled":true,"outgoing":[{{"localId":1,"text":"later","status":"failed","createdAtMs":3}}]}}"#
+                r#"{{"conversationId":"{id}","state":"broken_by_alarm","readOnly":false,"instanceTooOld":true,"creationFailed":false,"stalled":true,"keysUnavailable":false,"outgoing":[{{"localId":1,"text":"later","status":"failed","createdAtMs":3}}]}}"#
             )
+        );
+    }
+
+    /// The environment variable that makes [`second_window`] play its part.
+    const SECOND_WINDOW: &str = "TAVERN_DESKTOP_SECOND_WINDOW";
+
+    /// A second process's part (nothing without [`SECOND_WINDOW`]): it opens
+    /// on the same profile as the test, and says what its start shows.
+    #[test]
+    fn second_window() {
+        let Ok(dir) = std::env::var(SECOND_WINDOW) else {
+            return;
+        };
+        let lock = ProfileLock::acquire(std::path::Path::new(&dir), Some("alice")).map(Arc::new);
+        let shown = match held(&lock) {
+            Ok(_) => "held".to_owned(),
+            Err(error) => serde_json::to_string(&error).unwrap(),
+        };
+        use std::io::Write as _;
+        writeln!(std::io::stdout(), "SECOND WINDOW {shown}").unwrap();
+    }
+
+    /// Final review of 10b: a second real process on a profile another
+    /// holds is told at its start, before anything else.
+    #[test]
+    fn a_second_process_on_the_same_profile_is_told_at_its_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let _first = ProfileLock::acquire(dir.path(), Some("alice")).unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::second_window",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(SECOND_WINDOW, dir.path())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            stdout.contains(r#"SECOND WINDOW {"code":"profile_in_use"}"#),
+            "{stdout}"
         );
     }
 

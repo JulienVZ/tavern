@@ -6667,6 +6667,7 @@ dependencies = [
  "tauri-build",
  "tavern-client-core",
  "tavern-protocol",
+ "tempfile",
  "tokio",
  "uuid",
 ]

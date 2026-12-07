@@ -7,6 +7,7 @@
 import {
   api,
   toCommandError,
+  type CommandError,
   type Account,
   type GatewayEvent,
   type LoginResult,
@@ -14,7 +15,7 @@ import {
 } from "./api";
 import type { MessageKey } from "./i18n";
 
-export type Screen = "instance" | "auth" | "recovery" | "totp" | "home";
+export type Screen = "starting" | "locked" | "instance" | "auth" | "recovery" | "totp" | "home";
 
 /** Why the user is back on the sign-in screen. */
 export interface EndedMessage {
@@ -30,7 +31,10 @@ interface PendingRegistration {
 }
 
 export const session = $state({
-  screen: "instance" as Screen,
+  /** "starting" until the window knows it holds its profile. */
+  screen: "starting" as Screen,
+  /** Why the window cannot be used ("locked"): another window holds the profile. */
+  startupError: null as CommandError | null,
   instanceUrl: "",
   rememberedHandle: null as string | null,
   /** Accounts that have a device on this computer for this instance. */
@@ -176,5 +180,19 @@ export async function guarded<T>(
       signedOut("ended.invalid");
     }
     return { ok: false, error };
+  }
+}
+
+/**
+ * The first thing the window does: whether it holds its profile. Another
+ * window on the same profile shows the error at once, and nothing else.
+ */
+export async function startUp(): Promise<void> {
+  try {
+    await api.startupCheck();
+    session.screen = "instance";
+  } catch (thrown: unknown) {
+    session.startupError = toCommandError(thrown);
+    session.screen = "locked";
   }
 }

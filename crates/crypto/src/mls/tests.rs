@@ -498,7 +498,7 @@ fn a_leaf_is_accepted_only_with_a_verified_certificate_of_its_key() {
     );
     assert_eq!(
         verify_leaf(&certificate, &key, &Pins::of(&[&bob])),
-        Err(LeafError::NotParticipant)
+        Err(LeafError::NotParticipant(alice.user_id))
     );
     let v2 = alice.identity.certify_device_with_version(
         2,
@@ -508,7 +508,7 @@ fn a_leaf_is_accepted_only_with_a_verified_certificate_of_its_key() {
     );
     assert_eq!(
         verify_leaf(&basic(&v2), &key, &pins),
-        Err(LeafError::UnsupportedVersion)
+        Err(LeafError::UnsupportedVersion(alice.user_id))
     );
     // Signed by another identity key than the one pinned for Alice.
     let impostor = Account::new(1);
@@ -519,13 +519,13 @@ fn a_leaf_is_accepted_only_with_a_verified_certificate_of_its_key() {
             &forged.key.public().to_bytes(),
             &pins
         ),
-        Err(LeafError::Untrusted)
+        Err(LeafError::Untrusted(alice.user_id))
     );
     // Alice's certificate on another key.
     let other_key = DeviceKey::generate().public().to_bytes();
     assert_eq!(
         verify_leaf(&certificate, &other_key, &pins),
-        Err(LeafError::KeyMismatch)
+        Err(LeafError::KeyMismatch(alice.user_id))
     );
 }
 
@@ -541,7 +541,7 @@ fn a_device_cannot_have_two_leaves() {
 
     assert_eq!(
         verify_members([(&c1, k1.as_slice()), (&c2, k2.as_slice())], &pins),
-        Err(LeafError::DuplicateDevice)
+        Err(LeafError::DuplicateDevice(alice.user_id))
     );
 }
 
@@ -569,7 +569,7 @@ fn an_update_may_not_swap_the_leaf_for_another_device() {
     assert!(
         matches!(
             result,
-            Err(MlsError::Alarm(Alarm::Leaf(LeafError::DeviceChanged)))
+            Err(MlsError::Alarm(Alarm::Leaf(LeafError::DeviceChanged(_))))
         ),
         "{result:?}"
     );
@@ -973,7 +973,7 @@ fn the_server_refuses_foreign_expired_or_malformed_key_packages() {
     let stranger = bob.device(1);
     assert_eq!(
         check(&bytes(&stranger.key_package())),
-        KeyPackageError::Leaf(LeafError::NotParticipant)
+        KeyPackageError::Leaf(LeafError::NotParticipant(stranger.user_id))
     );
 
     let other_suite = KeyPackage::builder()
@@ -1799,7 +1799,7 @@ fn a_commit_giving_a_device_two_leaves_raises_the_alarm() {
     assert!(
         matches!(
             result,
-            Err(MlsError::Alarm(Alarm::Leaf(LeafError::DuplicateDevice)))
+            Err(MlsError::Alarm(Alarm::Leaf(LeafError::DuplicateDevice(_))))
         ),
         "{result:?}"
     );
@@ -2405,7 +2405,7 @@ fn the_server_refuses_a_first_group_info_that_is_not_the_expected_group() {
     };
     let result = create(&info, &alice_only, alice1, &roster, &key);
     assert!(
-        matches!(result, Err(MlsError::Leaf(LeafError::NotParticipant))),
+        matches!(result, Err(MlsError::Leaf(LeafError::NotParticipant(_)))),
         "{result:?}"
     );
     let revoked = roster.clone().revoking(dm.devices[3].leaf());
@@ -2604,7 +2604,11 @@ fn the_server_applies_the_clients_policy() {
     let bob3 = dm.bob.device(0xb3);
     let carol = Account::new(3).device(0xc1);
     for (key_package, roster, expected_error) in [
-        (impostor.key_package(), roster.clone(), LeafError::Untrusted),
+        (
+            impostor.key_package(),
+            roster.clone(),
+            LeafError::Untrusted(impostor.user_id),
+        ),
         (
             bob3.key_package(),
             roster.clone().revoking(bob3.leaf()),
@@ -2613,7 +2617,7 @@ fn the_server_applies_the_clients_policy() {
         (
             carol.key_package(),
             roster.clone(),
-            LeafError::NotParticipant,
+            LeafError::NotParticipant(carol.user_id),
         ),
     ] {
         let device = &dm.devices[0];
@@ -2710,7 +2714,7 @@ fn a_device_never_shows_up_with_another_key() {
         assert!(
             matches!(
                 result,
-                Err(MlsError::Alarm(Alarm::Leaf(LeafError::KeyChanged)))
+                Err(MlsError::Alarm(Alarm::Leaf(LeafError::KeyChanged(_))))
             ),
             "{result:?}"
         );
@@ -3616,14 +3620,14 @@ fn a_device_with_an_unpinned_identity_is_never_added() {
         key_package::validate_claimed(&bytes(&impostor.key_package()), impostor.leaf(), &pins);
     assert_eq!(
         result.unwrap_err(),
-        KeyPackageError::Leaf(LeafError::Untrusted)
+        KeyPackageError::Leaf(LeafError::Untrusted(impostor.user_id))
     );
     // ...and so does the group, if it was claimed with another roster.
     let claimed = impostor.claimed(&Pins::of(&[&impostor_account]));
     let device = &dm.devices[0];
     let result = dm.groups[0].add(&device.provider, &device.signer(), &[claimed], &pins);
     assert!(
-        matches!(result, Err(MlsError::Leaf(LeafError::Untrusted))),
+        matches!(result, Err(MlsError::Leaf(LeafError::Untrusted(_)))),
         "{result:?}"
     );
     // Nor twice the same device.
@@ -3632,7 +3636,7 @@ fn a_device_with_an_unpinned_identity_is_never_added() {
     let device = &dm.devices[0];
     let result = dm.groups[0].add(&device.provider, &device.signer(), &[claimed], &pins);
     assert!(
-        matches!(result, Err(MlsError::Leaf(LeafError::DuplicateDevice))),
+        matches!(result, Err(MlsError::Leaf(LeafError::DuplicateDevice(_)))),
         "{result:?}"
     );
     assert!(dm.groups[0].inner_mut().pending_commit().is_none());
@@ -3659,7 +3663,7 @@ fn a_commit_adding_a_device_with_an_unpinned_identity_is_not_merged() {
     assert!(
         matches!(
             result,
-            Err(MlsError::Alarm(Alarm::Leaf(LeafError::Untrusted)))
+            Err(MlsError::Alarm(Alarm::Leaf(LeafError::Untrusted(_))))
         ),
         "{result:?}"
     );
@@ -3691,7 +3695,7 @@ fn a_claimed_key_package_must_be_the_announced_device_of_a_pinned_user() {
     // A user this device does not know.
     assert_eq!(
         key_package::validate_claimed(&package, bob3.leaf(), &Pins::of(&[&dm.alice])).unwrap_err(),
-        KeyPackageError::Leaf(LeafError::NotParticipant)
+        KeyPackageError::Leaf(LeafError::NotParticipant(bob3.user_id))
     );
 }
 
@@ -3727,7 +3731,7 @@ fn creating_a_group_writes_nothing_when_a_device_is_refused() {
     let unpinned = impostor.claimed(&Pins::of(&[&impostor_account]));
     let result = create(&[bob1.claimed(&pins), unpinned], &expected());
     assert!(
-        matches!(result, Err(MlsError::Leaf(LeafError::Untrusted))),
+        matches!(result, Err(MlsError::Leaf(LeafError::Untrusted(_)))),
         "{result:?}"
     );
     assert!(storage_is_empty(&creator));
@@ -3735,7 +3739,7 @@ fn creating_a_group_writes_nothing_when_a_device_is_refused() {
     // The same device twice.
     let result = create(&[bob1.claimed(&pins), bob1.claimed(&pins)], &expected());
     assert!(
-        matches!(result, Err(MlsError::Leaf(LeafError::DuplicateDevice))),
+        matches!(result, Err(MlsError::Leaf(LeafError::DuplicateDevice(_)))),
         "{result:?}"
     );
     assert!(storage_is_empty(&creator));
@@ -3754,7 +3758,7 @@ fn creating_a_group_writes_nothing_when_a_device_is_refused() {
         &pins_with_carol,
     );
     assert!(
-        matches!(result, Err(MlsError::Leaf(LeafError::NotParticipant))),
+        matches!(result, Err(MlsError::Leaf(LeafError::NotParticipant(_)))),
         "{result:?}"
     );
     assert!(storage_is_empty(&creator));
@@ -3766,7 +3770,7 @@ fn creating_a_group_writes_nothing_when_a_device_is_refused() {
     };
     let result = create(&[bob1.claimed(&pins)], &between_bob_and_carol);
     assert!(
-        matches!(result, Err(MlsError::Leaf(LeafError::NotParticipant))),
+        matches!(result, Err(MlsError::Leaf(LeafError::NotParticipant(_)))),
         "{result:?}"
     );
     assert!(storage_is_empty(&creator));
@@ -3978,7 +3982,7 @@ fn a_welcome_is_accepted_only_for_the_expected_group() {
     assert!(
         matches!(
             result,
-            Err(MlsError::Alarm(Alarm::Leaf(LeafError::NotParticipant)))
+            Err(MlsError::Alarm(Alarm::Leaf(LeafError::NotParticipant(_))))
         ),
         "{result:?}"
     );
@@ -3993,7 +3997,7 @@ fn a_welcome_is_accepted_only_for_the_expected_group() {
     assert!(
         matches!(
             result,
-            Err(MlsError::Alarm(Alarm::Leaf(LeafError::NotParticipant)))
+            Err(MlsError::Alarm(Alarm::Leaf(LeafError::NotParticipant(_))))
         ),
         "{result:?}"
     );

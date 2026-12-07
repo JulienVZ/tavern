@@ -117,13 +117,13 @@ pub struct ExpectedGroup<'a> {
 
 impl ExpectedGroup<'_> {
     pub(crate) fn check_members(&self, members: &[VerifiedLeaf]) -> Result<(), LeafError> {
-        if members
+        match members
             .iter()
-            .any(|leaf| !self.participants.contains(&leaf.user_id))
+            .find(|leaf| !self.participants.contains(&leaf.user_id))
         {
-            return Err(LeafError::NotParticipant);
+            Some(outsider) => Err(LeafError::NotParticipant(outsider.user_id)),
+            None => Ok(()),
         }
-        Ok(())
     }
 }
 
@@ -286,7 +286,7 @@ fn check_key_packages(
         let leaf = claimed.key_package().leaf_node();
         let device = verify_leaf(leaf.credential(), leaf.signature_key().as_slice(), roster)?;
         if !devices.insert(device) {
-            return Err(LeafError::DuplicateDevice.into());
+            return Err(LeafError::DuplicateDevice(device.user_id).into());
         }
         verified.push(device);
     }

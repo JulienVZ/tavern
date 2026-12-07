@@ -3,7 +3,8 @@
   import { onMount } from "svelte";
 
   import { onGatewayEvent } from "./lib/api";
-  import { handleGatewayEvent, session } from "./lib/session.svelte";
+  import { errorMessage } from "./lib/i18n";
+  import { handleGatewayEvent, session, startUp } from "./lib/session.svelte";
   import Auth from "./screens/Auth.svelte";
   import Home from "./screens/Home.svelte";
   import Instance from "./screens/Instance.svelte";
@@ -11,6 +12,7 @@
   import Totp from "./screens/Totp.svelte";
 
   onMount(() => {
+    void startUp();
     const subscription = onGatewayEvent(handleGatewayEvent);
     return () => {
       void subscription.then((unlisten) => unlisten());
@@ -18,7 +20,13 @@
   });
 </script>
 
-{#if session.screen === "instance"}
+{#if session.screen === "starting"}
+  <main aria-busy="true"></main>
+{:else if session.screen === "locked"}
+  <main>
+    <p role="alert">{errorMessage(session.startupError ?? { code: "internal" })}</p>
+  </main>
+{:else if session.screen === "instance"}
   <Instance />
 {:else if session.screen === "auth"}
   <Auth />

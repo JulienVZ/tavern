@@ -11,10 +11,12 @@ use crate::local::sync::{AlarmCause, BrokenCause, CommitKind, Conversation, Repo
 const ALARM: Trigger = Trigger::Alarm {
     cause: AlarmCause::UnknownProposal,
     device: Some(Uuid::from_u128(7)),
+    user: Some(Uuid::from_u128(8)),
 };
 const RECORD: Action = Action::RecordAlarm {
     cause: AlarmCause::UnknownProposal,
     device: Some(Uuid::from_u128(7)),
+    user: Some(Uuid::from_u128(8)),
 };
 
 const NOW_MS: u64 = 1_794_000_000_000;

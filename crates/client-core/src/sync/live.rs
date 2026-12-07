@@ -15,7 +15,7 @@ use tavern_protocol::rest;
 use tokio::sync::OnceCell;
 use uuid::Uuid;
 
-use super::{Engine, Instance, Keys};
+use super::{Engine, Instance, Keys, TrustedKeys};
 use crate::account::{Client, now_ms};
 use crate::error::ClientError;
 use crate::gateway::{Gateway, RequestError};
@@ -26,14 +26,21 @@ pub(crate) struct Live {
     client: Client,
     gateway: Gateway,
     external_sender: OnceCell<[u8; PUBLIC_KEY_LEN]>,
+    /// Set when a Welcome was dropped since the connection began.
+    welcomes_dropped: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Live {
-    pub(crate) fn new(client: Client, gateway: Gateway) -> Self {
+    pub(crate) fn new(
+        client: Client,
+        gateway: Gateway,
+        welcomes_dropped: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
         Self {
             client,
             gateway,
             external_sender: OnceCell::new(),
+            welcomes_dropped,
         }
     }
 }
@@ -51,12 +58,17 @@ impl Instance for Live {
         Ok(self.client.conversations().await?.conversations)
     }
 
-    async fn identity_keys(&self, users: Vec<Uuid>) -> Result<Keys, ClientError> {
+    async fn identity_keys(&self, users: Vec<Uuid>) -> Result<TrustedKeys, ClientError> {
         trusted_identity_keys(&self.client, &users).await
     }
 
-    fn replay(&self) {
-        self.gateway.reconnect();
+    fn replay(&self) -> bool {
+        self.gateway.reconnect()
+    }
+
+    fn welcomes_dropped(&self) -> bool {
+        self.welcomes_dropped
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     async fn claim_key_packages(
@@ -66,7 +78,10 @@ impl Instance for Live {
     ) -> Result<Vec<ClaimedKeyPackage>, ClientError> {
         // Each package is checked under the identity key this device trusts
         // for its user, for the device the instance named, its lifetime
-        // valid and not too long (`key_package::validate_claimed`).
+        // valid and not too long (`key_package::validate_claimed`), each on
+        // its own: one that is merely invalid is left out (its device joins
+        // later by external commit), one whose identity does not verify
+        // fails the claim (an alarm).
         self.client.claim_key_packages(user, &roster).await
     }
 
@@ -93,72 +108,56 @@ impl Instance for Live {
     }
 }
 
-/// The identity keys this device trusts for `users` (ADR 0019, section 10):
-/// those pinned in its store; a user not pinned yet is pinned on first use,
-/// a friend from the friend list, this account from the instance. A key the
-/// instance serves later never replaces a pinned one: every leaf of that
-/// user is then checked against the pinned key (the warning of a changed
-/// key is task 11's).
+/// The identity keys this device trusts for `users` (ADR 0019, section 10),
+/// those pinned in its store. What the instance serves is read each time
+/// (this account's own key from `me`, the friends' from the friend list): a
+/// user not pinned yet is pinned on first use, and a pinned key the
+/// instance now serves differently is never replaced but reported
+/// (`changed`), an alarm (review of 10b, important 1). A user neither
+/// pinned nor served (no longer a friend) has no key: unavailable, never an
+/// alarm (minor 3).
 pub(crate) async fn trusted_identity_keys(
     client: &Client,
     users: &[Uuid],
-) -> Result<Keys, ClientError> {
+) -> Result<TrustedKeys, ClientError> {
     let store = client.local_store();
-    let wanted = users.to_vec();
-    let pinned = store
-        .transaction(move |transaction| kept::pinned_identity_keys(transaction, &wanted))
-        .await?;
-    let missing: Vec<Uuid> = users
-        .iter()
-        .filter(|user| !pinned.iter().any(|(pinned, _)| pinned == *user))
-        .copied()
-        .collect();
-    let mut keys = pinned;
-    if !missing.is_empty() {
-        let mut served: Vec<(Uuid, Vec<u8>)> = Vec::new();
-        if missing.contains(&client.user_id()) {
-            served.push((client.user_id(), client.me().await?.identity_key.0));
-        }
-        if missing.iter().any(|user| *user != client.user_id()) {
-            for friend in client.friends().await?.friends {
-                if missing.contains(&friend.user_id) {
-                    served.push((friend.user_id, friend.identity_key.0));
-                }
+    let mut served: Vec<(Uuid, Vec<u8>)> = Vec::new();
+    if users.contains(&client.user_id()) {
+        served.push((client.user_id(), client.me().await?.identity_key.0));
+    }
+    if users.iter().any(|user| *user != client.user_id()) {
+        for friend in client.friends().await?.friends {
+            if users.contains(&friend.user_id) {
+                served.push((friend.user_id, friend.identity_key.0));
             }
         }
-        let now = now_ms();
-        let to_pin = served.clone();
-        let changed = store
-            .transaction(move |transaction| {
-                let mut changed = Vec::new();
-                for (user, key) in &to_pin {
-                    if !kept::pin_identity_key(transaction, *user, key, now)? {
-                        changed.push(*user);
-                    }
-                }
-                Ok::<_, crate::local::LocalStoreError>(changed)
-            })
-            .await?;
-        if !changed.is_empty() {
-            tracing::warn!(
-                users = changed.len(),
-                "the instance serves another identity key than the one pinned"
-            );
-        }
-        let wanted = missing.clone();
-        keys.extend(
-            store
-                .transaction(move |transaction| kept::pinned_identity_keys(transaction, &wanted))
-                .await?,
-        );
     }
-    Ok(Keys(
-        keys.into_iter()
-            .filter_map(|(user, key)| {
-                Some((*user.as_bytes(), IdentityPublicKey::from_bytes(&key).ok()?))
-            })
-            .collect(),
-    ))
+    let (now, wanted) = (now_ms(), users.to_vec());
+    let (pinned, changed) = store
+        .transaction(move |transaction| {
+            let mut changed = Vec::new();
+            for (user, key) in &served {
+                if !kept::pin_identity_key(transaction, *user, key, now)? {
+                    changed.push(*user);
+                }
+            }
+            Ok::<_, crate::local::LocalStoreError>((
+                kept::pinned_identity_keys(transaction, &wanted)?,
+                changed,
+            ))
+        })
+        .await?;
+    Ok(TrustedKeys {
+        keys: Keys(
+            pinned
+                .into_iter()
+                .filter_map(|(user, key)| {
+                    Some((*user.as_bytes(), IdentityPublicKey::from_bytes(&key).ok()?))
+                })
+                .collect(),
+        ),
+        changed,
+    })
 }
 
 /// Messaging on this device: the sync engine, which owns the gateway
@@ -234,6 +233,9 @@ pub struct ConversationView {
     /// Its steps fail on this device again and again (they are still
     /// tried).
     pub stalled: bool,
+    /// A participant has no identity key this device trusts (no longer a
+    /// friend, never pinned): it waits, read only; never an alarm.
+    pub keys_unavailable: bool,
     /// Its messages not yet in the sequence, in order.
     pub outgoing: Vec<OutgoingView>,
 }
@@ -349,6 +351,7 @@ impl SyncEngine {
             instance_too_old: self.engine.instance_too_old(),
             creation_failed: kept.creation_failed(),
             stalled: self.engine.stalled(conversation),
+            keys_unavailable: self.engine.keys_unavailable(conversation),
             outgoing: outbox
                 .into_iter()
                 .map(|entry| OutgoingView {
@@ -363,6 +366,12 @@ impl SyncEngine {
                 })
                 .collect(),
         }))
+    }
+
+    /// Whether a participant of `conversation` has no identity key this
+    /// device trusts (no longer a friend, never pinned): it waits.
+    pub fn keys_unavailable(&self, conversation: Uuid) -> bool {
+        self.engine.keys_unavailable(conversation)
     }
 
     /// Whether the steps of `conversation` fail on this device again and
@@ -422,6 +431,12 @@ impl SyncEngine {
     #[cfg(feature = "test-faults")]
     pub fn commits_sent(&self) -> Vec<super::CommitSent> {
         self.engine.commits_sent()
+    }
+
+    /// Tests only: each send of a message so far, with its outcome.
+    #[cfg(feature = "test-faults")]
+    pub fn messages_sent(&self) -> Vec<super::MessageSent> {
+        self.engine.messages_sent()
     }
 
     /// Tests only: the next external commit is kept with a byte changed, so

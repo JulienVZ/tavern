@@ -726,3 +726,33 @@ async fn a_gap_is_written_around_the_rows_kept() {
         ]
     );
 }
+
+/// Review of 10b, important 2: a message's original acknowledgement whose
+/// number lies inside a gap (a resync covered it) cuts the gap around it,
+/// at its start as in its middle, and never fails.
+#[tokio::test]
+async fn an_acknowledgement_inside_a_gap_cuts_it() {
+    let (_dir, store) = store();
+    let id = conversation_id(1);
+    let rows = with(&store, move |tx| {
+        put_conversation(tx, &Conversation::new(id, State::Joined, NOW_MS), NOW_MS)?;
+        store_gap(tx, id, 5, 9, NOW_MS)?;
+        let first = queue_message(tx, id, Uuid::new_v4(), b"first", NOW_MS)?;
+        let middle = queue_message(tx, id, Uuid::new_v4(), b"middle", NOW_MS)?;
+        deliver_outbox(tx, first, 5, Uuid::from_u128(9), NOW_MS)?;
+        deliver_outbox(tx, middle, 7, Uuid::from_u128(9), NOW_MS)?;
+        messages(tx, id, None, 100)
+    })
+    .await
+    .unwrap();
+    let kinds: Vec<(u64, MessageKind)> = rows.into_iter().map(|row| (row.seq, row.kind)).collect();
+    assert_eq!(
+        kinds,
+        [
+            (5, MessageKind::Text(b"first".to_vec())),
+            (6, MessageKind::Gap { until: 6 }),
+            (7, MessageKind::Text(b"middle".to_vec())),
+            (8, MessageKind::Gap { until: 9 }),
+        ]
+    );
+}

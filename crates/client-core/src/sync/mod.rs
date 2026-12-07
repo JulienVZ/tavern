@@ -85,8 +85,8 @@ impl From<Failure> for ClientError {
 pub(crate) enum MlsOutcome {
     /// This device's own trouble (OpenMLS's storage, a bug): tried again.
     Local(Failure),
-    /// The alarm of section 11.
-    Alarm(AlarmCause),
+    /// The alarm of section 11, and the user it is about when known.
+    Alarm(AlarmCause, Option<Uuid>),
     /// This device's state is not the group's.
     OutOfSync,
     /// A leaf of the group outlived its KeyPackage.
@@ -102,12 +102,21 @@ pub(crate) enum MlsOutcome {
 pub(crate) fn classify(error: MlsError) -> MlsOutcome {
     match error {
         MlsError::Library(_) | MlsError::GroupExists => MlsOutcome::Local(Failure::Mls(error)),
-        MlsError::Alarm(alarm) => MlsOutcome::Alarm(match alarm {
-            Alarm::Leaf(_) => AlarmCause::Leaf,
-            Alarm::Policy(_) => AlarmCause::Policy,
-            Alarm::UnknownProposal => AlarmCause::UnknownProposal,
-            Alarm::InvalidCommit(_) => AlarmCause::InvalidCommit,
-        }),
+        MlsError::Alarm(alarm) => {
+            let user = match &alarm {
+                Alarm::Leaf(leaf) => leaf.user().map(Uuid::from_bytes),
+                Alarm::Policy(_) | Alarm::UnknownProposal | Alarm::InvalidCommit(_) => None,
+            };
+            MlsOutcome::Alarm(
+                match alarm {
+                    Alarm::Leaf(_) => AlarmCause::Leaf,
+                    Alarm::Policy(_) => AlarmCause::Policy,
+                    Alarm::UnknownProposal => AlarmCause::UnknownProposal,
+                    Alarm::InvalidCommit(_) => AlarmCause::InvalidCommit,
+                },
+                user,
+            )
+        }
         MlsError::OutOfSync(_) => MlsOutcome::OutOfSync,
         MlsError::Expired => MlsOutcome::Expired,
         MlsError::Leaf(_)
@@ -167,14 +176,21 @@ pub(crate) trait Instance: Send + Sync + 'static {
     fn conversations(
         &self,
     ) -> impl Future<Output = Result<Vec<rest::Conversation>, ClientError>> + Send;
-    /// The identity keys of `users`, as this device trusts them.
+    /// The identity keys of `users`, as this device trusts them, and those
+    /// of them whose key the instance now serves differently from the one
+    /// pinned (ADR 0019, section 10).
     fn identity_keys(
         &self,
         users: Vec<Uuid>,
-    ) -> impl Future<Output = Result<Keys, ClientError>> + Send;
+    ) -> impl Future<Output = Result<TrustedKeys, ClientError>> + Send;
     /// Closes the connection, so that the next `Ready` gives again what the
-    /// application could not take in time.
-    fn replay(&self);
+    /// application could not take in time. Returns whether the request was
+    /// taken (the gateway's queue of commands may be full).
+    fn replay(&self) -> bool;
+    /// Whether a Welcome was dropped since the connection began (the
+    /// gateway's or the engine's queue full): known at once, before the
+    /// signal [`GatewayEvent::WelcomesMissed`] that may wait for room.
+    fn welcomes_dropped(&self) -> bool;
     /// Claims a KeyPackage of each active device of `user` (this device
     /// excepted), each checked against the identity keys of `roster`.
     fn claim_key_packages(
@@ -197,6 +213,16 @@ pub(crate) struct Signing {
     pub(crate) key: DeviceKey,
     /// The device's certificate, under its account's identity key.
     pub(crate) certificate: Vec<u8>,
+}
+
+/// What [`Instance::identity_keys`] gives.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct TrustedKeys {
+    /// The keys this device trusts, of the users it has one for.
+    pub(crate) keys: Keys,
+    /// The users whose key the instance serves differently from the one
+    /// pinned: never replaced, an alarm.
+    pub(crate) changed: Vec<Uuid>,
 }
 
 /// The identity keys a conversation's devices are checked against.
@@ -270,6 +296,19 @@ struct Faults {
     /// Each send of a pending commit: its kind, the SHA-256 of its bytes,
     /// and its outcome.
     commits: Mutex<Vec<CommitSent>>,
+    /// Each send of a message of the outbox.
+    messages: Mutex<Vec<MessageSent>>,
+}
+
+/// A send of a message of the outbox, as a test sees it (`test-faults`).
+#[cfg(feature = "test-faults")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MessageSent {
+    pub client_message_id: Uuid,
+    /// SHA-256 of the ciphertext sent.
+    pub ciphertext_hash: [u8; 32],
+    /// `accepted <seq>`, `not_sent`, `unknown`, or the refusal's code.
+    pub outcome: String,
 }
 
 /// A send of a pending commit, as a test sees it (`test-faults`).
@@ -399,6 +438,9 @@ enum Retry {
     Send,
     /// A reading of the sequence.
     Read,
+    /// A reading of the sequence with a trigger at its end: its own wait,
+    /// never lost behind a plain reading's (final review of 10b, minor 1).
+    ReadThen,
     /// `ReportUnjoinable`.
     Report,
 }
@@ -426,6 +468,9 @@ struct Shared<I: Instance> {
     members: Mutex<HashMap<Uuid, Members>>,
     /// Each conversation as the last list showed it.
     listed: Mutex<HashMap<Uuid, Listed>>,
+    /// Conversations reserved before the first connection: their creation
+    /// starts once the instance's minor is known.
+    reserved_early: Mutex<HashSet<Uuid>>,
     /// For a conversation whose claim of KeyPackages the limits per pair
     /// refused: no claim before this time (ms), whatever asks for one.
     claims_after: Mutex<HashMap<Uuid, u64>>,
@@ -435,12 +480,17 @@ struct Shared<I: Instance> {
     barriers: AtomicU64,
     /// Barriers answered, to the reader of events.
     tokens: mpsc::UnboundedSender<Token>,
+    /// The replay was asked for during this connection: at most once.
+    welcomes_replay_asked: std::sync::atomic::AtomicBool,
     /// For each conversation that entered `AwaitingWelcome` while the
     /// engine runs, the number of the last barrier sent then: only a later
     /// one concludes (review of v2, e).
     awaiting: Mutex<HashMap<Uuid, u64>>,
     /// The conversations whose step fails locally, again and again.
     stalled: Mutex<HashSet<Uuid>>,
+    /// The conversations with a participant whose identity key this device
+    /// has no trust for: they wait.
+    keys_unavailable: Mutex<HashSet<Uuid>>,
     /// What waits for the application, and its relay's wake-up.
     outgoing: Mutex<Outgoing>,
     outgoing_ready: tokio::sync::Notify,
@@ -492,11 +542,14 @@ impl<I: Instance> Engine<I> {
             members: Mutex::new(HashMap::new()),
             listed: Mutex::new(HashMap::new()),
             claims_after: Mutex::new(HashMap::new()),
+            reserved_early: Mutex::new(HashSet::new()),
             keys: Mutex::new(Keys::default()),
             barriers: AtomicU64::new(0),
             tokens,
+            welcomes_replay_asked: std::sync::atomic::AtomicBool::new(false),
             awaiting: Mutex::new(HashMap::new()),
             stalled: Mutex::new(HashSet::new()),
+            keys_unavailable: Mutex::new(HashSet::new()),
             outgoing: Mutex::new(Outgoing::default()),
             outgoing_ready: tokio::sync::Notify::new(),
             acks: tokio::sync::Notify::new(),
@@ -513,6 +566,7 @@ impl<I: Instance> Engine<I> {
                 stop: Arc::clone(&stop),
                 corrupt_external: std::sync::atomic::AtomicBool::new(false),
                 commits: Mutex::new(Vec::new()),
+                messages: Mutex::new(Vec::new()),
             },
         });
         spawn(
@@ -568,6 +622,12 @@ impl<I: Instance> Engine<I> {
         lock(&self.shared.faults.commits).clone()
     }
 
+    /// Tests: each send of a message so far.
+    #[cfg(feature = "test-faults")]
+    pub(crate) fn messages_sent(&self) -> Vec<MessageSent> {
+        lock(&self.shared.faults.messages).clone()
+    }
+
     /// Tests: the next external commit is kept with a byte changed.
     #[cfg(feature = "test-faults")]
     pub(crate) fn corrupt_next_external_commit(&self) {
@@ -581,6 +641,12 @@ impl<I: Instance> Engine<I> {
     /// (they are still tried).
     pub(crate) fn stalled(&self, conversation: Uuid) -> bool {
         lock(&self.shared.stalled).contains(&conversation)
+    }
+
+    /// Whether a participant of `conversation` has no identity key this
+    /// device trusts: the conversation waits, read only.
+    pub(crate) fn keys_unavailable(&self, conversation: Uuid) -> bool {
+        lock(&self.shared.keys_unavailable).contains(&conversation)
     }
 
     /// The user asks to try again the creation of `conversation`, which
@@ -597,6 +663,16 @@ impl<I: Instance> Engine<I> {
             conversation,
             Members(members.iter().map(|user| *user.as_bytes()).collect()),
         );
+        // Before the first connection the instance's minor is unknown: the
+        // reservation waits for it, never lost (a creation refused under
+        // minor 9 only once the minor is known).
+        if self.shared.minor() == 0 {
+            lock(&self.shared.reserved_early).insert(conversation);
+            if self.shared.minor() == 0 {
+                return;
+            }
+            lock(&self.shared.reserved_early).remove(&conversation);
+        }
         self.shared
             .send(conversation, Input::Trigger(Trigger::Reserved));
     }
@@ -800,13 +876,17 @@ fn transition(
                 }
             }
             Action::RecordResync => kept::record_resync(transaction, id, now_ms)?,
-            Action::RecordAlarm { cause, device } => kept::record_alarm(
+            Action::RecordAlarm {
+                cause,
+                device,
+                user,
+            } => kept::record_alarm(
                 transaction,
                 id,
                 &AlarmRecord {
                     cause,
                     device,
-                    user: None,
+                    user,
                     at_ms: now_ms,
                     lifted: false,
                 },
@@ -972,7 +1052,7 @@ impl<I: Instance> Shared<I> {
 
     /// The identity keys of `members`, read once; `None` if they cannot
     /// be read now.
-    async fn roster(&self, members: &Members) -> Option<Keys> {
+    async fn roster(self: &Arc<Self>, id: Uuid, members: &Members) -> Option<Keys> {
         let missing: Vec<Uuid> = {
             let keys = lock(&self.keys);
             members
@@ -984,21 +1064,54 @@ impl<I: Instance> Shared<I> {
         };
         if !missing.is_empty() {
             match self.instance.identity_keys(missing).await {
-                Ok(found) => lock(&self.keys).0.extend(found.0),
+                Ok(found) => {
+                    lock(&self.keys).0.extend(found.keys.0);
+                    // A key changed (review of 10b, important 1): an alarm
+                    // in every conversation of that user, the pinned key
+                    // kept.
+                    for user in found.changed {
+                        tracing::warn!("an identity key changed: alarm");
+                        for conversation in self.conversations_of(user) {
+                            self.send(
+                                conversation,
+                                Input::Trigger(Trigger::Alarm {
+                                    cause: AlarmCause::Leaf,
+                                    device: None,
+                                    user: Some(user),
+                                }),
+                            );
+                        }
+                    }
+                }
                 Err(error) => {
                     tracing::warn!(%error, "cannot read the identity keys");
                     return None;
                 }
             }
         }
-        let keys = lock(&self.keys);
-        Some(Keys(
-            members
-                .0
-                .iter()
-                .filter_map(|user| keys.0.get(user).map(|key| (*user, *key)))
-                .collect(),
-        ))
+        let keys = {
+            let keys = lock(&self.keys);
+            Keys(
+                members
+                    .0
+                    .iter()
+                    .filter_map(|user| keys.0.get(user).map(|key| (*user, *key)))
+                    .collect(),
+            )
+        };
+        // A participant without a key this device trusts (never pinned, no
+        // longer a friend): the key is unavailable, and the conversation
+        // waits; never an alarm (review of 10b, minor 3).
+        let unavailable = keys.0.len() < members.0.len();
+        let changed = if unavailable {
+            lock(&self.keys_unavailable).insert(id)
+        } else {
+            lock(&self.keys_unavailable).remove(&id)
+        };
+        if changed {
+            self.tell(SyncEvent::Conversation(id));
+        }
+        (!unavailable).then_some(keys)
     }
 
     /// Hands `event` to the application without waiting for it: a
@@ -1032,7 +1145,11 @@ impl<I: Instance> Shared<I> {
         drop(outgoing);
         if replay {
             tracing::warn!("the application is behind: the connection is replayed");
-            self.instance.replay();
+            if !self.instance.replay() {
+                // Not taken: asked again at the next overflow (final review
+                // of 10b, minor 5).
+                lock(&self.outgoing).replay_asked = false;
+            }
         }
         self.outgoing_ready.notify_one();
     }
@@ -1167,6 +1284,13 @@ async fn read_events<I: Instance>(
                 if !batch.is_empty() && !handle_events(&shared, &mut batch).await {
                     return;
                 }
+                // Welcomes missing: whether one is still to come is unknown
+                // until the replay gives them again; that connection's pass
+                // sends its own barriers.
+                if shared.instance.welcomes_dropped() {
+                    tracing::debug!("a barrier left unconcluded: Welcomes missing");
+                    continue;
+                }
                 conclude(&shared, token);
             }
         }
@@ -1273,12 +1397,24 @@ async fn handle_events<I: Instance>(
                 ..
             } => {
                 shared.minor.store(protocol_minor, Ordering::Release);
+                let early: Vec<Uuid> = lock(&shared.reserved_early).drain().collect();
+                for conversation in early {
+                    shared.send(conversation, Input::Trigger(Trigger::Reserved));
+                }
                 shared
                     .retention
                     .store(message_retention_days, Ordering::Release);
+                // The identity keys are compared again with what the
+                // instance serves, once per connection.
+                lock(&shared.keys).0.clear();
+                shared.welcomes_replay_asked.store(false, Ordering::Release);
                 let pass = Arc::clone(shared);
                 spawn(shared, async move { full_pass(pass).await });
                 shared.tell(SyncEvent::Gateway(event));
+            }
+            GatewayEvent::WelcomesMissed => {
+                tracing::warn!("Welcomes dropped: replayed once those kept are acknowledged");
+                shared.acks.notify_one();
             }
             GatewayEvent::EventsMissed => {
                 let actors: Vec<_> = lock(&shared.actors).keys().copied().collect();
@@ -1310,8 +1446,14 @@ async fn handle_events<I: Instance>(
                 added: true,
                 ..
             } => {
+                // A friend again: a key unavailable may be trusted now.
+                lock(&shared.keys).0.remove(user_id.as_bytes());
                 for conversation in shared.conversations_of(user_id) {
                     shared.send(conversation, Input::Trigger(Trigger::CircumstancesChanged));
+                    if lock(&shared.keys_unavailable).contains(&conversation) {
+                        shared.send(conversation, Input::Read);
+                        shared.send(conversation, Input::Flush);
+                    }
                 }
                 shared.tell(SyncEvent::Gateway(event));
             }
@@ -1540,7 +1682,7 @@ async fn handle<I: Instance>(
             Reading::End => apply(shared, id, *trigger).await,
             Reading::Stopped => Ok(()),
             Reading::Short => {
-                shared.retry(id, Retry::Read, Input::ReadThen(*trigger));
+                shared.retry(id, Retry::ReadThen, Input::ReadThen(*trigger));
                 Ok(())
             }
         },
@@ -1621,6 +1763,7 @@ async fn catch_up<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid) -> Result<Read
         let batch = match shared.request(Priority::Read, request).await {
             Ok(ServerPayload::MessageBatch(batch)) => {
                 shared.answered(id, Retry::Read);
+                shared.answered(id, Retry::ReadThen);
                 batch
             }
             // Never a member of the conversation's group, or read up to its
@@ -1630,6 +1773,7 @@ async fn catch_up<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid) -> Result<Read
                 ..
             }) => {
                 shared.answered(id, Retry::Read);
+                shared.answered(id, Retry::ReadThen);
                 apply(shared, id, Trigger::RemovalReached).await?;
                 return Ok(Reading::Stopped);
             }
@@ -1638,6 +1782,7 @@ async fn catch_up<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid) -> Result<Read
                 ..
             }) => {
                 shared.answered(id, Retry::Read);
+                shared.answered(id, Retry::ReadThen);
                 apply(shared, id, Trigger::Recreate).await?;
                 return Ok(Reading::Stopped);
             }
@@ -1668,7 +1813,7 @@ async fn read_messages<I: Instance>(
 ) -> Result<(), Failure> {
     let id = current.id;
     let members = lock(&shared.members).get(&id).cloned().unwrap_or_default();
-    let Some(roster) = shared.roster(&members).await else {
+    let Some(roster) = shared.roster(id, &members).await else {
         // The keys could not be read (offline): the next pass reads again.
         return Ok(());
     };
@@ -1935,7 +2080,7 @@ async fn create<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid) -> Result<(), Fa
     {
         return Ok(());
     }
-    let Some(roster) = shared.roster(&members).await else {
+    let Some(roster) = shared.roster(id, &members).await else {
         return Ok(());
     };
     let mut claimed = Vec::new();
@@ -1958,6 +2103,21 @@ async fn create<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid) -> Result<(), Fa
                 lock(&shared.claims_after).insert(id, after);
                 later(shared, id, Input::Create, wait);
                 return Ok(());
+            }
+            // A package whose identity does not verify under the key this
+            // device trusts (review of 10b, important 1): an alarm, and no
+            // more claim for this conversation.
+            Err(ClientError::UntrustedKeyMaterial) => {
+                return apply(
+                    shared,
+                    id,
+                    Trigger::Alarm {
+                        cause: AlarmCause::Leaf,
+                        device: None,
+                        user: Some(Uuid::from_bytes(*user)),
+                    },
+                )
+                .await;
             }
             Err(error) => {
                 tracing::warn!(%error, "cannot claim the KeyPackages of a creation");
@@ -2066,7 +2226,7 @@ enum Built {
 /// kept.
 async fn build<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid) -> Result<bool, Failure> {
     let members = lock(&shared.members).get(&id).cloned().unwrap_or_default();
-    let Some(roster) = shared.roster(&members).await else {
+    let Some(roster) = shared.roster(id, &members).await else {
         return Ok(false);
     };
     let (now_ms, minor) = ((shared.now)(), shared.minor());
@@ -2120,9 +2280,10 @@ async fn build<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid) -> Result<bool, F
                 Ok(Built::Trigger(trigger)) => trigger,
                 Err(error) => match classify(error) {
                     MlsOutcome::Local(failure) => return Err(failure),
-                    MlsOutcome::Alarm(cause) => Trigger::Alarm {
+                    MlsOutcome::Alarm(cause, user) => Trigger::Alarm {
                         cause,
                         device: None,
+                        user,
                     },
                     _ => Trigger::OutOfSync,
                 },
@@ -2412,9 +2573,10 @@ async fn send_outbox<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid) -> Result<(
                     Ok(None) => Trigger::NoState,
                     Err(error) => match classify(error) {
                         MlsOutcome::Local(failure) => return Err(failure),
-                        MlsOutcome::Alarm(cause) => Trigger::Alarm {
+                        MlsOutcome::Alarm(cause, user) => Trigger::Alarm {
                             cause,
                             device: None,
+                            user,
                         },
                         _ => Trigger::OutOfSync,
                     },
@@ -2449,6 +2611,8 @@ async fn send_outbox<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid) -> Result<(
         let Some((ciphertext, _, _)) = entry.ciphertext.clone() else {
             return Ok(());
         };
+        #[cfg(feature = "test-faults")]
+        let ciphertext_hash = tavern_crypto::token::hash(&ciphertext);
         let answer = shared
             .request(
                 Priority::Write,
@@ -2459,6 +2623,17 @@ async fn send_outbox<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid) -> Result<(
                 }),
             )
             .await;
+        #[cfg(feature = "test-faults")]
+        lock(&shared.faults.messages).push(MessageSent {
+            client_message_id: entry.client_message_id,
+            ciphertext_hash,
+            outcome: match &answer {
+                Ok(ServerPayload::SendMessageAck(ack)) => format!("accepted {}", ack.seq),
+                Err(RequestError::Refused { code, .. }) => format!("{code:?}"),
+                Err(RequestError::NotSent) => "not_sent".to_owned(),
+                Ok(_) | Err(_) => "unknown".to_owned(),
+            },
+        });
         if !sent(shared, id, entry, answer, now_ms).await? {
             return Ok(());
         }
@@ -2513,11 +2688,15 @@ async fn sent<I: Instance>(
                 shared.tell(SyncEvent::Conversation(id));
                 Ok(true)
             }
-            // Of state: paused, nothing counted.
+            // Of state: nothing counted. The sequence read at once, so that
+            // the message is encrypted again for the new epoch before any
+            // other try sends the old ciphertext again.
             E::StaleEpoch => {
-                shared.send(id, Input::Read);
-                shared.send(id, Input::Flush);
-                Ok(false)
+                if catch_up(shared, id).await? == Reading::Short {
+                    shared.retry(id, Retry::Read, Input::Read);
+                    return Ok(false);
+                }
+                Ok(true)
             }
             E::RemovalPending => {
                 shared.send(id, Input::Read);
@@ -2615,8 +2794,14 @@ impl From<Failure> for JoinFailure {
 /// its `joined_seq`), rolled back whole on any failure; (d) the group
 /// joined must be the one read first.
 async fn join_by_welcome<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid) -> Result<(), Failure> {
+    // An instance too old: its Welcomes have no `joined_seq`. They wait in
+    // the inbox for it to be updated, never joined in a degraded mode
+    // (final review of 10b, minor 2).
+    if shared.minor() < 9 {
+        return Ok(());
+    }
     let members = lock(&shared.members).get(&id).cloned().unwrap_or_default();
-    let Some(roster) = shared.roster(&members).await else {
+    let Some(roster) = shared.roster(id, &members).await else {
         return Ok(());
     };
     let Some(sender) = shared.external_sender().await else {
@@ -2778,9 +2963,10 @@ async fn join_by_welcome<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid) -> Resu
             Err(JoinFailure::Refused(error)) => {
                 let trigger = match classify(error) {
                     MlsOutcome::Local(failure) => return Err(failure),
-                    MlsOutcome::Alarm(cause) => Trigger::Alarm {
+                    MlsOutcome::Alarm(cause, user) => Trigger::Alarm {
                         cause,
                         device: None,
+                        user,
                     },
                     _ => Trigger::WelcomeFailed,
                 };
@@ -2862,7 +3048,7 @@ async fn external_commit<I: Instance>(
         }
     };
     let members = lock(&shared.members).get(&id).cloned().unwrap_or_default();
-    let Some(roster) = shared.roster(&members).await else {
+    let Some(roster) = shared.roster(id, &members).await else {
         return Ok(());
     };
     let Some(sender) = shared.external_sender().await else {
@@ -2916,9 +3102,10 @@ async fn external_commit<I: Instance>(
                 }
                 Err(error) => match classify(error) {
                     MlsOutcome::Local(failure) => return Err(failure),
-                    MlsOutcome::Alarm(cause) => Trigger::Alarm {
+                    MlsOutcome::Alarm(cause, user) => Trigger::Alarm {
                         cause,
                         device: None,
+                        user,
                     },
                     // A group it cannot join (a leaf outlived its
                     // KeyPackage, or a GroupInfo refused): unjoinable.
@@ -3065,6 +3252,28 @@ async fn acknowledge_once<I: Instance>(shared: &Arc<Shared<I>>) -> Result<(), Fa
                 .store
                 .transaction(move |transaction| kept::welcome_acknowledged(transaction, welcome))
                 .await?;
+        }
+    }
+    // Welcomes dropped at this connection: once every Welcome kept is
+    // acknowledged (its row gone), the connection is replayed, once, so
+    // that `Ready` gives the others (final review of 10b).
+    if shared.instance.welcomes_dropped()
+        && shared.instance.is_connected()
+        && shared
+            .store
+            .transaction(|transaction| kept::unacknowledged_welcomes(transaction))
+            .await?
+            .is_empty()
+        && !shared.welcomes_replay_asked.swap(true, Ordering::AcqRel)
+    {
+        tracing::warn!("the Welcomes kept acknowledged: the connection is replayed");
+        if !shared.instance.replay() {
+            shared.welcomes_replay_asked.store(false, Ordering::Release);
+            let again = Arc::clone(shared);
+            spawn(shared, async move {
+                tokio::time::sleep(RETRY).await;
+                again.acks.notify_one();
+            });
         }
     }
     Ok(())

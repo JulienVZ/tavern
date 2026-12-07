@@ -80,22 +80,13 @@ fn resident_kb(pid: u32) -> u64 {
         .unwrap()
 }
 
-/// A client at rest, its engine connected and its DM joined: its resident
-/// memory after a minute idle (the budget of the whole client, window
-/// included, is 150 MB at rest).
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs PostgreSQL"]
-async fn the_memory_at_rest_with_the_engine() {
-    let server = Server::spawn().await;
-    let (alice, bob) = (person(&server, "al").await, person(&server, "bo").await);
-    befriend(&alice, &bob).await;
-    let (alice_sync, bob_sync) = (start(&alice).await, start(&bob).await);
-    let conversation = dm(&bob_sync, &alice).await;
-    alice_sync
-        .reaches(conversation, ConversationState::Joined)
-        .await;
-    alice_sync.stop().await;
-
+/// Alice's computer handed to a child process, which signs in, starts its
+/// engine and waits in its DM: the child, once ready.
+async fn idle_alice(
+    server: &Server,
+    alice: tavern_e2e_tests::messaging::Person,
+    conversation: uuid::Uuid,
+) -> (std::process::Child, tempfile::NamedTempFile) {
     let data = server.local_data(&alice.store);
     let mut config = format!("{}\n{}\n{conversation}\n", server.addr, data.display());
     for (key, value) in alice.store.entries() {
@@ -129,6 +120,87 @@ async fn the_memory_at_rest_with_the_engine() {
     })
     .await
     .unwrap();
+    (child, config_file)
+}
+
+/// Final review of 10b, minor 4: the resident memory of the client core
+/// while its engine takes a replay of 500 Welcomes (each written, then
+/// acknowledged at the pace): its highest.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL"]
+async fn the_memory_during_a_replay_of_welcomes() {
+    let server = Server::spawn().await;
+    let (alice, bob) = (person(&server, "al").await, person(&server, "bo").await);
+    befriend(&alice, &bob).await;
+    let (alice_sync, bob_sync) = (start(&alice).await, start(&bob).await);
+    let conversation = dm(&bob_sync, &alice).await;
+    alice_sync
+        .reaches(conversation, ConversationState::Joined)
+        .await;
+    alice_sync.stop().await;
+    let device = alice.device_id();
+    sqlx::query(
+        "WITH made AS ( \
+             INSERT INTO conversations (kind) SELECT 'dm' FROM generate_series(1, 500) \
+             RETURNING id) \
+         INSERT INTO welcomes (conversation_id, recipient_device_id, payload, expires_at, joined_seq) \
+         SELECT id, $1, '\\x42424242'::bytea, now() + interval '30 days', 1 FROM made",
+    )
+    .bind(device)
+    .execute(&server.state.db)
+    .await
+    .unwrap();
+    let (mut child, _config) = idle_alice(&server, alice, conversation).await;
+    let started = std::time::Instant::now();
+    let mut highest = 0;
+    loop {
+        highest = highest.max(resident_kb(child.id()));
+        let left: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM welcomes WHERE recipient_device_id = $1 AND acked_at IS NULL",
+        )
+        .bind(device)
+        .fetch_one(&server.state.db)
+        .await
+        .unwrap();
+        if left == 0 || started.elapsed() > Duration::from_secs(600) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    child.kill().unwrap();
+    child.wait().unwrap();
+    writeln!(
+        std::io::stdout(),
+        "MEASURE replay_of_500_welcomes resident_mb_highest={:.1} in_s={:.0} ({} build)",
+        highest as f64 / 1024.0,
+        started.elapsed().as_secs_f64(),
+        if cfg!(debug_assertions) {
+            "debug"
+        } else {
+            "release"
+        }
+    )
+    .unwrap();
+    bob_sync.stop().await;
+}
+
+/// A client at rest, its engine connected and its DM joined: its resident
+/// memory after a minute idle (the budget of the whole client, window
+/// included, is 150 MB at rest).
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL"]
+async fn the_memory_at_rest_with_the_engine() {
+    let server = Server::spawn().await;
+    let (alice, bob) = (person(&server, "al").await, person(&server, "bo").await);
+    befriend(&alice, &bob).await;
+    let (alice_sync, bob_sync) = (start(&alice).await, start(&bob).await);
+    let conversation = dm(&bob_sync, &alice).await;
+    alice_sync
+        .reaches(conversation, ConversationState::Joined)
+        .await;
+    alice_sync.stop().await;
+
+    let (mut child, _config) = idle_alice(&server, alice, conversation).await;
     tokio::time::sleep(Duration::from_secs(60)).await;
     let mut samples = Vec::new();
     for _ in 0..10 {

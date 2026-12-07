@@ -777,11 +777,35 @@ pub(crate) fn deliver_outbox(
     sender_device: Uuid,
     sent_at_ms: u64,
 ) -> Result<(), LocalStoreError> {
-    let moved = connection
+    let conversation: Option<Vec<u8>> = connection
+        .query_row(
+            "SELECT conversation_id FROM outbox WHERE id = ?1",
+            [id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| database(&error))?;
+    let Some(conversation) = conversation else {
+        return Err(LocalStoreError::Database(format!("no outbox entry {id}")));
+    };
+    // The original acknowledgement of a message encrypted again after a
+    // gap that covers its number (review of 10b, important 2): the gap is
+    // cut around it; an unreadable row there gives way to the text; a text
+    // already there (found by reading) stays. Never an error that would
+    // hold the outbox.
+    carve_gap(connection, &conversation, seq)?;
+    connection
+        .execute(
+            "DELETE FROM messages WHERE conversation_id = ?1 AND seq = ?2 AND kind = 2",
+            params![conversation.as_slice(), int(seq)],
+        )
+        .map_err(|error| database(&error))?;
+    connection
         .execute(
             "INSERT INTO messages (conversation_id, seq, sender_device_id, sent_at_ms, body, \
                  kind, outbox_id) \
-             SELECT conversation_id, ?2, ?3, ?4, body, 1, id FROM outbox WHERE id = ?1",
+             SELECT conversation_id, ?2, ?3, ?4, body, 1, id FROM outbox WHERE id = ?1 \
+             ON CONFLICT (conversation_id, seq) DO NOTHING",
             params![
                 id,
                 int(seq),
@@ -790,13 +814,54 @@ pub(crate) fn deliver_outbox(
             ],
         )
         .map_err(|error| database(&error))?;
-    if moved != 1 {
-        return Err(LocalStoreError::Database(format!("no outbox entry {id}")));
-    }
     connection
         .execute("DELETE FROM outbox WHERE id = ?1", [id])
         .map(|_| ())
         .map_err(|error| database(&error))
+}
+
+/// Cuts the gap row that covers `seq`, if any, around it: what is left of
+/// it before and after stays a gap.
+fn carve_gap(
+    connection: &Connection,
+    conversation: &[u8],
+    seq: u64,
+) -> Result<(), LocalStoreError> {
+    let covering: Option<(i64, i64, i64)> = connection
+        .query_row(
+            "SELECT seq, gap_until, sent_at_ms FROM messages \
+             WHERE conversation_id = ?1 AND kind = 3 AND seq <= ?2 AND gap_until >= ?2 \
+             ORDER BY seq DESC LIMIT 1",
+            params![conversation, int(seq)],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .map_err(|error| database(&error))?;
+    let Some((start, until, at)) = covering else {
+        return Ok(());
+    };
+    let (start, until) = (
+        unsigned(start).map_err(|error| database(&error))?,
+        unsigned(until).map_err(|error| database(&error))?,
+    );
+    connection
+        .execute(
+            "DELETE FROM messages WHERE conversation_id = ?1 AND seq = ?2",
+            params![conversation, int(start)],
+        )
+        .map_err(|error| database(&error))?;
+    for (from, to) in [(start, seq.saturating_sub(1)), (seq + 1, until)] {
+        if from <= to && from != seq {
+            connection
+                .execute(
+                    "INSERT INTO messages (conversation_id, seq, sent_at_ms, body, kind, gap_until) \
+                     VALUES (?1, ?2, ?3, x'', 3, ?4)",
+                    params![conversation, int(from), at, int(to)],
+                )
+                .map_err(|error| database(&error))?;
+        }
+    }
+    Ok(())
 }
 
 /// Writes that the message numbered `seq` could not be decrypted.

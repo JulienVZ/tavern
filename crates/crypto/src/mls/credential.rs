@@ -59,25 +59,27 @@ pub enum LeafError {
     /// The certificate cannot be decoded.
     #[error("the device certificate cannot be decoded")]
     Malformed,
-    /// The certificate's user does not take part in the conversation.
+    /// The certificate's user (here) does not take part in the
+    /// conversation, or has no identity key this device trusts.
     #[error("the device belongs to a user outside the conversation")]
-    NotParticipant,
+    NotParticipant([u8; ID_LEN]),
     /// The certificate has a version this build does not know.
     #[error("the device certificate has an unsupported version")]
-    UnsupportedVersion,
+    UnsupportedVersion([u8; ID_LEN]),
     /// The certificate does not verify under the identity key trusted for
-    /// its user: forged, or signed by another key (a changed identity).
+    /// its user (here): forged, or signed by another key (a changed
+    /// identity).
     #[error("the device certificate does not verify under the trusted identity key")]
-    Untrusted,
+    Untrusted([u8; ID_LEN]),
     /// The leaf's signature key is not the certified device key.
     #[error("the leaf's key is not the certified device key")]
-    KeyMismatch,
+    KeyMismatch([u8; ID_LEN]),
     /// Two leaves belong to the same device (same user and device ids).
     #[error("two leaves belong to the same device")]
-    DuplicateDevice,
-    /// A leaf was replaced by the leaf of another device.
+    DuplicateDevice([u8; ID_LEN]),
+    /// A leaf was replaced by the leaf of another device (of this user).
     #[error("a leaf was replaced by another device")]
-    DeviceChanged,
+    DeviceChanged([u8; ID_LEN]),
     /// Certified, but not an active device of its user: revoked, or unknown
     /// to the server ([`Roster::check_device`]).
     #[error("the device is not an active device of its user")]
@@ -89,7 +91,24 @@ pub enum LeafError {
     /// A device already in the group shows up with another signature key: a
     /// device never changes its key (ADR 0019, section 2).
     #[error("a device of the group shows up with another key")]
-    KeyChanged,
+    KeyChanged([u8; ID_LEN]),
+}
+
+impl LeafError {
+    /// The user the leaf claims, when it could be read: who an alarm is
+    /// about.
+    pub fn user(&self) -> Option<[u8; ID_LEN]> {
+        match *self {
+            Self::NotParticipant(user)
+            | Self::UnsupportedVersion(user)
+            | Self::Untrusted(user)
+            | Self::KeyMismatch(user)
+            | Self::DuplicateDevice(user)
+            | Self::DeviceChanged(user)
+            | Self::KeyChanged(user) => Some(user),
+            Self::NotBasic | Self::Malformed | Self::InactiveDevice | Self::NotEnrolled => None,
+        }
+    }
 }
 
 /// The credential of this device, with its signature key.
@@ -114,20 +133,20 @@ pub fn verify_leaf(
         certificate_claimed_ids(certificate).map_err(|_| LeafError::Malformed)?;
     let identity = roster
         .identity_key(&claimed_user)
-        .ok_or(LeafError::NotParticipant)?;
+        .ok_or(LeafError::NotParticipant(claimed_user))?;
     let verified =
         identity
             .verify_device_certificate(certificate)
             .map_err(|error| match error {
-                CryptoError::UnsupportedVersion => LeafError::UnsupportedVersion,
-                CryptoError::InvalidSignature => LeafError::Untrusted,
+                CryptoError::UnsupportedVersion => LeafError::UnsupportedVersion(claimed_user),
+                CryptoError::InvalidSignature => LeafError::Untrusted(claimed_user),
                 _ => LeafError::Malformed,
             })?;
     if verified.user_id != claimed_user {
         return Err(LeafError::Malformed);
     }
     if verified.device_key.to_bytes().as_slice() != signature_key {
-        return Err(LeafError::KeyMismatch);
+        return Err(LeafError::KeyMismatch(claimed_user));
     }
     let leaf = VerifiedLeaf {
         user_id: verified.user_id,
@@ -148,7 +167,7 @@ pub fn verify_members<'a>(
     for (credential, signature_key) in leaves {
         let leaf = verify_leaf(credential, signature_key, roster)?;
         if !seen.insert(leaf) {
-            return Err(LeafError::DuplicateDevice);
+            return Err(LeafError::DuplicateDevice(leaf.user_id));
         }
         verified.push(leaf);
     }

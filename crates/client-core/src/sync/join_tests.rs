@@ -222,8 +222,18 @@ async fn a_refused_join_is_rolled_back_whole() {
     let dm = Dm::new().await;
     let welcome = dm.welcome_from_bob(OTHER).await;
     let mut listed = dm.listed_other(OTHER).await;
-    listed.members = vec![dm.alice.user_id, Uuid::from_u128(0x5eed)];
+    let stranger = Uuid::from_u128(0x5eed);
+    listed.members = vec![dm.alice.user_id, stranger];
     let (running, instance) = running(&dm, vec![listed]).await;
+    // A participant with a key this device trusts: the alarm is Bob's leaf,
+    // outside the conversation.
+    let key = dm.keys.0[dm.alice.user_id.as_bytes()];
+    instance
+        .keys
+        .lock()
+        .unwrap()
+        .0
+        .insert(*stranger.as_bytes(), key);
     until("awaiting its Welcome", || async {
         kept_other(&dm, OTHER).await.is_some()
             && !instance
@@ -246,6 +256,13 @@ async fn a_refused_join_is_rolled_back_whole() {
     .await;
     assert_eq!(key_packages(&dm).await, before, "nothing of the join kept");
     assert!(!has_group(&dm, OTHER, 0).await);
+    let alarms = dm
+        .alice
+        .store
+        .transaction(|transaction| kept::alarms(transaction, OTHER))
+        .await
+        .unwrap();
+    assert_eq!(alarms[0].user, Some(dm.bob.user_id), "about Bob");
     stop(running.engine).await;
 }
 
@@ -510,5 +527,139 @@ async fn a_report_left_unanswered_is_sent_again_once() {
     );
     let kept = kept_conversation(&dm).await.unwrap();
     assert_eq!((kept.report, kept.report_sends), (kept::Report::Done, 2));
+    stop(running.engine).await;
+}
+
+async fn alarms_of(dm: &Dm, id: Uuid) -> Vec<kept::AlarmRecord> {
+    dm.alice
+        .store
+        .transaction(move |transaction| kept::alarms(transaction, id))
+        .await
+        .unwrap()
+}
+
+/// Review of 10b, important 1: the instance serves Bob's identity key
+/// differently from the one pinned: an alarm about Bob, the pinned key
+/// kept (the instance's part).
+#[tokio::test(start_paused = true)]
+async fn a_changed_identity_key_raises_an_alarm_about_its_user() {
+    let dm = Dm::new().await;
+    super::engine_tests::joined(&dm).await;
+    let instance = FakeInstance::of(&dm);
+    instance.takes_commits.store(true, Ordering::Release);
+    *instance.conversations.lock().unwrap() = vec![dm.listed().await];
+    instance.changed_keys.lock().unwrap().push(dm.bob.user_id);
+    let running = start(&dm, &instance);
+    running.gateway.send(connected(9)).await.unwrap();
+    until("the alarm", || async {
+        kept_conversation(&dm)
+            .await
+            .is_some_and(|kept| kept.state == State::Broken(kept::BrokenCause::Alarm))
+    })
+    .await;
+    let alarms = alarms_of(&dm, CONVERSATION).await;
+    assert_eq!(
+        (alarms[0].cause, alarms[0].user),
+        (kept::AlarmCause::Leaf, Some(dm.bob.user_id))
+    );
+    stop(running.engine).await;
+}
+
+/// Review of 10b, important 1: a KeyPackage whose identity does not verify
+/// at a creation is an alarm about its user, and no claim follows.
+#[tokio::test(start_paused = true)]
+async fn an_untrusted_key_package_at_a_creation_raises_an_alarm() {
+    let dm = Dm::new().await;
+    let other = Uuid::from_u128(0xc4);
+    let instance = FakeInstance::of(&dm);
+    instance.takes_commits.store(true, Ordering::Release);
+    instance
+        .claim_errors
+        .lock()
+        .unwrap()
+        .push_back(ClientError::UntrustedKeyMaterial);
+    let running = start(&dm, &instance);
+    // Reserved before the connection is known: it waits for it.
+    running
+        .engine
+        .reserved(other, &[dm.alice.user_id, dm.bob.user_id]);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    running.gateway.send(connected(9)).await.unwrap();
+    until("the alarm", || async {
+        kept_other(&dm, other)
+            .await
+            .is_some_and(|kept| kept.state == State::Broken(kept::BrokenCause::Alarm))
+    })
+    .await;
+    let alarms = alarms_of(&dm, other).await;
+    assert!(
+        alarms
+            .iter()
+            .all(|alarm| alarm.cause == kept::AlarmCause::Leaf && alarm.user.is_some())
+    );
+    // Nothing more: no claim, no commit, even after a pass.
+    running.gateway.send(connected(9)).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert!(instance.submitted.lock().unwrap().is_empty());
+    assert!(instance.claim_errors.lock().unwrap().is_empty());
+    stop(running.engine).await;
+}
+
+/// Review of 10b, minor 3: a participant whose identity key this device
+/// does not trust (never pinned, no longer a friend) makes the
+/// conversation wait, shown, never an alarm; once a friend again, its
+/// Welcome is joined.
+#[tokio::test(start_paused = true)]
+async fn a_participant_without_a_trusted_key_makes_it_wait() {
+    let dm = Dm::new().await;
+    let welcome = dm.welcome_from_bob(OTHER).await;
+    let instance = FakeInstance::of(&dm);
+    instance.takes_commits.store(true, Ordering::Release);
+    let bob_key = instance
+        .keys
+        .lock()
+        .unwrap()
+        .0
+        .remove(dm.bob.user_id.as_bytes())
+        .unwrap();
+    *instance.conversations.lock().unwrap() = vec![dm.listed_other(OTHER).await];
+    let running = start(&dm, &instance);
+    running.gateway.send(connected(9)).await.unwrap();
+    running
+        .gateway
+        .send(welcome_event(OTHER, welcome, 1))
+        .await
+        .unwrap();
+    until("waiting", || async {
+        running.engine.keys_unavailable(OTHER)
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    let waiting = kept_other(&dm, OTHER).await.unwrap();
+    assert_ne!(waiting.state, State::Joined);
+    assert_ne!(waiting.state, State::Broken(kept::BrokenCause::Alarm));
+    assert!(alarms_of(&dm, OTHER).await.is_empty());
+    // Friends again: trusted, the Welcome joined.
+    instance
+        .keys
+        .lock()
+        .unwrap()
+        .0
+        .insert(*dm.bob.user_id.as_bytes(), bob_key);
+    running
+        .gateway
+        .send(GatewayEvent::FriendshipChanged {
+            user_id: dm.bob.user_id,
+            relation: crate::gateway::Relation::Friends,
+        })
+        .await
+        .unwrap();
+    until("joined", || async {
+        kept_other(&dm, OTHER)
+            .await
+            .is_some_and(|kept| kept.state == State::Joined)
+    })
+    .await;
+    assert!(!running.engine.keys_unavailable(OTHER));
     stop(running.engine).await;
 }

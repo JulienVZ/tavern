@@ -266,8 +266,9 @@ async fn an_inactive_device_removed_comes_back_with_a_gap() {
     .execute(&server.state.db)
     .await
     .unwrap();
-    removals::check(&server.state, conversation).await.unwrap();
+    // Counted before the removal: it may be committed at once.
     let before = commits_on_server(&server, conversation).await;
+    removals::check(&server.state, conversation).await.unwrap();
     until(
         "Bob commits the removal",
         Duration::from_secs(60),
@@ -422,8 +423,9 @@ async fn out_of_sync_twice_breaks_the_conversation() {
         .execute(&server.state.db)
         .await
         .unwrap();
-    removals::check(&server.state, conversation).await.unwrap();
+    // Counted before the removal: it may be committed at once.
     let before = commits_on_server(&server, conversation).await;
+    removals::check(&server.state, conversation).await.unwrap();
     until(
         "the laptop's removal committed",
         Duration::from_secs(60),
@@ -535,9 +537,14 @@ async fn messages_purged_leave_a_gap() {
     bob_sync.stop().await;
 }
 
-/// Test 8: a message whose acknowledgement is lost, the epoch then
-/// changing: encrypted again for the new epoch and sent with the same id,
-/// the instance keeps the first; Bob reads it once.
+/// Test 8: a message whose acknowledgement is lost, the epoch then changing
+/// on the server: sent again before the device read anything, with its
+/// original ciphertext (it cannot know of the new epoch without reading),
+/// the instance's idempotency answering before its check of the epoch with
+/// the original acknowledgement; Bob reads it once. The message encrypted
+/// again with the same id is proven by
+/// `a_message_encrypted_again_after_a_commit_keeps_its_id` and
+/// `a_lost_acknowledgement_inside_a_resync_gap_is_placed_in_it`.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs PostgreSQL"]
 async fn a_message_sent_again_after_an_epoch_change_is_delivered_once() {
@@ -974,4 +981,381 @@ async fn a_stalled_connection_sends_once_it_moves() {
     assert_eq!(alice_sync.connections(), connections, "the same connection");
     alice_sync.stop().await;
     bob_sync.stop().await;
+}
+
+fn hex_of(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Pins in `person`'s store an identity key for `user` that is not theirs:
+/// as if the instance had served another key before.
+async fn pin_a_wrong_key(person: &Person, user: Uuid) -> Vec<u8> {
+    let wrong = tavern_crypto::identity::AccountRootSecret::generate()
+        .identity_key()
+        .unwrap()
+        .public()
+        .to_bytes()
+        .to_vec();
+    person
+        .client
+        .local_store()
+        .execute_for_tests(&format!(
+            "INSERT INTO identity_keys (user_id, identity_key, pinned_at_ms) \
+             VALUES (x'{}', x'{}', 0) \
+             ON CONFLICT (user_id) DO UPDATE SET identity_key = excluded.identity_key",
+            hex_of(user.as_bytes()),
+            hex_of(&wrong)
+        ))
+        .await
+        .unwrap();
+    wrong
+}
+
+/// The alarms of `person`'s store: the users they are about.
+async fn alarm_users(person: &Person) -> Vec<Vec<u8>> {
+    person
+        .client
+        .local_store()
+        .blobs_for_tests("SELECT user_id FROM alarms WHERE user_id IS NOT NULL")
+        .await
+        .unwrap()
+}
+
+/// The identity key `person` has pinned for `user`.
+async fn pinned(person: &Person, user: Uuid) -> Vec<u8> {
+    person
+        .client
+        .local_store()
+        .blobs_for_tests(&format!(
+            "SELECT identity_key FROM identity_keys WHERE user_id = x'{}'",
+            hex_of(user.as_bytes())
+        ))
+        .await
+        .unwrap()
+        .remove(0)
+}
+
+/// Review of 10b, important 1: Bob's identity key pinned by Alice is not
+/// the one the instance serves. Alice creates their DM: an alarm about Bob,
+/// nothing created, the pinned key never replaced.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL"]
+async fn a_changed_key_at_a_creation_raises_an_alarm_about_its_user() {
+    let server = Server::spawn().await;
+    let (alice, bob) = (person(&server, "al").await, person(&server, "bo").await);
+    befriend(&alice, &bob).await;
+    let (alice_sync, bob_sync) = (start(&alice).await, start(&bob).await);
+    let wrong = pin_a_wrong_key(&alice, bob.user_id()).await;
+    let conversation = dm(&alice_sync, &bob).await;
+    alice_sync
+        .reaches(conversation, ConversationState::BrokenByAlarm)
+        .await;
+    assert!(
+        alarm_users(&alice)
+            .await
+            .contains(&bob.user_id().as_bytes().to_vec())
+    );
+    assert_eq!(pinned(&alice, bob.user_id()).await, wrong, "never replaced");
+    assert!(
+        alice_sync
+            .sync
+            .commits_sent()
+            .iter()
+            .all(|sent| sent.kind != FaultCommit::Creation),
+        "nothing created"
+    );
+    alice_sync.stop().await;
+    bob_sync.stop().await;
+}
+
+/// Review of 10b, important 1: the same, Bob creating the DM: Alice's join
+/// by his Welcome raises an alarm about Bob, the pinned key never replaced.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL"]
+async fn a_changed_key_at_a_welcome_raises_an_alarm_about_its_user() {
+    let server = Server::spawn().await;
+    let (alice, bob) = (person(&server, "al").await, person(&server, "bo").await);
+    befriend(&alice, &bob).await;
+    let (alice_sync, bob_sync) = (start(&alice).await, start(&bob).await);
+    let wrong = pin_a_wrong_key(&alice, bob.user_id()).await;
+    let conversation = dm(&bob_sync, &alice).await;
+    alice_sync
+        .reaches(conversation, ConversationState::BrokenByAlarm)
+        .await;
+    assert!(
+        alarm_users(&alice)
+            .await
+            .contains(&bob.user_id().as_bytes().to_vec())
+    );
+    assert_eq!(pinned(&alice, bob.user_id()).await, wrong, "never replaced");
+    alice_sync.stop().await;
+    bob_sync.stop().await;
+}
+
+/// Review of 10b, important 2: a message encrypted and kept at epoch e,
+/// held there while Bob's update is accepted (e to e + 1); sent, it is
+/// refused `STALE_EPOCH`, the sequence read, encrypted again for the new
+/// epoch with the same id, accepted, and read once by Bob.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL"]
+async fn a_message_encrypted_again_after_a_commit_keeps_its_id() {
+    let server = Server::spawn().await;
+    let (alice, bob) = (person(&server, "al").await, person(&server, "bo").await);
+    befriend(&alice, &bob).await;
+    // Bob's KeyPackages on the instance; Bob away while Alice creates.
+    start(&bob).await.stop().await;
+    let alice_sync = start(&alice).await;
+    let conversation = dm(&alice_sync, &bob).await;
+    alice_sync
+        .sync
+        .send_text(conversation, "first")
+        .await
+        .unwrap();
+    until("first sent", Duration::from_secs(120), || async {
+        alice_sync
+            .sync
+            .messages_sent()
+            .iter()
+            .any(|sent| sent.outcome.starts_with("accepted"))
+    })
+    .await;
+    alice_sync.sync.pause_at(CrashPoint::MessageKept);
+    alice_sync
+        .sync
+        .send_text(conversation, "again")
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(60), alice_sync.sync.crashed())
+        .await
+        .unwrap();
+    let bob_sync = start(&bob).await;
+    until("Bob's update", Duration::from_secs(120), || async {
+        outcomes(&bob_sync, FaultCommit::Member).contains(&"accepted".to_owned())
+    })
+    .await;
+    // Another message typed meanwhile: its send waits in the queue, ahead
+    // of anything the refusal asks for; the old ciphertext is never sent
+    // again before the reading.
+    alice_sync
+        .sync
+        .send_text(conversation, "typed meanwhile")
+        .await
+        .unwrap();
+    alice_sync.sync.resume();
+    bob_sync.reads(conversation, "again").await;
+    settled(&alice_sync, &bob_sync, conversation).await;
+    let sent = alice_sync.sync.messages_sent();
+    let refused = sent
+        .iter()
+        .find(|sent| sent.outcome == "StaleEpoch")
+        .unwrap()
+        .client_message_id;
+    let again: Vec<_> = sent
+        .into_iter()
+        .filter(|sent| sent.client_message_id == refused)
+        .collect();
+    assert_eq!(
+        again.len(),
+        2,
+        "one refusal, one send encrypted again: {again:?}"
+    );
+    assert!(again[1].outcome.starts_with("accepted"), "{again:?}");
+    assert_eq!(
+        again[0].client_message_id, again[1].client_message_id,
+        "the same id"
+    );
+    assert_ne!(
+        again[0].ciphertext_hash, again[1].ciphertext_hash,
+        "encrypted again"
+    );
+    assert_eq!(
+        bob_sync
+            .texts(conversation)
+            .await
+            .iter()
+            .filter(|text| *text == "again")
+            .count(),
+        1
+    );
+    alice_sync.stop().await;
+    bob_sync.stop().await;
+}
+
+/// Review of 10b, important 2: a message accepted at n, its acknowledgement
+/// lost; before it is sent again, the device resyncs (n purged: a gap that
+/// covers it). Encrypted again for the new group with the same id, it gets
+/// the original acknowledgement at n, inside the gap: the gap is cut around
+/// it, the text shown at n, the outbox never held.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL"]
+async fn a_lost_acknowledgement_inside_a_resync_gap_is_placed_in_it() {
+    let server = Server::spawn().await;
+    let proxy = Proxy::spawn(server.addr).await;
+    let (alice, bob) = (
+        person_at(&server, proxy.addr, "al").await,
+        person(&server, "bo").await,
+    );
+    befriend(&alice, &bob).await;
+    let (alice_sync, bob_sync) = (start(&alice).await, start(&bob).await);
+    let conversation = dm(&alice_sync, &bob).await;
+    bob_sync
+        .reaches(conversation, ConversationState::Joined)
+        .await;
+    settled(&alice_sync, &bob_sync, conversation).await;
+    let mut acks = 0;
+    proxy.hold_back(move |payload| {
+        if matches!(payload, ServerPayload::SendMessageAck(_)) {
+            acks += 1;
+            acks == 1
+        } else {
+            false
+        }
+    });
+    alice_sync
+        .sync
+        .send_text(conversation, "covered")
+        .await
+        .unwrap();
+    bob_sync.reads(conversation, "covered").await;
+    let n: i64 = sqlx::query_scalar("SELECT last_seq FROM conversations WHERE id = $1")
+        .bind(conversation)
+        .fetch_one(&server.state.db)
+        .await
+        .unwrap();
+    // Bob acknowledges it; then it is purged, and Bob writes again: Alice
+    // finds a gap at n and resyncs.
+    until("acknowledged by Bob", Duration::from_secs(60), || async {
+        let acked: i64 = sqlx::query_scalar(
+            "SELECT acked_seq FROM conversation_devices \
+             WHERE conversation_id = $1 AND device_id = $2",
+        )
+        .bind(conversation)
+        .bind(bob.device_id())
+        .fetch_one(&server.state.db)
+        .await
+        .unwrap();
+        acked >= n
+    })
+    .await;
+    sqlx::query(
+        "UPDATE messages SET expires_at = now() - interval '1 second' \
+         WHERE conversation_id = $1 AND seq = $2",
+    )
+    .bind(conversation)
+    .bind(n)
+    .execute(&server.state.db)
+    .await
+    .unwrap();
+    tavern_server::purge::purge(&server.state.db).await.unwrap();
+    bob_sync
+        .sync
+        .send_text(conversation, "after it")
+        .await
+        .unwrap();
+    until(
+        "sent again and placed",
+        Duration::from_secs(120),
+        || async {
+            alice_sync
+                .sync
+                .conversation(conversation)
+                .await
+                .unwrap()
+                .is_some_and(|view| {
+                    view.outgoing.is_empty() && view.state == ConversationState::Joined
+                })
+                && !alice_sync.gaps(conversation).await.is_empty()
+        },
+    )
+    .await;
+    let rows = alice_sync
+        .sync
+        .messages(conversation, None, 100)
+        .await
+        .unwrap();
+    let n = u64::try_from(n).unwrap();
+    let at_n = rows.iter().find(|row| row.seq == n).unwrap();
+    assert_eq!(at_n.content, MessageContent::Text("covered".to_owned()));
+    assert!(
+        rows.iter().all(|row| match row.content {
+            MessageContent::Gap { until } => !(row.seq..=until).contains(&n),
+            _ => true,
+        }),
+        "no gap over it: {rows:?}"
+    );
+    let sends: Vec<_> = alice_sync
+        .sync
+        .messages_sent()
+        .into_iter()
+        .rev()
+        .take(2)
+        .collect();
+    assert_eq!(sends[0].outcome, format!("accepted {n}"), "{sends:?}");
+    assert_eq!(sends[1].outcome, "unknown", "{sends:?}");
+    assert_eq!(sends[0].client_message_id, sends[1].client_message_id);
+    assert_ne!(
+        sends[0].ciphertext_hash, sends[1].ciphertext_hash,
+        "encrypted again"
+    );
+    assert_eq!(
+        bob_sync
+            .texts(conversation)
+            .await
+            .iter()
+            .filter(|text| *text == "covered")
+            .count(),
+        1
+    );
+    alice_sync.stop().await;
+    bob_sync.stop().await;
+}
+
+/// Review of 10b, important 1: a claim with one invalid KeyPackage (Bob's
+/// laptop's, damaged on the instance) leaves that package out and keeps the
+/// others: the DM is created with Bob's other device, no alarm; the laptop
+/// joins later by external commit.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL"]
+async fn an_invalid_key_package_is_left_out_of_a_creation() {
+    let server = Server::spawn().await;
+    let (alice, bob) = (person(&server, "al").await, person(&server, "bo").await);
+    befriend(&alice, &bob).await;
+    let laptop_store = Arc::new(tavern_client_core::MemoryStore::default());
+    let laptop_computer = server.computer(&laptop_store, None);
+    let laptop = Person {
+        client: sign_in(&laptop_computer, &bob.handle).await,
+        handle: bob.handle.clone(),
+        store: laptop_store,
+        computer: laptop_computer,
+    };
+    start(&laptop).await.stop().await;
+    sqlx::query(
+        "UPDATE key_packages \
+         SET key_package = set_byte(key_package, octet_length(key_package) - 1, \
+                                    get_byte(key_package, octet_length(key_package) - 1) # 1) \
+         WHERE device_id = $1",
+    )
+    .bind(laptop.device_id())
+    .execute(&server.state.db)
+    .await
+    .unwrap();
+    let (alice_sync, bob_sync) = (start(&alice).await, start(&bob).await);
+    let conversation = dm(&alice_sync, &bob).await;
+    bob_sync
+        .reaches(conversation, ConversationState::Joined)
+        .await;
+    settled(&alice_sync, &bob_sync, conversation).await;
+    assert!(alarm_users(&alice).await.is_empty(), "no alarm");
+    let laptop_sync = start(&laptop).await;
+    laptop_sync
+        .reaches(conversation, ConversationState::Joined)
+        .await;
+    assert_eq!(
+        outcomes(&laptop_sync, FaultCommit::Join),
+        ["accepted"],
+        "by external commit"
+    );
+    for running in [laptop_sync, alice_sync, bob_sync] {
+        running.stop().await;
+    }
 }

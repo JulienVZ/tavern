@@ -43,11 +43,14 @@ const READY_TIMEOUT: Duration = Duration::from_secs(15);
 const BACKOFF_MIN: Duration = Duration::from_secs(1);
 const BACKOFF_MAX: Duration = Duration::from_secs(60);
 /// Events waiting for the client at most: room for a whole replay of
-/// `Ready` (the Welcomes not acknowledged: the client's inbox holds 500),
-/// so that a connection lives long enough to acknowledge them; past it, an
-/// event that cannot be dropped closes the connection (task 10b, the replay
-/// of 500 Welcomes).
-const EVENT_QUEUE: usize = 1024;
+/// `Ready` (the Welcomes not acknowledged: the client's inbox holds 500);
+/// past it, a Welcome is dropped ([`GatewayEvent::WelcomesMissed`]) and any
+/// other event that cannot be dropped closes the connection.
+pub(crate) const EVENT_QUEUE: usize = 1024;
+/// Places of a queue that notifications of sequences may take at most: up
+/// to 65 KiB of ciphertext each, they never fill a queue of events (final
+/// review of 10b, minor 4).
+pub(crate) const SEQUENCES_ROOM: usize = 256;
 /// How long a request waits for its answer.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -274,6 +277,11 @@ pub enum GatewayEvent {
     /// enough: it reads the sequence of every conversation again
     /// ([`Gateway::fetch_messages`]), as after a reconnection.
     EventsMissed,
+    /// Welcomes were dropped because the client did not read them fast
+    /// enough: the instance keeps them until they are acknowledged, and the
+    /// next `Ready` gives them again (the engine asks for it once it
+    /// acknowledged those it has; final review of 10b).
+    WelcomesMissed,
     /// The connection dropped; the gateway is reconnecting.
     Disconnected,
     /// The session ended. The gateway stopped; the user must log in again.
@@ -427,24 +435,36 @@ impl Drop for Gateway {
 
 impl Gateway {
     /// Starts the connection task. Events arrive on the returned receiver.
+    #[cfg(test)]
     pub(crate) fn start(
         url: Url,
         session_token: B64,
     ) -> Result<(Self, mpsc::Receiver<GatewayEvent>), ClientError> {
-        Self::start_with(url, session_token, REQUEST_TIMEOUT)
+        Self::start_with(
+            url,
+            session_token,
+            REQUEST_TIMEOUT,
+            EVENT_QUEUE,
+            Arc::default(),
+        )
     }
 
-    /// [`Gateway::start`], requests waiting `request_timeout` at most.
-    fn start_with(
+    /// [`Gateway::start`], requests waiting `request_timeout` at most,
+    /// `queue` events at most waiting for the client, and
+    /// `welcomes_dropped` set when a Welcome is dropped (cleared as each
+    /// connection begins, before its `Connected`).
+    pub(crate) fn start_with(
         url: Url,
         session_token: B64,
         request_timeout: Duration,
+        queue: usize,
+        welcomes_dropped: Arc<AtomicBool>,
     ) -> Result<(Self, mpsc::Receiver<GatewayEvent>), ClientError> {
         // One TLS provider for the whole client; a no-op if already installed.
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
         let (commands, command_queue) = mpsc::channel(64);
-        let (events, event_queue) = mpsc::channel(EVENT_QUEUE);
+        let (events, event_queue) = mpsc::channel(queue);
         let connected = Arc::new(AtomicBool::new(false));
         let stall = Stall::default();
         let task = tokio::spawn(run(
@@ -452,8 +472,11 @@ impl Gateway {
             session_token,
             command_queue,
             events,
-            Arc::clone(&connected),
-            stall.clone(),
+            Flags {
+                up: Arc::clone(&connected),
+                stall: stall.clone(),
+                welcomes_dropped,
+            },
         ));
         Ok((
             Self {
@@ -529,8 +552,8 @@ impl Gateway {
     /// limit of `Hello` per minute holds), without waiting: the next
     /// `Ready` gives again everything this device did not acknowledge. For
     /// an application that fell behind and dropped events.
-    pub(crate) fn reconnect(&self) {
-        let _ = self.commands.try_send(Command::Reconnect);
+    pub(crate) fn reconnect(&self) -> bool {
+        self.commands.try_send(Command::Reconnect).is_ok()
     }
 
     /// `SendMessage`: an application message for the group's current epoch.
@@ -651,13 +674,22 @@ enum Ended {
     Stopped,
 }
 
+/// What the connection's task shares with the handle and the engine.
+struct Flags {
+    /// Whether a connection is up and authenticated.
+    up: Arc<AtomicBool>,
+    /// Tests: a stall of the writes.
+    stall: Stall,
+    /// Set when a Welcome is dropped, cleared as each connection begins.
+    welcomes_dropped: Arc<AtomicBool>,
+}
+
 async fn run(
     url: Url,
     session_token: B64,
     mut commands: mpsc::Receiver<Command>,
     events: mpsc::Sender<GatewayEvent>,
-    up: Arc<AtomicBool>,
-    stall: Stall,
+    flags: Flags,
 ) {
     let mut backoff = BACKOFF_MIN;
     loop {
@@ -668,11 +700,10 @@ async fn run(
             &mut commands,
             &events,
             &mut connected,
-            &up,
-            &stall,
+            &flags,
         )
         .await;
-        up.store(false, Ordering::Release);
+        flags.up.store(false, Ordering::Release);
         // Requests sent while it was down get no answer: they fail now.
         while let Ok(command) = commands.try_recv() {
             if let Command::Request { reply, state, .. } = command
@@ -782,9 +813,13 @@ async fn connection(
     commands: &mut mpsc::Receiver<Command>,
     events: &mpsc::Sender<GatewayEvent>,
     connected: &mut bool,
-    up: &AtomicBool,
-    stall: &Stall,
+    flags: &Flags,
 ) -> Ended {
+    let Flags {
+        up,
+        stall,
+        welcomes_dropped,
+    } = flags;
     let Some(mut socket) = open(url).await else {
         return Ended::Dropped;
     };
@@ -842,7 +877,9 @@ async fn connection(
     // Never awaited either: if the application has no room for it, the
     // connection closes, and the next one, with its backoff, tells it all
     // again (`Ready`).
-    let mut missed = false;
+    // A new connection: its `Ready` gives every Welcome again.
+    welcomes_dropped.store(false, Ordering::Release);
+    let mut missed = Missed::noting(Arc::clone(welcomes_dropped));
     match deliver(
         events,
         GatewayEvent::Connected {
@@ -877,8 +914,8 @@ async fn connection(
     // Requests waiting for their answer. Dropped with the connection: their
     // callers get `Disconnected`.
     let mut pending: HashMap<u64, Reply> = HashMap::new();
-    // `missed`: notifications dropped because the application did not keep
-    // up; it is told with `EventsMissed` as soon as there is room.
+    // `missed`: notifications of sequences and Welcomes dropped because the
+    // client did not keep up; it is told as soon as there is room.
 
     loop {
         let stalled = stall.until();
@@ -892,8 +929,8 @@ async fn connection(
                 pending.retain(|_, reply| !reply.is_closed());
                 // Events missed while the application had no room: told as
                 // soon as it has, even if no other event comes.
-                if missed && events.try_send(GatewayEvent::EventsMissed).is_ok() {
-                    missed = false;
+                if missed.tell(events) == Delivered::Gone {
+                    return Ended::Stopped;
                 }
                 request_id += 1;
                 let frame = encode(request_id, ClientPayload::Heartbeat(proto::Heartbeat {}));
@@ -1028,58 +1065,118 @@ async fn connection(
 }
 
 /// What became of an event.
-enum Delivered {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Delivered {
     Yes,
-    /// The queue was full: a notification of a sequence, dropped, and
-    /// `EventsMissed` owed.
+    /// Dropped (a notification of a sequence, or a Welcome), and its
+    /// signal owed.
     Dropped,
     /// The queue was full, for an event that cannot be dropped: the
     /// connection must close.
     Overflow,
-    /// The application dropped its receiver.
+    /// The receiver is gone.
     Gone,
 }
 
-/// Whether an event may be dropped when the application does not keep up:
-/// only the notifications of a conversation's sequence, which
-/// `FetchMessages` reads again. A closed list: every other kind, and any
-/// kind added later, is never dropped (problem A of the check of the review
-/// of task 10a).
-fn droppable(event: &GatewayEvent) -> bool {
-    matches!(event, GatewayEvent::Sequenced(_))
+/// What a queue dropped and still owes the client a word of.
+#[derive(Debug, Default)]
+pub(crate) struct Missed {
+    /// Notifications of sequences: [`GatewayEvent::EventsMissed`].
+    sequences: bool,
+    /// Welcomes: [`GatewayEvent::WelcomesMissed`].
+    welcomes: bool,
+    /// Set at once when a Welcome is dropped, read by the engine before it
+    /// concludes a barrier: the signal may wait for room, this never does.
+    dropped: Option<Arc<AtomicBool>>,
 }
 
-/// Hands an event to the application without ever waiting for it: the
+impl Missed {
+    /// Owing nothing yet, `dropped` set when a Welcome is dropped.
+    pub(crate) fn noting(dropped: Arc<AtomicBool>) -> Self {
+        Self {
+            dropped: Some(dropped),
+            ..Self::default()
+        }
+    }
+
+    /// Tells what is owed, as far as there is room; `Gone` if the receiver
+    /// is.
+    pub(crate) fn tell(&mut self, events: &mpsc::Sender<GatewayEvent>) -> Delivered {
+        use mpsc::error::TrySendError;
+        for (owed, signal) in [
+            (&mut self.sequences, GatewayEvent::EventsMissed),
+            (&mut self.welcomes, GatewayEvent::WelcomesMissed),
+        ] {
+            if *owed {
+                match events.try_send(signal) {
+                    Ok(()) => *owed = false,
+                    Err(TrySendError::Full(_)) => {}
+                    Err(TrySendError::Closed(_)) => return Delivered::Gone,
+                }
+            }
+        }
+        Delivered::Yes
+    }
+
+    /// Whether a signal is still owed.
+    pub(crate) fn owed(&self) -> bool {
+        self.sequences || self.welcomes
+    }
+
+    /// Drops `event` if its kind may be: a notification of a sequence,
+    /// which `FetchMessages` reads again, or a Welcome, which the next
+    /// `Ready` gives again. A closed list: every other kind, and any kind
+    /// added later, is never dropped (problem A of the check of the review
+    /// of task 10a).
+    fn drop_if_may(&mut self, event: &GatewayEvent) -> Delivered {
+        match event {
+            GatewayEvent::Sequenced(_) => {
+                self.sequences = true;
+                Delivered::Dropped
+            }
+            GatewayEvent::Welcome(_) => {
+                self.welcomes = true;
+                if let Some(dropped) = &self.dropped {
+                    dropped.store(true, Ordering::Release);
+                }
+                Delivered::Dropped
+            }
+            _ => Delivered::Overflow,
+        }
+    }
+}
+
+/// Hands an event to the client without ever waiting for it: the
 /// connection's loop keeps reading answers and sending heartbeats whatever
-/// the application does. When the queue is full, a notification of a
-/// sequence is dropped, and the application is told with
-/// [`GatewayEvent::EventsMissed`] first thing once there is room, so that it
-/// reads the sequences again; any other event closes the connection
-/// ([`Delivered::Overflow`]), whose next `Ready` gives it again.
-fn deliver(
+/// the client does. A notification of a sequence takes at most
+/// [`SEQUENCES_ROOM`] places of the queue; when it does not fit, it is
+/// dropped and the client told with [`GatewayEvent::EventsMissed`]; a
+/// Welcome that does not fit, with [`GatewayEvent::WelcomesMissed`]; any
+/// other event closes the connection ([`Delivered::Overflow`]), whose next
+/// `Ready` gives it again.
+pub(crate) fn deliver(
     events: &mpsc::Sender<GatewayEvent>,
     event: GatewayEvent,
-    missed: &mut bool,
+    missed: &mut Missed,
 ) -> Delivered {
     use mpsc::error::TrySendError;
-    let full = |event: &GatewayEvent, missed: &mut bool| {
-        if droppable(event) {
-            *missed = true;
-            Delivered::Dropped
-        } else {
-            Delivered::Overflow
-        }
-    };
-    if *missed {
-        match events.try_send(GatewayEvent::EventsMissed) {
-            Ok(()) => *missed = false,
-            Err(TrySendError::Full(_)) => return full(&event, missed),
-            Err(TrySendError::Closed(_)) => return Delivered::Gone,
-        }
+    if missed.tell(events) == Delivered::Gone {
+        return Delivered::Gone;
+    }
+    let used = events.max_capacity() - events.capacity();
+    if matches!(event, GatewayEvent::Sequenced(_))
+        && (missed.sequences || used >= SEQUENCES_ROOM.min(events.max_capacity()))
+    {
+        return missed.drop_if_may(&event);
+    }
+    if matches!(event, GatewayEvent::Welcome(_)) && missed.welcomes {
+        // In order: once one is dropped, the next Welcomes wait for the
+        // replay too.
+        return missed.drop_if_may(&event);
     }
     match events.try_send(event) {
         Ok(()) => Delivered::Yes,
-        Err(TrySendError::Full(event)) => full(&event, missed),
+        Err(TrySendError::Full(event)) => missed.drop_if_may(&event),
         Err(TrySendError::Closed(_)) => Delivered::Gone,
     }
 }
@@ -1272,7 +1369,9 @@ mod tests {
 
     /// Connects a gateway to `url`; requests wait `timeout` at most.
     async fn connected(url: Url, timeout: Duration) -> (Gateway, mpsc::Receiver<GatewayEvent>) {
-        let (gateway, mut events) = Gateway::start_with(url, B64(vec![0; 32]), timeout).unwrap();
+        let (gateway, mut events) =
+            Gateway::start_with(url, B64(vec![0; 32]), timeout, EVENT_QUEUE, Arc::default())
+                .unwrap();
         assert!(matches!(
             events.recv().await.unwrap(),
             GatewayEvent::Connected { .. }
@@ -1570,24 +1669,112 @@ mod tests {
         assert!(told.is_ok(), "the new device was never told");
     }
 
-    /// Problem A: the events that may be dropped are a closed list.
+    /// Problem A and the final review of 10b: the events that may be
+    /// dropped are a closed list, each with its own signal; a notification
+    /// of a sequence never takes more than its room.
     #[test]
-    fn only_notifications_of_sequences_may_be_dropped() {
-        assert!(droppable(&GatewayEvent::Sequenced(
-            proto::StoredMessage::default()
-        )));
+    fn only_sequences_and_welcomes_may_be_dropped_each_told() {
+        let (events, mut queue) = mpsc::channel(4);
+        let dropped = Arc::new(AtomicBool::new(false));
+        let mut missed = Missed::noting(Arc::clone(&dropped));
+        for _ in 0..4 {
+            assert_eq!(
+                deliver(&events, GatewayEvent::DeviceAdded(Uuid::nil()), &mut missed),
+                Delivered::Yes
+            );
+        }
+        assert_eq!(
+            deliver(
+                &events,
+                GatewayEvent::Sequenced(proto::StoredMessage::default()),
+                &mut missed
+            ),
+            Delivered::Dropped
+        );
+        assert_eq!(
+            deliver(
+                &events,
+                GatewayEvent::Welcome(proto::WelcomeEvent::default()),
+                &mut missed
+            ),
+            Delivered::Dropped
+        );
+        // Known at once, before its signal finds room.
+        assert!(dropped.load(Ordering::Acquire));
         for event in [
             GatewayEvent::DeviceAdded(Uuid::nil()),
             GatewayEvent::KeyPackagesLow { remaining: 1 },
             GatewayEvent::JoinConversation {
                 conversation_id: Uuid::nil(),
             },
-            GatewayEvent::Welcome(proto::WelcomeEvent::default()),
             GatewayEvent::EventsMissed,
             GatewayEvent::Disconnected,
         ] {
-            assert!(!droppable(&event), "{event:?}");
+            assert_eq!(
+                deliver(&events, event.clone(), &mut missed),
+                Delivered::Overflow,
+                "{event:?}"
+            );
         }
+        // Room again: each signal told, apart.
+        while queue.try_recv().is_ok() {}
+        assert!(missed.owed());
+        assert_eq!(missed.tell(&events), Delivered::Yes);
+        assert_eq!(queue.try_recv().unwrap(), GatewayEvent::EventsMissed);
+        assert_eq!(queue.try_recv().unwrap(), GatewayEvent::WelcomesMissed);
+        assert!(!missed.owed());
+    }
+
+    /// A new connection clears what the previous one dropped: its `Ready`
+    /// gives every Welcome again.
+    #[tokio::test]
+    async fn a_connection_clears_the_welcomes_dropped_before_it() {
+        let (url, _) = fake_instance(Box::new(|_| Some(Vec::new()))).await;
+        let dropped = Arc::new(AtomicBool::new(true));
+        let (_gateway, mut events) = Gateway::start_with(
+            url,
+            B64(vec![0; 32]),
+            Duration::from_secs(5),
+            EVENT_QUEUE,
+            Arc::clone(&dropped),
+        )
+        .unwrap();
+        assert!(matches!(
+            events.recv().await.unwrap(),
+            GatewayEvent::Connected { .. }
+        ));
+        assert!(!dropped.load(Ordering::Acquire));
+    }
+
+    /// Final review of 10b, minor 4: notifications of sequences take at most
+    /// their room of a queue, whatever room is left: past it they are
+    /// dropped, while other events still fit.
+    #[test]
+    fn notifications_of_sequences_keep_to_their_room() {
+        let (events, _queue) = mpsc::channel(SEQUENCES_ROOM + 10);
+        let mut missed = Missed::default();
+        for _ in 0..SEQUENCES_ROOM {
+            assert_eq!(
+                deliver(
+                    &events,
+                    GatewayEvent::Sequenced(proto::StoredMessage::default()),
+                    &mut missed
+                ),
+                Delivered::Yes
+            );
+        }
+        assert_eq!(
+            deliver(
+                &events,
+                GatewayEvent::Sequenced(proto::StoredMessage::default()),
+                &mut missed
+            ),
+            Delivered::Dropped
+        );
+        assert_eq!(
+            deliver(&events, GatewayEvent::DeviceAdded(Uuid::nil()), &mut missed),
+            Delivered::Yes
+        );
     }
 
     /// An answer is the request's payload, or the instance's refusal with

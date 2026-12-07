@@ -285,7 +285,7 @@ fn check_keys(
 ) -> Result<(), LeafError> {
     for (device, key) in new_leaves {
         if before.get(device).is_some_and(|known| known != key) {
-            return Err(LeafError::KeyChanged);
+            return Err(LeafError::KeyChanged(device.user_id));
         }
     }
     Ok(())
@@ -321,7 +321,7 @@ pub(crate) fn check_commit(
             if let Some(after) = path_leaf
                 && after != before
             {
-                return Err(LeafError::DeviceChanged.into());
+                return Err(LeafError::DeviceChanged(after.user_id).into());
             }
             Committer::Member(before)
         }
@@ -376,7 +376,7 @@ pub(crate) fn check_commit(
         .map(|(_, leaf)| leaf);
     for leaf in remaining.chain(added.iter().copied()) {
         if !devices.insert(leaf) {
-            return Err(LeafError::DuplicateDevice.into());
+            return Err(LeafError::DuplicateDevice(leaf.user_id).into());
         }
     }
 
@@ -548,8 +548,8 @@ mod tests {
             Alarm::Policy(PolicyError::ExternalProposalNotRemove)
         );
         assert_eq!(
-            refused(by_value(Kind::Add(Err(LeafError::Untrusted))), &[]),
-            Alarm::Leaf(LeafError::Untrusted)
+            refused(by_value(Kind::Add(Err(LeafError::Untrusted(BOB)))), &[]),
+            Alarm::Leaf(LeafError::Untrusted(BOB))
         );
         // Anything else, group context changes included (`entry` makes
         // them `Other`).
@@ -572,7 +572,7 @@ mod tests {
         // commit, so D is in it whatever the commit removes.
         assert_eq!(
             check_keys(&before, &[(d, vec![9; 32])]),
-            Err(LeafError::KeyChanged)
+            Err(LeafError::KeyChanged(ALICE))
         );
         // An honest resync keeps the key; a new device has none yet.
         assert_eq!(check_keys(&before, &[(d, vec![1; 32])]), Ok(()));

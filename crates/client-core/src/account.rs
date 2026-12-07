@@ -11,7 +11,7 @@
 //! the device, so signing in again finds it and its local store.
 
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use reqwest::Method;
 use tavern_crypto::identity::{
@@ -20,7 +20,7 @@ use tavern_crypto::identity::{
 };
 use tavern_crypto::local_store::{self, StoreKeyParts};
 use tavern_crypto::mls::key_package;
-use tavern_crypto::mls::{ClaimedKeyPackage, Roster, VerifiedLeaf};
+use tavern_crypto::mls::{ClaimedKeyPackage, LeafError, Roster, VerifiedLeaf};
 use tavern_crypto::opaque::client::{Login, Registration};
 use tavern_crypto::opaque::{ExportKey, Password};
 use tavern_crypto::recovery::RecoveryKey;
@@ -996,8 +996,10 @@ impl Client {
     /// excepted), and checks each one against the identity key this device
     /// trusts for that user (`roster`) and the device the instance named for
     /// it. Only a [`ClaimedKeyPackage`] can be added to a group. A package
-    /// that fails the checks fails the claim: the instance returned key
-    /// material that does not verify.
+    /// whose identity does not verify (another identity key, a user outside
+    /// the roster) fails the claim with [`ClientError::UntrustedKeyMaterial`]:
+    /// the instance returned key material that does not verify. A package
+    /// merely invalid (malformed, expired, another device's) is left out.
     pub async fn claim_key_packages(
         &self,
         user_id: Uuid,
@@ -1011,18 +1013,31 @@ impl Client {
                 self.auth(),
             )
             .await?;
-        claim
-            .key_packages
-            .into_iter()
-            .map(|served| {
-                let device = VerifiedLeaf {
-                    user_id: *user_id.as_bytes(),
-                    device_id: *served.device_id.as_bytes(),
-                };
-                key_package::validate_claimed(served.key_package.as_slice(), device, roster)
-                    .map_err(|_| ClientError::UntrustedKeyMaterial)
-            })
-            .collect()
+        // Each package on its own (review of 10b, important 1): one whose
+        // identity does not verify under the key this device trusts fails
+        // the claim (an alarm for the engine); one merely invalid is left
+        // out, its device joining later by external commit. The instance
+        // spent them all with the claim.
+        let mut valid = Vec::new();
+        for served in claim.key_packages {
+            let device = VerifiedLeaf {
+                user_id: *user_id.as_bytes(),
+                device_id: *served.device_id.as_bytes(),
+            };
+            match key_package::validate_claimed(served.key_package.as_slice(), device, roster) {
+                Ok(package) => valid.push(package),
+                Err(key_package::KeyPackageError::Leaf(
+                    LeafError::NotParticipant(_)
+                    | LeafError::Untrusted(_)
+                    | LeafError::KeyMismatch(_)
+                    | LeafError::UnsupportedVersion(_),
+                )) => return Err(ClientError::UntrustedKeyMaterial),
+                Err(error) => {
+                    tracing::warn!(%error, "a KeyPackage claimed is left out");
+                }
+            }
+        }
+        Ok(valid)
     }
 
     /// The user's friends, the requests they received and sent, and the
@@ -1191,14 +1206,50 @@ impl Client {
         ),
         ClientError,
     > {
-        use crate::gateway::GatewayEvent;
+        self.start_sync_sized(crate::gateway::EVENT_QUEUE, EVENTS_TO_ENGINE)
+            .await
+    }
+
+    /// Tests only: [`Client::start_sync`] with queues of these sizes, the
+    /// gateway's and the engine's (small, so that a replay overflows them).
+    #[cfg(feature = "test-faults")]
+    pub async fn start_sync_with_queues(
+        &self,
+        gateway: usize,
+        engine: usize,
+    ) -> Result<
+        (
+            crate::sync::SyncEngine,
+            tokio::sync::mpsc::Receiver<crate::sync::SyncEvent>,
+        ),
+        ClientError,
+    > {
+        self.start_sync_sized(gateway, engine).await
+    }
+
+    async fn start_sync_sized(
+        &self,
+        gateway_queue: usize,
+        engine_queue: usize,
+    ) -> Result<
+        (
+            crate::sync::SyncEngine,
+            tokio::sync::mpsc::Receiver<crate::sync::SyncEvent>,
+        ),
+        ClientError,
+    > {
+        use crate::gateway::{Delivered, GatewayEvent, Missed, deliver};
         let signing = crate::sync::Signing {
             key: self.device_key()?,
             certificate: self.certificate().await?,
         };
-        let (gateway, mut raw) = Gateway::start(
+        let welcomes_dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (gateway, mut raw) = Gateway::start_with(
             self.api().instance().gateway_url()?,
             self.session_token.clone(),
+            crate::gateway::REQUEST_TIMEOUT,
+            gateway_queue,
+            Arc::clone(&welcomes_dropped),
         )?;
         // Between the gateway and the engine: the clock's skew and the
         // upkeep of KeyPackages. Room for a whole replay of `Ready` (the
@@ -1206,7 +1257,7 @@ impl Client {
         // short, and an event that does not fit there closes the
         // connection; while the engine's reader writes a batch, the replay
         // waits here (task 10b, the replay of 500 Welcomes).
-        let (events, gateway_events) = tokio::sync::mpsc::channel(EVENTS_TO_ENGINE);
+        let (events, gateway_events) = tokio::sync::mpsc::channel(engine_queue);
         let client = self.duplicate();
         // What is due locally at once, connected or not; the whole upkeep
         // every hour whatever the connection, the first an hour from now
@@ -1228,8 +1279,27 @@ impl Client {
                 }
             },
         );
+        let forwarder_dropped = Arc::clone(&welcomes_dropped);
         tokio::spawn(async move {
-            while let Some(event) = raw.recv().await {
+            // As the gateway's own queue: notifications of sequences take a
+            // bounded room and are dropped beyond it (`EventsMissed`), a
+            // Welcome that does not fit is dropped (`WelcomesMissed`); any
+            // other event waits for room (final review of 10b, minor 4).
+            let mut missed = Missed::noting(forwarder_dropped);
+            let mut tick = tokio::time::interval(Duration::from_secs(1));
+            loop {
+                let event = tokio::select! {
+                    event = raw.recv() => match event {
+                        Some(event) => event,
+                        None => break,
+                    },
+                    _ = tick.tick(), if missed.owed() => {
+                        if missed.tell(&events) == Delivered::Gone {
+                            break;
+                        }
+                        continue;
+                    }
+                };
                 if let GatewayEvent::Connected { server_time_ms, .. } = &event {
                     let skew = i64::try_from(*server_time_ms)
                         .unwrap_or(i64::MAX)
@@ -1245,13 +1315,23 @@ impl Client {
                     let (client, events) = (client.duplicate(), events.clone());
                     tokio::spawn(async move { client.upkeep(&events).await });
                 }
-                if events.send(event).await.is_err() {
-                    break;
+                match deliver(&events, event.clone(), &mut missed) {
+                    Delivered::Yes | Delivered::Dropped => {}
+                    Delivered::Overflow => {
+                        if events.send(event).await.is_err() {
+                            break;
+                        }
+                    }
+                    Delivered::Gone => break,
                 }
             }
             hourly.abort();
         });
-        let live = Arc::new(crate::sync::Live::new(self.duplicate(), gateway));
+        let live = Arc::new(crate::sync::Live::new(
+            self.duplicate(),
+            gateway,
+            welcomes_dropped,
+        ));
         let (engine, received) = crate::sync::Engine::start(
             self.local.clone(),
             Arc::clone(&live),

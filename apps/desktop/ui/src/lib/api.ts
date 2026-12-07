@@ -168,6 +168,8 @@ export interface ConversationInfo {
   instanceTooOld: boolean;
   creationFailed: boolean;
   stalled: boolean;
+  /** A participant has no identity key this device trusts: read only, waiting. */
+  keysUnavailable: boolean;
   outgoing: Outgoing[];
 }
 
@@ -222,6 +224,8 @@ export function onConversationChanged(
 }
 
 export const api = {
+  /** Fails with `profile_in_use` when another window holds this profile. */
+  startupCheck: () => invoke<void>("startup_check"),
   probeInstance: (url: string) => invoke<InstanceProbe>("probe_instance", { url }),
   assessPassword: (password: string, handle: string, displayName: string) =>
     invoke<PasswordStrength>("assess_password", { password, handle, displayName }),

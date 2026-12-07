@@ -848,3 +848,39 @@ async fn an_instance_too_old_is_read_only() {
     assert!(sends(&instance).is_empty());
     stop(running.engine).await;
 }
+
+/// Final review of 10b, minor 7: a member's commit accepted, its number
+/// known but not read yet, is never sent again, whatever asks for a send.
+#[tokio::test(start_paused = true)]
+async fn an_acknowledged_commit_is_never_sent_again() {
+    let dm = Dm::new().await;
+    joined(&dm).await;
+    let instance = FakeInstance::of(&dm);
+    instance.takes_commits.store(true, Ordering::Release);
+    // Accepted at a number the sequence does not reach yet.
+    instance
+        .answers
+        .lock()
+        .unwrap()
+        .push_back(Ok(ServerPayload::CommitAck(proto::CommitAck {
+            seq: 99,
+            new_epoch: 2,
+            server_time_ms: NOW_MS,
+        })));
+    *instance.conversations.lock().unwrap() = vec![dm.listed().await];
+    let running = start(&dm, &instance);
+    running.gateway.send(connected(9)).await.unwrap();
+    until("acknowledged", || async {
+        pending(&dm)
+            .await
+            .is_some_and(|pending| pending.seq == Some(99))
+    })
+    .await;
+    for text in [b"one".to_vec(), b"two".to_vec()] {
+        running.engine.send_text(CONVERSATION, text).await.unwrap();
+    }
+    running.gateway.send(connected(9)).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert_eq!(instance.submitted.lock().unwrap().len(), 1, "sent once");
+    stop(running.engine).await;
+}
