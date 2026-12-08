@@ -412,26 +412,12 @@ async fn out_of_sync_twice_breaks_the_conversation() {
     .await;
     settled(&alice_sync, &bob_sync, conversation).await;
 
-    // Again: her state saved, a commit of Bob's laptop leaving, then rolled
-    // back.
+    // Again: her state saved, a commit of the group's (another device of
+    // Bob's joins, by its own external commit), then rolled back.
     alice_sync.stop().await;
     save_state(&alice).await;
     let alice_sync = start(&alice).await;
-    laptop.stop().await;
-    sqlx::query("UPDATE devices SET last_seen_at = now() - interval '40 days' WHERE id = $1")
-        .bind(laptop_device(&server, &bob).await)
-        .execute(&server.state.db)
-        .await
-        .unwrap();
-    // Counted before the removal: it may be committed at once.
-    let before = commits_on_server(&server, conversation).await;
-    removals::check(&server.state, conversation).await.unwrap();
-    until(
-        "the laptop's removal committed",
-        Duration::from_secs(60),
-        || async { commits_on_server(&server, conversation).await > before },
-    )
-    .await;
+    let desktop = second_device(&server, &bob, conversation).await;
     settled(&alice_sync, &bob_sync, conversation).await;
     alice_sync.stop().await;
     roll_state_back(&alice).await;
@@ -444,8 +430,9 @@ async fn out_of_sync_twice_breaks_the_conversation() {
     alice_sync
         .reaches(conversation, ConversationState::BrokenByResyncs)
         .await;
-    alice_sync.stop().await;
-    bob_sync.stop().await;
+    for running in [desktop, laptop, alice_sync, bob_sync] {
+        running.stop().await;
+    }
 }
 
 /// Bob's device other than his first.
