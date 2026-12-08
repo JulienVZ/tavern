@@ -24,7 +24,7 @@ Checked against the published crates and a throwaway program, not from memory.
 
 The 0.8 branch is ruled out: the server decodes MLS messages from every client, and two decoding advisories are fixed only in 0.9.
 
-RUSTSEC-2026-0173 is an "unmaintained" notice, not a vulnerability. `proc-macro-error2` 2.0.1 is a procedural macro, run at compile time only: `openmls` → `hpke-rs` 0.7 → `libcrux-sha3` 0.0.10 → `libcrux-intrinsics` → `core-models` → `hax-lib` → `hax-lib-macros` → `proc-macro-error2`. No upgrade exists. It is the successor of `proc-macro-error`, whose identical notice (RUSTSEC-2024-0370) `deny.toml` already ignores for Tauri's GTK stack.
+RUSTSEC-2026-0173 is an "unmaintained" notice, not a vulnerability. `proc-macro-error2` 2.0.1 is a procedural macro, run at compile time only: `openmls` → `hpke-rs` 0.7 → `libcrux-sha3` 0.0.10 → `libcrux-intrinsics` → `core-models` → `hax-lib` → `hax-lib-macros` → `proc-macro-error2`. No upgrade exists. It is the successor of `proc-macro-error`, whose identical notice (RUSTSEC-2024-0370) `deny.toml` then ignored for Tauri's GTK stack (an entry removed on 2026-12-08, when Tauri 2.13 left `proc-macro-error` behind).
 
 Licences: all within our list. Sources: crates.io only.
 

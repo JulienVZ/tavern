@@ -104,7 +104,6 @@ pnpm client alice-2    # a third one, and so on
    - **rusqlite, libsqlite3-sys, sqlcipher-src, openssl-src**: check that the CI passes on the three systems (it builds them on every push and pull request). The local store committed in `crates/client-core/fixtures/` must still open everywhere. An OpenSSL advisory means a client release ([ADR 0018](docs/adr/0018-local-store-encryption.md)).
    - **openmls, openmls_traits, openmls_rust_crypto**: pinned to exact versions, upgraded together. An upgrade can change the storage format of the MLS state: it needs the compatibility test of [ADR 0019](docs/adr/0019-mls-direct-messages.md) (section 13). The `RUSTSEC-2026-0173` entry of `deny.toml` goes as soon as `cargo deny` reports it as not encountered. `openmls_memory_storage` stays in `[dev-dependencies]` (a test enforces it). The server's stored public state must still load (`a_public_state_written_by_the_first_release_still_loads`, with its frozen fixture), and `crates/crypto/src/mls/no_storage.rs` is generated again from `openmls_traits`' `StorageProvider` if that trait changed (the file then no longer compiles).
    - **opaque-ke** and its curve crates: the `crypto-bigint is not linked` check of CI must stay green ([ADR 0011](docs/adr/0011-account-identity-and-primitives.md)).
-   - **zxcvbn**: the `chrono is not built for any shipped target` check of CI must stay green. Once a zxcvbn release drops chrono, that check fails on its wasm32 witness: remove the step and the `RUSTSEC-2026-0543` entry of `deny.toml`.
 
 ## Code conventions
 
