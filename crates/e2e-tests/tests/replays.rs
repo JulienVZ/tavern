@@ -15,9 +15,10 @@ use std::io::Write as _;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use tavern_client_core::{ConversationState, FaultCommit, GatewayEvent, SyncEvent};
+use tavern_client_core::{ConversationState, FaultCommit, SyncEvent};
 use tavern_e2e_tests::Server;
-use tavern_e2e_tests::messaging::{Person, Running, befriend, dm, person, start, until};
+use tavern_e2e_tests::messaging::{Person, Running, befriend, dm, person, person_at, start, until};
+use tavern_e2e_tests::proxy::Proxy;
 use uuid::Uuid;
 
 const LIMIT: Duration = Duration::from_secs(600);
@@ -69,22 +70,32 @@ async fn start_small(person: &Person, gateway: usize, engine: usize) -> Running 
     Running { sync, log }
 }
 
-/// Welcomes beyond the queues at a connection (queues of 16 places, 40
-/// Welcomes and Bob's real one last; a round keeps some twenty): dropped
-/// with their own signal; no barrier concluded while they are missing, so
-/// no external commit; the connection replayed once those kept are
-/// acknowledged, twice at most; never turned away (4007); Bob's Welcome
-/// joined.
+/// Welcomes beyond the queues at a connection (final review of 10b): queues
+/// of 16 places, 100 Welcomes, then Bob's real one; Alice behind the proxy,
+/// which counts the real `Hello`s (WebSocket upgrades), the close codes and
+/// the errors of the server. At each `Connected` the Welcomes still to
+/// acknowledge are counted: they decrease strictly, round after round, to
+/// none; each round moves on by at least the gateway's queue less its
+/// `Connected`, which bounds the rounds. As many upgrades as `Connected`,
+/// never a close 4007, never a `Hello` refused; no external commit, Bob's
+/// Welcome joined.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs PostgreSQL"]
-async fn welcomes_beyond_the_queues_are_replayed() {
+async fn welcomes_beyond_the_queues_converge() {
+    const QUEUE: usize = 16;
     let server = Server::spawn().await;
-    let (alice, bob) = (person(&server, "al").await, person(&server, "bo").await);
+    let proxy = Proxy::spawn(server.addr).await;
+    let (alice, bob) = (
+        person_at(&server, proxy.addr, "al").await,
+        person(&server, "bo").await,
+    );
     befriend(&alice, &bob).await;
     start(&alice).await.stop().await;
     let bob_sync = start(&bob).await;
-    waiting_welcomes(&server, &alice, 40).await;
-    // Bob's DM with Alice, away: its Welcome waits after the others.
+    waiting_welcomes(&server, &alice, 100).await;
+    // Bob's DM with Alice, away: its Welcome comes after the others, so it
+    // is dropped at the first round, while the list already shows Alice in
+    // the group.
     let conversation = dm(&bob_sync, &alice).await;
     until("Bob's creation", LIMIT, || async {
         bob_sync
@@ -94,27 +105,62 @@ async fn welcomes_beyond_the_queues_are_replayed() {
             .any(|sent| sent.kind == FaultCommit::Creation && sent.outcome == "accepted")
     })
     .await;
+    let upgrades_before = proxy.seen().upgrades;
 
-    let alice_sync = start_small(&alice, 16, 16).await;
-    until("every Welcome acknowledged", LIMIT, || async {
-        unacknowledged(&server, &alice).await == 0
-    })
-    .await;
+    let alice_sync = start_small(&alice, QUEUE, QUEUE).await;
+    // At each `Connected`: the Welcomes still to acknowledge.
+    let mut at_connected: Vec<i64> = Vec::new();
+    let started = Instant::now();
+    loop {
+        while alice_sync.connections() > at_connected.len() {
+            at_connected.push(unacknowledged(&server, &alice).await);
+        }
+        if unacknowledged(&server, &alice).await == 0 {
+            break;
+        }
+        assert!(
+            started.elapsed() < LIMIT,
+            "never all acknowledged: {at_connected:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     alice_sync
         .reaches(conversation, ConversationState::Joined)
         .await;
-    let events = alice_sync.events();
-    let connections = alice_sync.connections();
-    assert!(connections >= 2, "the queues overflowed: replayed");
+
+    // Strictly fewer at each round, to none; each round by at least the
+    // gateway's queue less its `Connected`: the rounds are bounded by it.
+    let mut left = at_connected.clone();
+    left.push(0);
+    let least = i64::try_from(QUEUE).unwrap() - 1;
     assert!(
-        connections <= 3,
-        "two replays at most: {connections} connections"
+        left.windows(2)
+            .all(|pair| pair[0] - pair[1] >= least.min(pair[0])),
+        "each round moves on by {least} at least, or to none: {at_connected:?}"
+    );
+    let rounds = at_connected.len() as i64;
+    assert!(rounds >= 2, "the queues overflowed: {at_connected:?}");
+    assert!(
+        rounds <= (at_connected[0] + least - 1) / least,
+        "{at_connected:?}"
+    );
+    let seen = proxy.seen();
+    assert_eq!(
+        seen.upgrades - upgrades_before,
+        at_connected.len(),
+        "a Hello per connection"
     );
     assert!(
-        !events
-            .iter()
-            .any(|event| matches!(event, SyncEvent::Gateway(GatewayEvent::SessionEnded(_)))),
-        "never turned away"
+        !seen.closes.contains(&4007),
+        "never closed for its pace: {:?}",
+        seen.closes
+    );
+    assert!(
+        !seen
+            .errors
+            .contains(&(tavern_protocol::gateway::v1::ErrorCode::RateLimited as i32)),
+        "never a Hello turned away: {:?}",
+        seen.errors
     );
     assert!(
         alice_sync
@@ -126,7 +172,7 @@ async fn welcomes_beyond_the_queues_are_replayed() {
     );
     writeln!(
         std::io::stdout(),
-        "MEASURE welcomes=41 queues=16 connections={connections}"
+        "MEASURE welcomes=101 queues={QUEUE} left_at_each_connection={at_connected:?}"
     )
     .unwrap();
     alice_sync.stop().await;

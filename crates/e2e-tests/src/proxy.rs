@@ -19,12 +19,24 @@ use tokio::net::{TcpListener, TcpStream};
 /// Which frames of the server to hold back: called on each, in order.
 pub type Rule = Box<dyn FnMut(&ServerPayload) -> bool + Send>;
 
+/// What the proxy saw of the server's side of the gateway.
+#[derive(Debug, Clone, Default)]
+pub struct Seen {
+    /// Connections upgraded to WebSocket (`101`): each a `Hello` sent.
+    pub upgrades: usize,
+    /// The close codes of the server's close frames.
+    pub closes: Vec<u16>,
+    /// The codes of the server's error frames (a `Hello` refused included).
+    pub errors: Vec<i32>,
+}
+
 /// The proxy, listening on its own address.
 pub struct Proxy {
     /// Where clients connect instead of the server.
     pub addr: SocketAddr,
     rule: Arc<Mutex<Option<Rule>>>,
     dropped: Arc<Mutex<Vec<ServerPayload>>>,
+    seen: Arc<Mutex<Seen>>,
 }
 
 impl Proxy {
@@ -34,15 +46,17 @@ impl Proxy {
         let addr = listener.local_addr().unwrap();
         let rule: Arc<Mutex<Option<Rule>>> = Arc::default();
         let dropped: Arc<Mutex<Vec<ServerPayload>>> = Arc::default();
-        let (matching, kept) = (Arc::clone(&rule), Arc::clone(&dropped));
+        let seen: Arc<Mutex<Seen>> = Arc::default();
+        let (matching, kept, noted) = (Arc::clone(&rule), Arc::clone(&dropped), Arc::clone(&seen));
         tokio::spawn(async move {
             while let Ok((client, _)) = listener.accept().await {
-                let (rule, kept) = (Arc::clone(&matching), Arc::clone(&kept));
+                let (rule, kept, noted) =
+                    (Arc::clone(&matching), Arc::clone(&kept), Arc::clone(&noted));
                 tokio::spawn(async move {
                     let Ok(upstream) = TcpStream::connect(server).await else {
                         return;
                     };
-                    relay(client, upstream, rule, kept).await;
+                    relay(client, upstream, rule, kept, noted).await;
                 });
             }
         });
@@ -50,7 +64,16 @@ impl Proxy {
             addr,
             rule,
             dropped,
+            seen,
         }
+    }
+
+    /// What the proxy saw so far.
+    pub fn seen(&self) -> Seen {
+        self.seen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// From now on, each frame of the gateway that `rule` matches never
@@ -74,6 +97,7 @@ async fn relay(
     upstream: TcpStream,
     rule: Arc<Mutex<Option<Rule>>>,
     dropped: Arc<Mutex<Vec<ServerPayload>>>,
+    seen: Arc<Mutex<Seen>>,
 ) {
     let (mut client_read, mut client_write) = client.into_split();
     let (mut upstream_read, mut upstream_write) = upstream.into_split();
@@ -81,7 +105,14 @@ async fn relay(
         let _ = tokio::io::copy(&mut client_read, &mut upstream_write).await;
         let _ = upstream_write.shutdown().await;
     });
-    let _ = downstream(&mut upstream_read, &mut client_write, &rule, &dropped).await;
+    let _ = downstream(
+        &mut upstream_read,
+        &mut client_write,
+        &rule,
+        &dropped,
+        &seen,
+    )
+    .await;
     let _ = client_write.shutdown().await;
     up.abort();
 }
@@ -93,6 +124,7 @@ async fn downstream(
     to: &mut (impl AsyncWriteExt + Unpin),
     rule: &Mutex<Option<Rule>>,
     dropped: &Mutex<Vec<ServerPayload>>,
+    seen: &Mutex<Seen>,
 ) -> std::io::Result<()> {
     let mut buffer = Vec::new();
     let mut chunk = [0u8; 16 * 1024];
@@ -108,6 +140,9 @@ async fn downstream(
         buffer.extend_from_slice(&chunk[..read]);
     };
     let upgraded = buffer.starts_with(b"HTTP/1.1 101");
+    if upgraded {
+        seen.lock().unwrap_or_else(PoisonError::into_inner).upgrades += 1;
+    }
     to.write_all(&buffer[..head_end]).await?;
     buffer.drain(..head_end);
     if !upgraded {
@@ -119,6 +154,22 @@ async fn downstream(
     loop {
         while let Some(frame) = next_frame(&buffer) {
             let bytes: Vec<u8> = buffer.drain(..frame.len).collect();
+            if frame.close && bytes.len() >= frame.header + 2 {
+                let code = u16::from_be_bytes([bytes[frame.header], bytes[frame.header + 1]]);
+                seen.lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .closes
+                    .push(code);
+            }
+            if frame.binary
+                && let Ok(decoded) = proto::ServerFrame::decode(&bytes[frame.header..])
+                && let Some(ServerPayload::Error(error)) = &decoded.payload
+            {
+                seen.lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .errors
+                    .push(error.code);
+            }
             if frame.binary
                 && let Ok(decoded) = proto::ServerFrame::decode(&bytes[frame.header..])
                 && let Some(payload) = decoded.payload
@@ -148,6 +199,8 @@ struct Frame {
     len: usize,
     header: usize,
     binary: bool,
+    /// A close frame, its code in the first two bytes of its payload.
+    close: bool,
 }
 
 fn next_frame(buffer: &[u8]) -> Option<Frame> {
@@ -155,6 +208,7 @@ fn next_frame(buffer: &[u8]) -> Option<Frame> {
         return None;
     }
     let binary = buffer[0] & 0x0f == 0x2;
+    let close = buffer[0] & 0x0f == 0x8;
     let masked = buffer[1] & 0x80 != 0;
     let (payload, mut header) = match buffer[1] & 0x7f {
         126 => (
@@ -175,5 +229,6 @@ fn next_frame(buffer: &[u8]) -> Option<Frame> {
         len,
         header,
         binary,
+        close,
     })
 }

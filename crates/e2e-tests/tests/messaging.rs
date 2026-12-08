@@ -1359,3 +1359,44 @@ async fn an_invalid_key_package_is_left_out_of_a_creation() {
         running.stop().await;
     }
 }
+
+/// Final verification of 10b: in a DM already set up, Bob's identity key
+/// changes on the instance while Alice is away. At her return the key it
+/// serves is not the one she pinned: the conversation is broken by an alarm
+/// that names Bob, and the pinned key is never replaced.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL"]
+async fn a_key_changed_while_away_breaks_the_dm() {
+    let server = Server::spawn().await;
+    let (alice, bob, alice_sync, bob_sync, conversation) = joined_dm(&server).await;
+    let trusted = pinned(&alice, bob.user_id()).await;
+    alice_sync.stop().await;
+    let other = tavern_crypto::identity::AccountRootSecret::generate()
+        .identity_key()
+        .unwrap()
+        .public()
+        .to_bytes()
+        .to_vec();
+    sqlx::query("UPDATE users SET identity_key = $2 WHERE id = $1")
+        .bind(bob.user_id())
+        .bind(&other)
+        .execute(&server.state.db)
+        .await
+        .unwrap();
+    let alice_sync = start(&alice).await;
+    alice_sync
+        .reaches(conversation, ConversationState::BrokenByAlarm)
+        .await;
+    assert!(
+        alarm_users(&alice)
+            .await
+            .contains(&bob.user_id().as_bytes().to_vec())
+    );
+    assert_eq!(
+        pinned(&alice, bob.user_id()).await,
+        trusted,
+        "never replaced"
+    );
+    alice_sync.stop().await;
+    bob_sync.stop().await;
+}
