@@ -34,11 +34,18 @@ impl Person {
     }
 }
 
-/// Logs of the test, filtered by `RUST_LOG` (nothing without it), for
-/// a test that fails.
+/// Logs of the test, shown only if it fails (the test writer: libtest
+/// keeps them with the test's output, threads it spawned included):
+/// filtered by `RUST_LOG`, else the warnings and every transition of the
+/// sync engines (`sync transition`), so that a failure tells its story
+/// (review of the plan of 10c).
 pub fn logs() {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+        tracing_subscriber::EnvFilter::new("warn,tavern_client_core::sync::transition=debug")
+    });
     let _ = tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_env_filter(filter)
+        .with_ansi(false)
         .with_test_writer()
         .try_init();
 }
@@ -233,4 +240,34 @@ where
         assert!(started.elapsed() < limit, "never: {what}");
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
+}
+
+/// Alice and Bob, friends, both running, their DM created by Alice and
+/// joined by both, each leaf updated.
+pub async fn joined_dm(server: &Server) -> (Person, Person, Running, Running, Uuid) {
+    let (alice, bob) = (person(server, "al").await, person(server, "bo").await);
+    befriend(&alice, &bob).await;
+    let (alice_sync, bob_sync) = (start(&alice).await, start(&bob).await);
+    let conversation = dm(&alice_sync, &bob).await;
+    alice_sync
+        .reaches(conversation, ConversationState::Joined)
+        .await;
+    bob_sync
+        .reaches(conversation, ConversationState::Joined)
+        .await;
+    settled(&alice_sync, &bob_sync, conversation).await;
+    (alice, bob, alice_sync, bob_sync, conversation)
+}
+
+/// Waits until both read each other's messages: every commit in flight
+/// merged on both sides.
+pub async fn settled(alice: &Running, bob: &Running, conversation: Uuid) {
+    let (ping, pong) = (
+        format!("ping-{}", Uuid::new_v4()),
+        format!("pong-{}", Uuid::new_v4()),
+    );
+    alice.sync.send_text(conversation, &ping).await.unwrap();
+    bob.reads(conversation, &ping).await;
+    bob.sync.send_text(conversation, &pong).await.unwrap();
+    alice.reads(conversation, &pong).await;
 }

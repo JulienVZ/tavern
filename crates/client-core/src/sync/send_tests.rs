@@ -378,6 +378,127 @@ async fn the_server_s_removal_is_committed_after_a_delay_and_merged_in_order() {
     stop(running.engine).await;
 }
 
+/// The review of the plan of 10c, its probe (the CI failure of
+/// `out_of_sync_twice_breaks_the_conversation`): the identity keys cannot
+/// be read for 5 seconds around the server's removal, the cache empty (the
+/// device just connected). The reading and the commit are tried again: the
+/// removal is committed once the keys can be read, never left aside.
+#[tokio::test(start_paused = true)]
+async fn the_removal_is_committed_although_the_keys_failed_around_it() {
+    let mut dm = Dm::new().await;
+    updated(&mut dm).await;
+    let instance = FakeInstance::of(&dm);
+    instance.takes_commits.store(true, Ordering::Release);
+    *instance.conversations.lock().unwrap() = vec![dm.listed().await];
+    let failing_until = Instant::now() + Duration::from_secs(5);
+    *instance.keys_fail_until.lock().unwrap() = Some(failing_until);
+    let running = start(&dm, &instance);
+    *instance.gateway.lock().unwrap() = Some(running.gateway.clone());
+    running.gateway.send(connected(9)).await.unwrap();
+    let removal = dm.server_removes_bob();
+    instance.sequence.lock().unwrap().push(removal.clone());
+    running
+        .gateway
+        .send(GatewayEvent::Sequenced(removal))
+        .await
+        .unwrap();
+    until("committed", || async {
+        !instance.submitted.lock().unwrap().is_empty()
+    })
+    .await;
+    assert!(
+        instance.keys_failed.load(Ordering::Acquire) > 0,
+        "it failed"
+    );
+    assert!(Instant::now() >= failing_until);
+    until("merged", || async { pending(&dm).await.is_none() }).await;
+    assert_eq!(kept_conversation(&dm).await.unwrap().cursor, 4);
+    assert_eq!(instance.submitted.lock().unwrap().len(), 1);
+    stop(running.engine).await;
+}
+
+/// The same for `build` alone: the removal already read before a restart
+/// (the cursor past it, no commit kept), and the keys failing for 5 seconds
+/// from the connection, when the pass builds the commit. `Build` comes
+/// again: committed.
+#[tokio::test(start_paused = true)]
+async fn a_build_whose_keys_failed_is_tried_again() {
+    let mut dm = Dm::new().await;
+    updated(&mut dm).await;
+    let removal = dm.server_removes_bob();
+    let (participants, keys, device) =
+        (dm.participants.clone(), dm.keys.clone(), dm.alice.device_id);
+    dm.alice
+        .store
+        .transaction(move |transaction| {
+            let conversation = kept::conversation(transaction, CONVERSATION)?.unwrap();
+            let reader = read::Reader {
+                device,
+                expected: super::testing::expected(&participants),
+                roster: &keys,
+                now_ms: NOW_MS,
+            };
+            read::read_batch(transaction, &reader, &conversation, None, &[removal])
+        })
+        .await
+        .unwrap();
+    assert_eq!(kept_conversation(&dm).await.unwrap().cursor, 3);
+    let instance = FakeInstance::of(&dm);
+    instance.takes_commits.store(true, Ordering::Release);
+    *instance.conversations.lock().unwrap() = vec![dm.listed().await];
+    let failing_until = Instant::now() + Duration::from_secs(5);
+    *instance.keys_fail_until.lock().unwrap() = Some(failing_until);
+    let running = start(&dm, &instance);
+    *instance.gateway.lock().unwrap() = Some(running.gateway.clone());
+    running.gateway.send(connected(9)).await.unwrap();
+    until("committed", || async {
+        !instance.submitted.lock().unwrap().is_empty()
+    })
+    .await;
+    assert!(
+        instance.keys_failed.load(Ordering::Acquire) > 0,
+        "it failed"
+    );
+    until("merged", || async { pending(&dm).await.is_none() }).await;
+    assert_eq!(kept_conversation(&dm).await.unwrap().cursor, 4);
+    stop(running.engine).await;
+}
+
+/// The reading alone: an instance in minor 8, where the engine reads and
+/// builds nothing (no `Build` to read first), a message of Bob's arrives
+/// while the keys cannot be read. The reading is tried again: read.
+#[tokio::test(start_paused = true)]
+async fn a_reading_whose_keys_failed_is_tried_again() {
+    let mut dm = Dm::new().await;
+    updated(&mut dm).await;
+    let instance = FakeInstance::of(&dm);
+    *instance.conversations.lock().unwrap() = vec![dm.listed().await];
+    *instance.keys_fail_until.lock().unwrap() = Some(Instant::now() + Duration::from_secs(5));
+    let running = start(&dm, &instance);
+    *instance.gateway.lock().unwrap() = Some(running.gateway.clone());
+    running.gateway.send(connected(8)).await.unwrap();
+    let message = dm.bob_sends(b"while the keys fail").await;
+    instance.sequence.lock().unwrap().push(message.clone());
+    running
+        .gateway
+        .send(GatewayEvent::Sequenced(message))
+        .await
+        .unwrap();
+    until("read", || async {
+        kept_conversation(&dm).await.unwrap().cursor == 3
+    })
+    .await;
+    assert!(
+        instance.keys_failed.load(Ordering::Acquire) > 0,
+        "it failed"
+    );
+    assert_eq!(
+        super::engine_tests::texts(&dm).await,
+        [(3, b"while the keys fail".to_vec())]
+    );
+    stop(running.engine).await;
+}
+
 /// Its acknowledgement lost, the commit is sent again as the same bytes;
 /// the instance gives the original acknowledgement, and the commit, found
 /// in the sequence by its hash, is merged once.

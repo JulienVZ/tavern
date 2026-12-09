@@ -428,6 +428,17 @@ struct Outgoing {
     replay_asked: bool,
 }
 
+/// The identity keys of a conversation's members.
+enum Keyring {
+    Keys(Keys),
+    /// A participant without a key this device trusts: the conversation
+    /// waits, never an alarm (review of 10b, minor 3).
+    Unavailable,
+    /// They could not be read now (the instance or the store failed): to
+    /// try again.
+    Unreadable,
+}
+
 /// What is tried again later and later while the gateway stays connected,
 /// one count per conversation and kind (review of a8b802d..da59e63, 2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1039,20 +1050,48 @@ impl<I: Instance> Shared<I> {
         }
     }
 
-    /// The instance's external sender key; `None` if it cannot be read now.
-    async fn external_sender(&self) -> Option<[u8; PUBLIC_KEY_LEN]> {
+    /// The instance's external sender key; `None` if it cannot be read now,
+    /// and then `again` is handed to the actor of `id` later and later
+    /// while connected: a need is never lost to a transient failure (review
+    /// of the plan of 10c, the CI failure of `out_of_sync_twice`).
+    async fn external_sender(
+        self: &Arc<Self>,
+        id: Uuid,
+        again: Input,
+    ) -> Option<[u8; PUBLIC_KEY_LEN]> {
         match self.instance.external_sender().await {
             Ok(key) => Some(key),
             Err(error) => {
                 tracing::warn!(%error, "cannot read the instance's external sender key");
+                self.retry(id, Retry::Commit, again);
                 None
             }
         }
     }
 
-    /// The identity keys of `members`, read once; `None` if they cannot
-    /// be read now.
-    async fn roster(self: &Arc<Self>, id: Uuid, members: &Members) -> Option<Keys> {
+    /// The identity keys of `members`, as [`Shared::roster`] reads them;
+    /// `None` if a key is unavailable (the conversation waits) or if they
+    /// cannot be read now, and then `again` is handed to the actor of `id`
+    /// later and later while connected.
+    async fn keys_or_retry(
+        self: &Arc<Self>,
+        id: Uuid,
+        members: &Members,
+        kind: Retry,
+        again: Input,
+    ) -> Option<Keys> {
+        match self.roster(id, members).await {
+            Keyring::Keys(keys) => Some(keys),
+            Keyring::Unavailable => None,
+            Keyring::Unreadable => {
+                self.retry(id, kind, again);
+                None
+            }
+        }
+    }
+
+    /// The identity keys of `members`, read once.
+    async fn roster(self: &Arc<Self>, id: Uuid, members: &Members) -> Keyring {
         let missing: Vec<Uuid> = {
             let keys = lock(&self.keys);
             members
@@ -1085,7 +1124,7 @@ impl<I: Instance> Shared<I> {
                 }
                 Err(error) => {
                     tracing::warn!(%error, "cannot read the identity keys");
-                    return None;
+                    return Keyring::Unreadable;
                 }
             }
         }
@@ -1111,7 +1150,11 @@ impl<I: Instance> Shared<I> {
         if changed {
             self.tell(SyncEvent::Conversation(id));
         }
-        (!unavailable).then_some(keys)
+        if unavailable {
+            Keyring::Unavailable
+        } else {
+            Keyring::Keys(keys)
+        }
     }
 
     /// Hands `event` to the application without waiting for it: a
@@ -1664,7 +1707,10 @@ async fn handle<I: Instance>(
             }
             if message.seq == current.cursor + 1 {
                 // In order: processed at once, no fetch.
-                return read_messages(shared, &current, std::slice::from_ref(message)).await;
+                if !read_messages(shared, &current, std::slice::from_ref(message)).await? {
+                    shared.retry(id, Retry::Read, Input::Read);
+                }
+                return Ok(());
             }
             // Ahead of the cursor: the numbers between are fetched first.
             if catch_up(shared, id).await? == Reading::Short {
@@ -1694,7 +1740,9 @@ async fn handle<I: Instance>(
             if catch_up(shared, id).await? == Reading::Short {
                 shared.retry(id, Retry::Read, Input::Read);
             }
-            if build(shared, id).await? {
+            // Kept now, or one kept already whose resend waited behind this
+            // `Build` (the same kind of retry): sent.
+            if build(shared, id).await? || has_pending(shared, id).await? {
                 flush(shared, id).await?;
             }
             Ok(())
@@ -1705,6 +1753,16 @@ async fn handle<I: Instance>(
         Input::External(kind) => external_commit(shared, id, *kind).await,
         Input::Report => report(shared, id).await,
     }
+}
+
+/// Whether a commit of `id` waits.
+async fn has_pending<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid) -> Result<bool, Failure> {
+    Ok(shared
+        .store
+        .transaction(move |transaction| {
+            Ok::<_, LocalStoreError>(kept::pending_commit(transaction, id)?.is_some())
+        })
+        .await?)
 }
 
 /// Whether a Welcome of `conversation` waits in the inbox.
@@ -1793,7 +1851,9 @@ async fn catch_up<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid) -> Result<Read
             return Ok(Reading::End);
         }
         let before = current.cursor;
-        read_messages(shared, &current, &batch.messages).await?;
+        if !read_messages(shared, &current, &batch.messages).await? {
+            return Ok(Reading::Short);
+        }
         let after = conversation(shared, id, (shared.now)()).await?;
         if after.state != current.state || after.cursor == before {
             return Ok(Reading::Stopped);
@@ -1805,17 +1865,20 @@ async fn catch_up<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid) -> Result<Read
 }
 
 /// One batch, in one transaction with the transition it stops on (review
-/// of a19dd6d..a8b802d, 1); the acknowledgement is grouped.
+/// of a19dd6d..a8b802d, 1); the acknowledgement is grouped. Returns false
+/// if the keys could not be read now: the caller tries again, as for a
+/// reading stopped short; a key unavailable waits.
 async fn read_messages<I: Instance>(
     shared: &Arc<Shared<I>>,
     current: &Conversation,
     messages: &[proto::StoredMessage],
-) -> Result<(), Failure> {
+) -> Result<bool, Failure> {
     let id = current.id;
     let members = lock(&shared.members).get(&id).cloned().unwrap_or_default();
-    let Some(roster) = shared.roster(id, &members).await else {
-        // The keys could not be read (offline): the next pass reads again.
-        return Ok(());
+    let roster = match shared.roster(id, &members).await {
+        Keyring::Keys(keys) => keys,
+        Keyring::Unavailable => return Ok(true),
+        Keyring::Unreadable => return Ok(false),
     };
     let before = current.cursor;
     let (current, messages) = (current.clone(), messages.to_vec());
@@ -1870,7 +1933,7 @@ async fn read_messages<I: Instance>(
         );
         later(shared, id, Input::Trigger(Trigger::CommitNeeded), delay);
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Whether this device's state of the group holds its own removal, which
@@ -1929,6 +1992,8 @@ async fn apply<I: Instance>(
 /// What a step does once its transaction is committed.
 fn perform<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid, before: &Conversation, step: Step) {
     tracing::debug!(
+        target: "tavern_client_core::sync::transition",
+        device = %shared.device,
         conversation = %id,
         from = ?before.state,
         to = ?step.conversation.state,
@@ -2061,13 +2126,7 @@ async fn create<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid) -> Result<(), Fa
     if current.state != State::Creating || shared.minor() < 9 {
         return Ok(());
     }
-    let has_pending = shared
-        .store
-        .transaction(move |transaction| {
-            Ok::<_, LocalStoreError>(kept::pending_commit(transaction, id)?.is_some())
-        })
-        .await?;
-    if has_pending {
+    if has_pending(shared, id).await? {
         return Box::pin(flush(shared, id)).await;
     }
     let members = lock(&shared.members).get(&id).cloned().unwrap_or_default();
@@ -2080,7 +2139,13 @@ async fn create<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid) -> Result<(), Fa
     {
         return Ok(());
     }
-    let Some(roster) = shared.roster(id, &members).await else {
+    // A key that cannot be read now, a claim or the external sender key
+    // that fails: tried again with `Flush`, which takes up whatever the
+    // state then needs, so that no wait hides another of the same kind.
+    let Some(roster) = shared
+        .keys_or_retry(id, &members, Retry::Commit, Input::Flush)
+        .await
+    else {
         return Ok(());
     };
     let mut claimed = Vec::new();
@@ -2119,13 +2184,28 @@ async fn create<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid) -> Result<(), Fa
                 )
                 .await;
             }
+            // Not reached, or failed on its side: tried again.
+            Err(
+                error @ (ClientError::Unreachable(_)
+                | ClientError::ServerError
+                | ClientError::Api {
+                    code: rest::ErrorCode::Internal,
+                    ..
+                }),
+            ) => {
+                tracing::warn!(%error, "cannot claim the KeyPackages of a creation");
+                shared.retry(id, Retry::Commit, Input::Flush);
+                return Ok(());
+            }
+            // Any other refusal (FORBIDDEN, between users who are not
+            // friends): its handling is task 10c's (review of its plan, I4).
             Err(error) => {
                 tracing::warn!(%error, "cannot claim the KeyPackages of a creation");
                 return Ok(());
             }
         }
     }
-    let Some(sender) = shared.external_sender().await else {
+    let Some(sender) = shared.external_sender(id, Input::Flush).await else {
         return Ok(());
     };
     let again = Arc::clone(shared);
@@ -2226,7 +2306,13 @@ enum Built {
 /// kept.
 async fn build<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid) -> Result<bool, Failure> {
     let members = lock(&shared.members).get(&id).cloned().unwrap_or_default();
-    let Some(roster) = shared.roster(id, &members).await else {
+    // The keys cannot be read now: the need is not lost, `Build` comes
+    // again (the CI failure of `out_of_sync_twice`, found by the review of
+    // the plan of 10c).
+    let Some(roster) = shared
+        .keys_or_retry(id, &members, Retry::Commit, Input::Build)
+        .await
+    else {
         return Ok(false);
     };
     let (now_ms, minor) = ((shared.now)(), shared.minor());
@@ -2801,10 +2887,15 @@ async fn join_by_welcome<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid) -> Resu
         return Ok(());
     }
     let members = lock(&shared.members).get(&id).cloned().unwrap_or_default();
-    let Some(roster) = shared.roster(id, &members).await else {
+    // Tried again with `Flush`, which hands a waiting Welcome to the rules
+    // of the inbox.
+    let Some(roster) = shared
+        .keys_or_retry(id, &members, Retry::Commit, Input::Flush)
+        .await
+    else {
         return Ok(());
     };
-    let Some(sender) = shared.external_sender().await else {
+    let Some(sender) = shared.external_sender(id, Input::Flush).await else {
         return Ok(());
     };
     let waiting: Vec<kept::InboxEntry> = shared
@@ -3048,10 +3139,13 @@ async fn external_commit<I: Instance>(
         }
     };
     let members = lock(&shared.members).get(&id).cloned().unwrap_or_default();
-    let Some(roster) = shared.roster(id, &members).await else {
+    let Some(roster) = shared
+        .keys_or_retry(id, &members, Retry::Commit, Input::External(kind))
+        .await
+    else {
         return Ok(());
     };
-    let Some(sender) = shared.external_sender().await else {
+    let Some(sender) = shared.external_sender(id, Input::External(kind)).await else {
         return Ok(());
     };
     let (again, now_ms, minor) = (Arc::clone(shared), (shared.now)(), shared.minor());

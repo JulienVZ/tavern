@@ -571,6 +571,10 @@ pub(crate) struct FakeInstance {
     pub(crate) changed_keys: Mutex<Vec<Uuid>>,
     /// Errors the next claims of KeyPackages get, in turn.
     pub(crate) claim_errors: Mutex<std::collections::VecDeque<ClientError>>,
+    /// Until then, reading identity keys fails (the instance answers 500),
+    /// and how many reads failed.
+    pub(crate) keys_fail_until: Mutex<Option<tokio::time::Instant>>,
+    pub(crate) keys_failed: AtomicUsize,
 }
 
 impl FakeInstance {
@@ -830,6 +834,15 @@ impl Instance for FakeInstance {
     }
 
     async fn identity_keys(&self, users: Vec<Uuid>) -> Result<super::TrustedKeys, ClientError> {
+        if self
+            .keys_fail_until
+            .lock()
+            .unwrap()
+            .is_some_and(|until| tokio::time::Instant::now() < until)
+        {
+            self.keys_failed.fetch_add(1, Ordering::AcqRel);
+            return Err(ClientError::ServerError);
+        }
         let keys = self.keys.lock().unwrap();
         let changed = self.changed_keys.lock().unwrap().clone();
         Ok(super::TrustedKeys {
