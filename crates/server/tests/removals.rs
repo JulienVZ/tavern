@@ -1150,6 +1150,12 @@ async fn a_report_that_a_group_cannot_be_joined_checks_it_at_once() {
     while let Some(event) = bob1.events.pop_front() {
         match event {
             ServerPayload::ProposalEvent(_) | ServerPayload::DeviceListChanged(_) => {}
+            // The DM's Welcome again: when the creation is accepted between
+            // its connection's registration and the Welcomes sent again
+            // after `Ready`, a device gets it twice (live, and sent again),
+            // as the protocol allows; it was processed and acknowledged
+            // (`Member::event` drops it the same way).
+            event if bob1.seen(&event) => {}
             ServerPayload::RecreateConversation(recreate) => {
                 told.push(Uuid::from_slice(&recreate.conversation_id).unwrap());
             }
