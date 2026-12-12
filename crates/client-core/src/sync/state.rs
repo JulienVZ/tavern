@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! The transition table of a conversation (ADR 0019, task 10b): a pure
+//! The transition table of a conversation (ADR 0019, tasks 10b and 10c): a pure
 //! function from a conversation, what happened, and what the engine knows
 //! of the instance, to the next state and what to do. The actor writes the
 //! new state in the transaction of the MLS operation that caused it, then
@@ -8,7 +8,10 @@
 
 use uuid::Uuid;
 
-use crate::local::sync::{AlarmCause, BrokenCause, CommitKind, Conversation, Report, State};
+use crate::local::sync::{
+    AlarmCause, BrokenCause, CommitKind, Conversation, Recreation, RecreationCause, Report,
+    ResyncRetry, State,
+};
 
 /// A day, in milliseconds.
 pub(crate) const DAY_MS: u64 = 24 * 60 * 60 * 1000;
@@ -26,13 +29,56 @@ pub(crate) const CREATIONS: u32 = 2;
 /// The count of refused creations goes back to zero on a change of
 /// circumstances at most once in this time (review of a19dd6d..a8b802d, 6).
 pub(crate) const CREATIONS_RESET_MS: u64 = DAY_MS;
+/// A leaf is updated at least this often (ADR 0019, section 9).
+pub(crate) const LEAF_PERIOD_MS: u64 = 7 * DAY_MS;
+/// A device updates its leaf after sending this many messages since its
+/// last update (decision 3 of task 10c).
+pub(crate) const MESSAGES_PER_UPDATE: u32 = 100;
 
 impl Conversation {
-    /// The conversation could not be created: this device creates no more
-    /// until the circumstances change or the user tries again.
+    /// The conversation could not be created (or recreated): this device
+    /// creates no more until the circumstances change or the user tries
+    /// again.
     pub(crate) fn creation_failed(&self) -> bool {
-        self.state == State::NoGroup && self.creations_refused >= CREATIONS
+        matches!(self.state, State::NoGroup | State::NeedsRecreation)
+            && self.creations_refused >= CREATIONS
     }
+
+    /// Whether this device's pending first commit is a recreation.
+    fn recreating(&self) -> bool {
+        self.state == State::Creating && self.recreation.is_some()
+    }
+}
+
+/// The recreation the list asks for (review of the plan of 10c, I1): the
+/// first generation of the instance generation after a restore if the
+/// conversation has no group, or one of an earlier instance generation;
+/// else the next generation of the listed one (a dead group). `None` past
+/// the generations that fit.
+pub(crate) fn recreation_asked(
+    listed_generation: Option<u64>,
+    instance_generation: u64,
+) -> Option<(u64, RecreationCause)> {
+    let restore = || {
+        tavern_protocol::group_generation::after_restore(instance_generation)
+            .map(|target| (u64::from(target), RecreationCause::Restore))
+    };
+    match listed_generation {
+        None => restore(),
+        Some(generation) if generation >> 16 < instance_generation => restore(),
+        Some(generation) => {
+            let current = u32::try_from(generation).ok()?;
+            tavern_protocol::group_generation::next(current)
+                .map(|target| (u64::from(target), RecreationCause::DeadGroup))
+        }
+    }
+}
+
+/// The cause of a change from generation `left` to `entered`, when the
+/// device did not make it itself: a restore if the instance generation
+/// changed (rule C).
+fn cause_of_change(left: u64, entered: u64) -> Option<RecreationCause> {
+    (entered >> 16 > left >> 16).then_some(RecreationCause::Restore)
 }
 
 /// What the engine knows of the instance and of the conversation's
@@ -48,6 +94,9 @@ pub(crate) struct Context {
     pub(crate) resyncs_month: u32,
     /// Whether a Welcome of the conversation waits in the inbox.
     pub(crate) welcome_waiting: bool,
+    /// The instance generation of the last `Connected` (review of the plan
+    /// of 10c, C: taken from the event, never from the store).
+    pub(crate) instance_generation: u64,
 }
 
 /// A conversation as `GET /v1/conversations` lists it.
@@ -93,7 +142,9 @@ pub(crate) enum Refusal {
 /// What happened to a conversation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Trigger {
-    /// `RecreateConversation`, or `needs_recreation: true` in the list.
+    /// `RecreateConversation`, or `GROUP_RECREATION_REQUIRED`: the list is
+    /// read again, and only the list starts a recreation (review of the plan
+    /// of 10c, I1).
     Recreate,
     /// A commit or a Welcome breaks the rules (`MlsError::is_alarm`): its
     /// cause, and the sender of the message that raised it when known.
@@ -162,6 +213,88 @@ pub(crate) enum Trigger {
     Reported(Answer),
     /// The time of a report to send again has come.
     ReportDue,
+    /// The old group's sequence was read to its end (review of the plan of
+    /// 10c, B): this device may claim from this time, by its rank.
+    OldRead { not_before_ms: u64 },
+    /// The conditions of a recreation are to be checked again: a pass, a
+    /// friendship or a device list that changed, the time of its rank.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "produced from commit 3 of task 10c")
+    )]
+    RecreationDue,
+    /// This device kept its recreation's commit (the old group deleted in
+    /// the same transaction).
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "produced from commit 3 of task 10c")
+    )]
+    RecreationKept,
+    /// The claim of a recreation was refused `FORBIDDEN`: the users are no
+    /// longer friends (review of the plan of 10c, I4).
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "produced from commit 3 of task 10c")
+    )]
+    ClaimRefused,
+    /// The old group read to its end, the device enters the later
+    /// generation the list shows (rule G).
+    Adopt { generation: u64, joined: bool },
+    /// The GroupInfo of an external commit is of a later generation than the
+    /// conversation's (review of the plan of 10c, I8).
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "produced from commit 2 of task 10c")
+    )]
+    LaterGroupInfo { generation: u64 },
+    /// Reading found a commit of a later generation of this conversation:
+    /// a recreation, never `OutOfSync`.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "produced from commit 2 of task 10c")
+    )]
+    LaterGeneration,
+    /// The user retries a conversation broken by its resyncs (decision 4).
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "produced from commit 3 of task 10c")
+    )]
+    RetryResync,
+    /// The user asks for the recreation of a conversation whose retry
+    /// failed (decision 4).
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "produced from commit 3 of task 10c")
+    )]
+    RecreateRequested,
+    /// The user lifted the alarm (task 11).
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "produced from commit 3 of task 10c")
+    )]
+    AlarmLifted,
+    /// The time to check the leaf's age has come (every 24 hours, and at
+    /// each `Connected`).
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "produced from commit 5 of task 10c")
+    )]
+    LeafCheck,
+    /// The instance accepted a message this device sent.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "produced from commit 5 of task 10c")
+    )]
+    MessageSent,
+}
+
+/// What follows the reading of an old group's sequence to its end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AfterOldRead {
+    /// The recreation is scheduled by this device's rank: `OldRead`.
+    Schedule,
+    /// The later generation is entered: `Adopt`.
+    Adopt { generation: u64, joined: bool },
 }
 
 /// What the actor does after writing the new state, in this order.
@@ -238,6 +371,28 @@ pub(crate) enum Action {
     Read,
     /// Pauses the outbox (a state refusal).
     PauseOutbox,
+    /// Reads the old group's sequence to its end, moving only the cursor
+    /// (review of the plan of 10c, B): no transition comes of what it
+    /// finds, a refusal or a sequence gone counts as its end; then what
+    /// follows.
+    ReadOld(AfterOldRead),
+    /// Checks, just before claiming, that no Welcome of the target waits
+    /// and that the list shows no generation as late (rule D), then claims
+    /// and builds the recreation, keeps it and deletes the old group in one
+    /// transaction (`RecreationKept`).
+    Recreate,
+    /// Deletes this device's own group at the recreation's target, before
+    /// the transition: its recreation was lost or abandoned.
+    DeleteTarget,
+    /// Sends the pending commit again, as the same bytes, after this wait
+    /// (`RATE_LIMITED`'s, review of the plan of 10c, I2).
+    ResendAfter { wait_ms: u32 },
+    /// Writes the line of the generation entered at `seq` (rule C).
+    GenerationLine {
+        seq: u64,
+        generation: u64,
+        cause: Option<RecreationCause>,
+    },
 }
 
 /// The next state, and what to do.
@@ -280,6 +435,26 @@ fn join_or_outside(conversation: &Conversation) -> State {
     }
 }
 
+/// The line of the generation entered at `seq`, if the device left an
+/// earlier one for it (rule C): the generation it left and why, noted when
+/// it left, or its recreation's, else the one it read before.
+fn generation_line(conversation: &Conversation, seq: u64, generation: u64) -> Option<Action> {
+    let (left, cause) = match (conversation.left, conversation.recreation) {
+        (Some(left), _) => left,
+        (None, Some(recreation)) => (conversation.generation, Some(recreation.cause)),
+        // A device that read an earlier generation (never a new one).
+        (None, None) if conversation.cursor > 0 && generation > conversation.generation => {
+            (conversation.generation, None)
+        }
+        (None, None) => return None,
+    };
+    (generation > left).then(|| Action::GenerationLine {
+        seq,
+        generation,
+        cause: cause.or_else(|| cause_of_change(left, generation)),
+    })
+}
+
 /// Joined by a Welcome, from any state that processes one.
 fn joined_by_welcome(
     conversation: &Conversation,
@@ -287,8 +462,11 @@ fn joined_by_welcome(
     joined_seq: u64,
     generation: u64,
 ) -> Step {
+    let line = generation_line(conversation, joined_seq, generation);
     let mut next = conversation.clone();
     next.generation = generation;
+    next.recreation = None;
+    next.left = None;
     next.cursor = joined_seq;
     next.acked_seq = next.acked_seq.min(joined_seq);
     next.tries = None;
@@ -300,11 +478,145 @@ fn joined_by_welcome(
     if pending.is_some() {
         actions.push(Action::DropPendingCommit);
     }
+    actions.extend(line);
     // Read first: the leaf's update is built at the group's epoch, never at
     // the Welcome's when other commits followed it (the creator's own
     // update does, at once).
     actions.extend([Action::Read, Action::UpdateDue]);
     Step::to(&next, State::Joined, &actions)
+}
+
+/// The list asks for a recreation (review of the plan of 10c, I1 and I2):
+/// its target from the list and the instance generation of `Connected`.
+fn needs_recreation(
+    conversation: &Conversation,
+    pending: Option<CommitKind>,
+    context: Context,
+    listed: Listed,
+) -> Step {
+    let mut next = conversation.clone();
+    next.read_only = listed.read_only;
+    let Some((target, cause)) = recreation_asked(
+        listed.group.map(|(generation, _)| generation),
+        context.instance_generation,
+    ) else {
+        return Step::stay(&next);
+    };
+    let same = conversation
+        .recreation
+        .is_some_and(|recreation| recreation.target == target);
+    // Its own recreation at that target waits for its answer, never
+    // abandoned for new claims (I2).
+    if conversation.recreating() && same {
+        return Step::stay(&next);
+    }
+    // Checked again at each pass (review of the plan of 10c, minor 6).
+    if conversation.state == State::NeedsRecreation && same {
+        return recreation_due(&next, context);
+    }
+    let mut actions = Vec::new();
+    if pending.is_some() {
+        actions.push(Action::DropPendingCommit);
+    }
+    if conversation.recreating() {
+        actions.push(Action::DeleteTarget);
+    } else if conversation.state == State::Creating {
+        actions.push(Action::DeleteGroup);
+    }
+    next.recreation = Some(Recreation {
+        target,
+        cause,
+        not_before_ms: None,
+        old_read: false,
+    });
+    next.creations_refused = 0;
+    next.tries = None;
+    next.failed_epoch = None;
+    next.report = Report::None;
+    next.report_sends = 0;
+    next.resync_retry = ResyncRetry::None;
+    actions.push(Action::ReadOld(AfterOldRead::Schedule));
+    Step::to(&next, State::NeedsRecreation, &actions)
+}
+
+/// The conditions of a recreation checked again (review of the plan of
+/// 10c, minor 6): the old sequence read, writable, an instance that takes
+/// it, not given up, and this device's time by its rank. The connection
+/// and the keys are the engine's to check.
+fn recreation_due(conversation: &Conversation, context: Context) -> Step {
+    let Some(recreation) = conversation.recreation else {
+        return Step::stay(conversation);
+    };
+    if !recreation.old_read {
+        return Step::to(
+            conversation,
+            conversation.state,
+            &[Action::ReadOld(AfterOldRead::Schedule)],
+        );
+    }
+    if conversation.read_only
+        || context.minor < 9
+        || conversation.creation_failed()
+        || recreation
+            .not_before_ms
+            .is_none_or(|at| context.now_ms < at)
+    {
+        return Step::stay(conversation);
+    }
+    Step::to(conversation, conversation.state, &[Action::Recreate])
+}
+
+/// The device enters the later generation `generation` (rule G), the old
+/// group read to its end and deleted, no gap written and no resync counted:
+/// it waits for its Welcome, with its own barrier, or joins by external
+/// commit.
+fn adopt(
+    conversation: &Conversation,
+    pending: Option<CommitKind>,
+    context: Context,
+    generation: u64,
+    joined: bool,
+) -> Step {
+    let mut next = conversation.clone();
+    let cause = conversation
+        .recreation
+        .map(|recreation| recreation.cause)
+        .or_else(|| cause_of_change(conversation.generation, generation));
+    next.left = Some(
+        conversation
+            .left
+            .unwrap_or((conversation.generation, cause)),
+    );
+    next.generation = generation;
+    next.recreation = None;
+    next.resync_retry = ResyncRetry::None;
+    next.creations_refused = 0;
+    next.tries = None;
+    next.failed_epoch = None;
+    next.report = Report::None;
+    next.report_sends = 0;
+    let mut actions = Vec::new();
+    if pending.is_some() {
+        actions.push(Action::DropPendingCommit);
+    }
+    if conversation.recreating() {
+        actions.push(Action::DeleteTarget);
+    } else {
+        actions.push(Action::DeleteGroup);
+    }
+    if joined {
+        actions.push(Action::Barrier);
+        return Step::to(
+            &next,
+            State::AwaitingWelcome,
+            &then_inbox(context, &actions),
+        );
+    }
+    if !next.read_only && context.minor >= 9 {
+        actions.push(Action::ExternalCommit(CommitKind::Join));
+        return Step::to(&next, State::Joining, &actions);
+    }
+    Step::to(&next, State::Outside, &actions)
 }
 
 /// `actions`, then the inbox's Welcomes if one waits.
@@ -347,7 +659,15 @@ pub(crate) fn step(
     let alarmed = state == State::Broken(BrokenCause::Alarm);
     // Global transitions, before any other.
     match trigger {
-        Trigger::Recreate if alarmed => {
+        Trigger::Recreate
+        | Trigger::Listed(Listed {
+            needs_recreation: true,
+            ..
+        })
+        | Trigger::CommitAnswered(Answer::Refused {
+            code: Refusal::GroupRecreationRequired,
+            ..
+        }) if alarmed => {
             // Nothing takes a conversation out of an alarm by itself
             // (review of a19dd6d..a8b802d, 2): the recreation is noted, and
             // applied once the user lifted the alarm (task 11).
@@ -355,16 +675,14 @@ pub(crate) fn step(
             next.recreation_requested = true;
             return Step::stay(&next);
         }
-        Trigger::Recreate => {
-            if matches!(state, State::NeedsRecreation) {
-                return Step::stay(conversation);
-            }
-            let mut actions = Vec::new();
-            if pending.is_some() {
-                actions.push(DropPendingCommit);
-            }
-            return Step::to(conversation, State::NeedsRecreation, &actions);
-        }
+        // Told to recreate, or refused for a group the instance no longer
+        // takes (to recreate, or recreated since: the same code): only the
+        // list starts a recreation (review of the plan of 10c, I1).
+        Trigger::Recreate
+        | Trigger::CommitAnswered(Answer::Refused {
+            code: Refusal::GroupRecreationRequired,
+            ..
+        }) => return Step::to(conversation, state, &[ReadList]),
         Trigger::Alarm {
             cause,
             device,
@@ -381,16 +699,12 @@ pub(crate) fn step(
             });
             return Step::to(conversation, State::Broken(BrokenCause::Alarm), &actions);
         }
-        Trigger::Listed(Listed {
-            needs_recreation: true,
-            ..
-        })
-        | Trigger::CommitAnswered(Answer::Refused {
-            code: Refusal::GroupRecreationRequired,
-            ..
-        }) => {
-            return step(conversation, pending, context, Trigger::Recreate);
-        }
+        Trigger::Listed(
+            listed @ Listed {
+                needs_recreation: true,
+                ..
+            },
+        ) => return needs_recreation(conversation, pending, context, listed),
         _ => {}
     }
     // The read-only flag follows the list in every state; it changes
@@ -400,36 +714,45 @@ pub(crate) fn step(
         conversation.read_only = listed.read_only;
     }
     let conversation = &conversation;
-    // A later generation in the list (review of a19dd6d..a8b802d, minor 4):
-    // recreated by another device, its Welcome perhaps dropped from a full
-    // inbox. The earlier group is deleted; the device waits for a Welcome
-    // (with its own barrier) or joins by external commit.
+    // A later generation in the list (rule G; review of a19dd6d..a8b802d,
+    // minor 4): recreated by another device, its Welcome perhaps dropped
+    // from a full inbox. Compared with the generation this device holds
+    // (review of the plan of 10c, A). The old group's sequence is read to
+    // its end first, then the device enters the later generation.
     if let Trigger::Listed(listed) = trigger
         && let Some((generation, _)) = listed.group
-        && generation > conversation.generation
-        && !matches!(state, State::NoGroup | State::Creating)
         && !alarmed
     {
-        let mut next = conversation.clone();
-        next.generation = generation;
-        next.tries = None;
-        next.failed_epoch = None;
-        next.report = Report::None;
-        next.report_sends = 0;
-        let mut actions = Vec::new();
-        if pending.is_some() {
-            actions.push(DropPendingCommit);
+        if conversation.recreating() {
+            let target = conversation
+                .recreation
+                .map_or(conversation.generation, |recreation| recreation.target);
+            // Equal: its own recreation's answer decides (A). Later: lost to
+            // a later one; its old group was read and deleted already.
+            if generation > target {
+                return adopt(conversation, pending, context, generation, listed.joined);
+            }
+            return Step::stay(conversation);
         }
-        actions.push(DeleteGroup);
-        if listed.joined {
-            actions.push(Barrier);
-            return Step::to(&next, State::AwaitingWelcome, &actions);
+        if generation > conversation.generation
+            && !matches!(state, State::NoGroup | State::Creating)
+        {
+            return Step::to(
+                conversation,
+                state,
+                &[ReadOld(AfterOldRead::Adopt {
+                    generation,
+                    joined: listed.joined,
+                })],
+            );
         }
-        next.state = State::Outside;
-        let mut joined = step(&next, None, context, trigger);
-        actions.extend(joined.actions);
-        joined.actions = actions;
-        return joined;
+    }
+    // The old group read, the later generation entered (rule G).
+    if let Trigger::Adopt { generation, joined } = trigger {
+        if generation > conversation.generation && !alarmed {
+            return adopt(conversation, pending, context, generation, joined);
+        }
+        return Step::stay(conversation);
     }
     match (state, trigger) {
         // An alarm: no way out by itself (review of a19dd6d..a8b802d, 2).
@@ -439,7 +762,103 @@ pub(crate) fn step(
         (State::Broken(BrokenCause::Alarm), Trigger::Welcome) => {
             Step::to(conversation, state, &[DropWelcomes])
         }
+        // The user lifted the alarm (task 11; review of the plan of 10c,
+        // minor 7): the local group is deleted and the device is outside;
+        // the list then decides, the members all checked again as it joins.
+        // A recreation noted meanwhile is applied only if the list still
+        // asks for it.
+        (State::Broken(BrokenCause::Alarm), Trigger::AlarmLifted) => {
+            let mut next = conversation.clone();
+            next.recreation_requested = false;
+            next.recreation = None;
+            next.tries = None;
+            next.failed_epoch = None;
+            Step::to(&next, State::Outside, &[DeleteGroup, ReadList])
+        }
         (State::Broken(BrokenCause::Alarm), _) => Step::stay(conversation),
+        // Broken by its resyncs (decision 4 of task 10c): the user's retry
+        // resyncs once, counted, past the bounds for this one time (M5).
+        (State::Broken(BrokenCause::ResyncBounds), Trigger::RetryResync)
+            if !conversation.read_only && context.minor >= 9 =>
+        {
+            let mut next = conversation.clone();
+            next.resync_retry = ResyncRetry::Trying;
+            next.tries = None;
+            next.failed_epoch = None;
+            Step::to(
+                &next,
+                State::Resyncing,
+                &[RecordResync, ExternalCommit(CommitKind::Resync)],
+            )
+        }
+        // Its retry failed: the recreation the user asks for, at the next
+        // generation, by this device at once (rank 0, review of the plan of
+        // 10c, minor 2).
+        (State::Broken(BrokenCause::ResyncBounds), Trigger::RecreateRequested)
+            if conversation.resync_retry == ResyncRetry::Failed =>
+        {
+            let Some(target) = u32::try_from(conversation.generation)
+                .ok()
+                .and_then(tavern_protocol::group_generation::next)
+            else {
+                return Step::stay(conversation);
+            };
+            let mut next = conversation.clone();
+            next.resync_retry = ResyncRetry::None;
+            next.creations_refused = 0;
+            next.recreation = Some(Recreation {
+                target: u64::from(target),
+                cause: RecreationCause::UserRequest,
+                not_before_ms: None,
+                old_read: false,
+            });
+            Step::to(
+                &next,
+                State::NeedsRecreation,
+                &[ReadOld(AfterOldRead::Schedule)],
+            )
+        }
+
+        // --- Needs a recreation (task 10c) ---
+        // While the old sequence is read, what it finds changes nothing
+        // (review of the plan of 10c, B): the catch-all below.
+        (State::NeedsRecreation, Trigger::OldRead { not_before_ms }) => {
+            let mut next = conversation.clone();
+            if let Some(recreation) = next.recreation.as_mut() {
+                recreation.old_read = true;
+                recreation.not_before_ms = Some(not_before_ms);
+            }
+            recreation_due(&next, context)
+        }
+        (State::NeedsRecreation, Trigger::RecreationDue) => recreation_due(conversation, context),
+        (State::NeedsRecreation, Trigger::RecreationKept) if conversation.recreation.is_some() => {
+            Step::to(conversation, State::Creating, &[])
+        }
+        // The claim refused `FORBIDDEN`: no longer friends (I4). Read-only,
+        // no claim until the friendship changes and the list says so.
+        (State::NeedsRecreation, Trigger::ClaimRefused) => {
+            let mut next = conversation.clone();
+            next.read_only = true;
+            Step::stay(&next)
+        }
+        // Given up after its refusals: tried again on a change of
+        // circumstances at most once a day, or when the user asks.
+        (State::NeedsRecreation, Trigger::CircumstancesChanged)
+            if conversation.creation_failed()
+                && conversation
+                    .creations_reset_at_ms
+                    .is_none_or(|at| context.now_ms >= at.saturating_add(CREATIONS_RESET_MS)) =>
+        {
+            let mut next = conversation.clone();
+            next.creations_refused = 0;
+            next.creations_reset_at_ms = Some(context.now_ms);
+            Step::to(&next, state, &[ReadList])
+        }
+        (State::NeedsRecreation, Trigger::RetryCreation) if conversation.creation_failed() => {
+            let mut next = conversation.clone();
+            next.creations_refused = 0;
+            recreation_due(&next, context)
+        }
         // Otherwise a broken conversation (too many resyncs, not a security
         // event), or one to recreate, takes a Welcome (the rules of the
         // inbox: in practice a later generation, recreated by another
@@ -510,6 +929,121 @@ pub(crate) fn step(
             next.creations_refused = 0;
             Step::to(&next, State::Creating, &[Create])
         }
+
+        // --- Creating: this device's recreation (task 10c) ---
+        // Accepted: the recreation is its own; the conversation now holds
+        // the target generation (review of the plan of 10c, A).
+        (State::Creating, Trigger::CommitAnswered(Answer::Accepted { seq }))
+            if conversation.recreating() =>
+        {
+            let recreation = conversation.recreation.unwrap_or(Recreation {
+                target: conversation.generation,
+                cause: RecreationCause::DeadGroup,
+                not_before_ms: None,
+                old_read: true,
+            });
+            let mut next = conversation.clone();
+            next.generation = recreation.target;
+            next.recreation = None;
+            next.left = None;
+            next.creations_refused = 0;
+            next.cursor = seq;
+            next.acked_seq = next.acked_seq.min(seq);
+            Step::to(
+                &next,
+                State::Joined,
+                &then_inbox(
+                    context,
+                    &[
+                        MergePendingCommit { seq },
+                        GenerationLine {
+                            seq,
+                            generation: recreation.target,
+                            cause: Some(recreation.cause),
+                        },
+                        UpdateDue,
+                    ],
+                ),
+            )
+        }
+        // `RATE_LIMITED` (the hourly limit of a user's request): the same
+        // bytes after the wait, never a new claim (I2).
+        (
+            State::Creating,
+            Trigger::CommitAnswered(Answer::Refused {
+                code: Refusal::RateLimited,
+                retry_after_ms,
+            }),
+        ) if conversation.recreating() => Step::to(
+            conversation,
+            state,
+            &[ResendAfter {
+                wait_ms: retry_after_ms,
+            }],
+        ),
+        // Lost to another device's recreation at the same target (A): its
+        // own group at the target deleted, the old sequence not read again;
+        // then its Welcome, or the list (with a barrier) decides.
+        (
+            State::Creating,
+            Trigger::CommitAnswered(Answer::Refused {
+                code: Refusal::StaleEpoch,
+                ..
+            }),
+        ) if conversation.recreating() => {
+            let recreation = conversation.recreation;
+            let mut next = conversation.clone();
+            next.left = Some((
+                conversation.generation,
+                recreation.map(|recreation| recreation.cause),
+            ));
+            next.generation = recreation.map_or(conversation.generation, |r| r.target);
+            next.recreation = None;
+            next.creations_refused = 0;
+            Step::to(
+                &next,
+                State::AwaitingWelcome,
+                &then_inbox(context, &[DropPendingCommit, DeleteTarget, Barrier]),
+            )
+        }
+        (
+            State::Creating,
+            Trigger::CommitAnswered(Answer::Refused {
+                code: Refusal::NotFriends | Refusal::Blocked,
+                ..
+            }),
+        ) if conversation.recreating() => {
+            let mut next = conversation.clone();
+            next.read_only = true;
+            Step::to(
+                &next,
+                State::NeedsRecreation,
+                &[DropPendingCommit, DeleteTarget],
+            )
+        }
+        (
+            State::Creating,
+            Trigger::CommitAnswered(Answer::Refused {
+                code: Refusal::InvalidCommit,
+                ..
+            }),
+        ) if conversation.recreating() => {
+            // Made again once with new KeyPackages, then given up until the
+            // circumstances change or the user asks (as a creation).
+            let mut next = conversation.clone();
+            next.creations_refused = next.creations_refused.saturating_add(1);
+            let actions = if next.creations_refused >= CREATIONS {
+                then_inbox(context, &[DropPendingCommit, DeleteTarget])
+            } else {
+                vec![DropPendingCommit, DeleteTarget, Recreate]
+            };
+            Step::to(&next, State::NeedsRecreation, &actions)
+        }
+        (State::Creating, Trigger::PendingExpired) if conversation.recreating() => Step::to(
+            conversation,
+            State::NeedsRecreation,
+            &[DropPendingCommit, DeleteTarget, ReadList],
+        ),
 
         // --- Creating ---
         (State::Creating, Trigger::CommitAnswered(Answer::Accepted { seq })) => {
@@ -668,6 +1202,33 @@ pub(crate) fn step(
         (State::Joined, Trigger::CommitNeeded) if pending.is_none() => {
             Step::to(conversation, state, &[RebuildPendingCommit])
         }
+        // The leaf at least every 7 days, and after 100 messages this device
+        // sent (decision 3 of task 10c).
+        (State::Joined, Trigger::LeafCheck) => {
+            if conversation
+                .leaf_updated_at_ms
+                .is_none_or(|at| context.now_ms >= at.saturating_add(LEAF_PERIOD_MS))
+            {
+                Step::to(conversation, state, &[UpdateDue])
+            } else {
+                Step::stay(conversation)
+            }
+        }
+        (State::Joined, Trigger::MessageSent) => {
+            let mut next = conversation.clone();
+            next.sent_since_update = next.sent_since_update.saturating_add(1);
+            if next.sent_since_update >= MESSAGES_PER_UPDATE {
+                Step::to(&next, state, &[UpdateDue])
+            } else {
+                Step::stay(&next)
+            }
+        }
+        // A commit of a later generation of this conversation in the
+        // sequence: a recreation (never `OutOfSync`); the list says which.
+        (
+            State::Joined | State::BeingRemoved { .. } | State::AwaitingWelcome,
+            Trigger::LaterGeneration,
+        ) => Step::to(conversation, state, &[ReadList]),
         (State::Joined, Trigger::CommitAnswered(Answer::Accepted { seq })) => {
             // A member's commit merges when the reading reaches its number
             // (invariant 4): recorded, and the sequence read at once, even
@@ -746,6 +1307,7 @@ pub(crate) fn step(
 
         // --- Resyncing and joining ---
         (State::Resyncing | State::Joining, Trigger::CommitAnswered(Answer::Accepted { seq })) => {
+            let line = generation_line(conversation, seq, conversation.generation);
             let mut next = conversation.clone();
             next.tries = None;
             next.failed_epoch = None;
@@ -753,17 +1315,82 @@ pub(crate) fn step(
             next.report_sends = 0;
             next.cursor = seq;
             next.acked_seq = next.acked_seq.min(seq);
-            // A leaf from an external commit: no update due. A Welcome that
-            // waited for the outcome is dropped. The numbers missed are a
-            // visible gap, after a resync or when a device that was a
-            // member comes back (its cursor past 0); a new device has no
-            // history before it joined (ADR 0006).
-            let actions: &[Action] = if state == State::Resyncing || conversation.cursor > 0 {
-                &[WriteGap, MergePendingCommit { seq }, Read]
+            next.left = None;
+            next.resync_retry = ResyncRetry::None;
+            // A leaf from an external commit, fresh: its update counted
+            // from now (review of the plan of 10c, m4).
+            next.leaf_updated_at_ms = Some(context.now_ms);
+            next.sent_since_update = 0;
+            // A Welcome that waited for the outcome is dropped. The numbers
+            // missed are a visible gap, after a resync or when a device that
+            // was a member comes back (its cursor past 0); a new device has
+            // no history before it joined (ADR 0006). Never across a change
+            // of generation: its line says that messages may be missing
+            // (m3; review of the plan of 10c, B).
+            let mut actions = Vec::new();
+            match line {
+                Some(line) => actions.push(line),
+                None if state == State::Resyncing || conversation.cursor > 0 => {
+                    actions.push(WriteGap);
+                }
+                None => {}
+            }
+            actions.extend([MergePendingCommit { seq }, Read]);
+            Step::to(&next, State::Joined, &then_inbox(context, &actions))
+        }
+        // The user's retry failed (decision 4; review of the plan of 10c,
+        // minor 5): broken again, never unjoinable, the recreation offered.
+        (
+            State::Resyncing,
+            Trigger::CommitAnswered(Answer::Refused {
+                code: Refusal::InvalidCommit | Refusal::NotFriends | Refusal::Blocked,
+                ..
+            })
+            | Trigger::JoinExpired,
+        ) if conversation.resync_retry == ResyncRetry::Trying && !context.welcome_waiting => {
+            let mut next = conversation.clone();
+            next.resync_retry = ResyncRetry::Failed;
+            next.tries = None;
+            next.failed_epoch = None;
+            if matches!(
+                trigger,
+                Trigger::CommitAnswered(Answer::Refused {
+                    code: Refusal::NotFriends | Refusal::Blocked,
+                    ..
+                })
+            ) {
+                next.read_only = true;
+            }
+            let actions: &[Action] = if pending.is_some() {
+                &[DropPendingCommit]
             } else {
-                &[MergePendingCommit { seq }, Read]
+                &[]
             };
-            Step::to(&next, State::Joined, &then_inbox(context, actions))
+            Step::to(&next, State::Broken(BrokenCause::ResyncBounds), actions)
+        }
+        // The GroupInfo is of a later generation (I8): entered first, then
+        // the external commit at it, no report.
+        (State::Resyncing | State::Joining, Trigger::LaterGroupInfo { generation })
+            if generation > conversation.generation =>
+        {
+            let mut next = conversation.clone();
+            next.left = Some(conversation.left.unwrap_or((
+                conversation.generation,
+                cause_of_change(conversation.generation, generation),
+            )));
+            next.generation = generation;
+            next.tries = None;
+            next.failed_epoch = None;
+            let actions: &[Action] = if pending.is_some() {
+                &[
+                    DropPendingCommit,
+                    DeleteGroup,
+                    ExternalCommit(external_kind(state)),
+                ]
+            } else {
+                &[DeleteGroup, ExternalCommit(external_kind(state))]
+            };
+            Step::to(&next, state, actions)
         }
         // Refused, a Welcome waiting for the outcome: joined by it first,
         // the refusal not counted (review of v2, d).

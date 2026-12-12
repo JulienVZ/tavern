@@ -1001,6 +1001,11 @@ async fn a_failing_step_shows_and_holds_no_global_transition() {
     // Failed at 0, 1 and 3 seconds: shown.
     tokio::time::sleep(Duration::from_millis(3500)).await;
     assert!(running.engine.stalled(CONVERSATION));
+    // Told to recreate, the engine reads the list (only the list starts a
+    // recreation, review of the plan of 10c, I1): it asks for one.
+    let mut needs = dm.listed().await;
+    needs.needs_recreation = true;
+    *instance.conversations.lock().unwrap() = vec![needs];
     running
         .gateway
         .send(GatewayEvent::RecreateConversation {
@@ -1268,7 +1273,10 @@ async fn an_accepted_commit_without_a_group_resyncs() {
                 transaction,
                 OTHER,
                 Trigger::CommitAnswered(state::Answer::Accepted { seq: 9 }),
-                9,
+                Known {
+                    minor: 9,
+                    instance_generation: 0,
+                },
                 NOW_MS,
             )?;
             assert!(kept::pending_commit(transaction, OTHER)?.is_none());

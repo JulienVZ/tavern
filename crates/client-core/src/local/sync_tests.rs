@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! Tests of what the sync engine keeps in the store (schema version 5,
-//! ADR 0019, task 10b).
+//! Tests of what the sync engine keeps in the store (schema versions 5 to 8,
+//! ADR 0019, tasks 10b and 10c).
 
 #![allow(
     clippy::unwrap_used,
@@ -755,4 +755,110 @@ async fn an_acknowledgement_inside_a_gap_cuts_it() {
             (8, MessageKind::Gap { until: 9 }),
         ]
     );
+}
+
+/// Task 10c: a store of version 7 is brought to version 8, a conversation
+/// needing a recreation in it read with none of the new values (its target
+/// taken from the next list); the new values then kept as written, and a
+/// generation's line written once.
+#[tokio::test]
+async fn a_store_of_version_7_takes_the_recreations() {
+    use super::migrations::{MIGRATIONS, upgrade};
+    let (_dir, store) = store();
+    let id = conversation_id(8);
+    store
+        .run(move |connection| {
+            let tables: Vec<String> = connection
+                .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
+                .and_then(|mut statement| {
+                    statement
+                        .query_map([], |row| row.get(0))?
+                        .collect::<Result<_, _>>()
+                })
+                .map_err(|error| super::database(&error))?;
+            connection
+                .execute_batch("PRAGMA foreign_keys = OFF")
+                .map_err(|error| super::database(&error))?;
+            for table in tables {
+                connection
+                    .execute_batch(&format!("DROP TABLE \"{table}\""))
+                    .map_err(|error| super::database(&error))?;
+            }
+            connection
+                .execute_batch("PRAGMA foreign_keys = ON")
+                .map_err(|error| super::database(&error))?;
+            connection
+                .execute_batch(MIGRATIONS[0])
+                .map_err(|error| super::database(&error))?;
+            connection
+                .pragma_update(None, "user_version", 1)
+                .map_err(|error| super::database(&error))?;
+            upgrade(connection, 1, 7)?;
+            connection
+                .execute(
+                    "INSERT INTO conversations (conversation_id, state, generation, cursor, \
+                     acked_seq, read_only, tries, creations_refused, report, report_sends, \
+                     created_at_ms, updated_at_ms, recreation_requested) \
+                     VALUES (?1, 10, 3, 12, 12, 0, 0, 0, 0, 0, 5, 5, 0)",
+                    [id.as_bytes().as_slice()],
+                )
+                .map_err(|error| super::database(&error))?;
+            upgrade(connection, 7, super::migrations::LATEST_VERSION)
+        })
+        .await
+        .unwrap();
+    let migrated = with(&store, move |tx| conversation(tx, id))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(migrated.state, State::NeedsRecreation);
+    assert_eq!((migrated.generation, migrated.cursor), (3, 12));
+    assert_eq!(migrated.recreation, None);
+    assert_eq!(migrated.resync_retry, ResyncRetry::None);
+    assert_eq!(migrated.sent_since_update, 0);
+    assert_eq!(migrated.continuation_of, None);
+    assert_eq!(migrated.left, None);
+
+    let mut written = migrated.clone();
+    written.recreation = Some(Recreation {
+        target: 65_536,
+        cause: RecreationCause::Restore,
+        not_before_ms: Some(NOW_MS + 20_000),
+        old_read: true,
+    });
+    written.resync_retry = ResyncRetry::Failed;
+    written.sent_since_update = 42;
+    written.continuation_of = Some(conversation_id(9));
+    written.left = Some((3, Some(RecreationCause::Restore)));
+    let kept = written.clone();
+    let read = with(&store, move |tx| {
+        put_conversation(tx, &kept, NOW_MS)?;
+        conversation(tx, id)
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(read, written);
+    // A second conversation cannot continue the same one.
+    let mut other = Conversation::new(conversation_id(10), State::Joined, NOW_MS);
+    other.continuation_of = Some(conversation_id(9));
+    assert!(
+        with(&store, move |tx| put_conversation(tx, &other, NOW_MS))
+            .await
+            .is_err()
+    );
+    // One line per generation.
+    let lines: i64 = with(&store, move |tx| {
+        put_generation_line(tx, id, 65_536, 40, Some(RecreationCause::Restore), NOW_MS)?;
+        put_generation_line(tx, id, 65_536, 41, None, NOW_MS)?;
+        tx.query_row(
+            "SELECT count(*) FROM generation_lines WHERE conversation_id = ?1 AND seq = 40",
+            [id.as_bytes().as_slice()],
+            |row| row.get(0),
+        )
+        .map_err(|error| super::database(&error))
+    })
+    .await
+    .unwrap();
+    assert_eq!(lines, 1);
 }

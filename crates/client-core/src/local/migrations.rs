@@ -251,6 +251,58 @@ const V7_IDENTITY_KEYS: &str = "
     ) STRICT, WITHOUT ROWID;
 ";
 
+const V8_RECREATIONS: &str = "
+    -- Recreations of a conversation's group (ADR 0019, task 10c). The
+    -- `generation` column stays the generation of the group this device
+    -- holds; the generation a recreation aims at lives in
+    -- `recreation_target` alone. `recreation_cause`: 1 a restored backup, 2 a
+    -- dead group, 3 the user's request. `recreation_not_before_ms`: when this
+    -- device, by its rank, may claim KeyPackages for it;
+    -- `recreation_old_read`: the old group's sequence read to its end.
+    -- `resync_retry`: 0 none, 1 the user's retry of a conversation broken by
+    -- its resyncs under way, 2 that retry failed (the recreation is then
+    -- offered). `sent_since_update`: messages this device sent since it last
+    -- updated its leaf. `continuation_of`: the earlier DM of the same pair
+    -- this one continues, after a restored backup (its history stays under
+    -- its own id). `left_generation` and `left_cause`: the generation this
+    -- device left for a later one, and why if known, until the line of the
+    -- new generation is written.
+    ALTER TABLE conversations ADD COLUMN recreation_target INTEGER
+        CHECK (recreation_target >= 0);
+    ALTER TABLE conversations ADD COLUMN recreation_cause INTEGER
+        CHECK (recreation_cause BETWEEN 1 AND 3);
+    ALTER TABLE conversations ADD COLUMN recreation_not_before_ms INTEGER;
+    ALTER TABLE conversations ADD COLUMN recreation_old_read INTEGER NOT NULL DEFAULT 0
+        CHECK (recreation_old_read IN (0, 1));
+    ALTER TABLE conversations ADD COLUMN resync_retry INTEGER NOT NULL DEFAULT 0
+        CHECK (resync_retry BETWEEN 0 AND 2);
+    ALTER TABLE conversations ADD COLUMN sent_since_update INTEGER NOT NULL DEFAULT 0
+        CHECK (sent_since_update >= 0);
+    ALTER TABLE conversations ADD COLUMN continuation_of BLOB
+        CHECK (length(continuation_of) = 16);
+    ALTER TABLE conversations ADD COLUMN left_generation INTEGER
+        CHECK (left_generation >= 0);
+    ALTER TABLE conversations ADD COLUMN left_cause INTEGER
+        CHECK (left_cause BETWEEN 1 AND 3);
+    CREATE UNIQUE INDEX conversations_continuation_idx ON conversations (continuation_of)
+        WHERE continuation_of IS NOT NULL;
+
+    -- One visible line per generation a conversation entered on this device
+    -- after an earlier one (decision 5 of task 10c), at the number where the
+    -- device entered it: its recreation's acknowledgement, its Welcome's
+    -- `joined_seq`, or its external commit's number. `cause` as
+    -- `recreation_cause` when known; `backup_taken_at_ms` for a restore.
+    CREATE TABLE generation_lines (
+        conversation_id    BLOB    NOT NULL CHECK (length(conversation_id) = 16),
+        generation         INTEGER NOT NULL CHECK (generation >= 0),
+        seq                INTEGER NOT NULL CHECK (seq > 0),
+        cause              INTEGER CHECK (cause BETWEEN 1 AND 3),
+        backup_taken_at_ms INTEGER,
+        written_at_ms      INTEGER NOT NULL,
+        PRIMARY KEY (conversation_id, generation)
+    ) STRICT, WITHOUT ROWID;
+";
+
 pub(super) const MIGRATIONS: &[&str] = &[
     V1_STORE_INFO,
     V2_MLS,
@@ -259,6 +311,7 @@ pub(super) const MIGRATIONS: &[&str] = &[
     V5_SYNC,
     V6_ALARMS,
     V7_IDENTITY_KEYS,
+    V8_RECREATIONS,
 ];
 
 /// The schema version this client writes.

@@ -466,6 +466,8 @@ struct Shared<I: Instance> {
     signing: Signing,
     /// The gateway minor version of the instance, from the last `Connected`.
     minor: AtomicU32,
+    /// The instance generation of the last `Connected`.
+    instance_generation: AtomicU64,
     /// The message retention the instance announced at the last
     /// `Connected`, in days; 0 before.
     retention: AtomicU32,
@@ -547,6 +549,7 @@ impl<I: Instance> Engine<I> {
             device,
             signing,
             minor: AtomicU32::new(0),
+            instance_generation: AtomicU64::new(0),
             retention: AtomicU32::new(0),
             retries: Mutex::new(HashMap::new()),
             actors: Mutex::new(HashMap::new()),
@@ -786,11 +789,12 @@ fn spawn<I: Instance>(shared: &Shared<I>, task: impl Future<Output = ()> + Send 
 fn context_in(
     transaction: &rusqlite::Connection,
     conversation: Uuid,
-    minor: u32,
+    known: Known,
     now_ms: u64,
 ) -> Result<Context, LocalStoreError> {
     Ok(Context {
-        minor,
+        minor: known.minor,
+        instance_generation: known.instance_generation,
         now_ms,
         resyncs_day: kept::resyncs_since(
             transaction,
@@ -806,6 +810,15 @@ fn context_in(
     })
 }
 
+/// What the engine knows of the instance from the last `Connected`: its
+/// gateway minor version, and its instance generation (review of the plan
+/// of 10c, C: from the event, never from the store).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Known {
+    pub(crate) minor: u32,
+    pub(crate) instance_generation: u64,
+}
+
 /// One transition, in the caller's transaction: the transaction of the
 /// operation that causes it (invariant 3; review of a19dd6d..a8b802d, 1).
 /// Writes the new state and what is written with it: the pending commit
@@ -818,10 +831,10 @@ fn transition(
     transaction: &rusqlite::Transaction<'_>,
     id: Uuid,
     trigger: Trigger,
-    minor: u32,
+    known: Known,
     now_ms: u64,
 ) -> Result<(Conversation, Step), Failure> {
-    let context = context_in(transaction, id, minor, now_ms)?;
+    let context = context_in(transaction, id, known, now_ms)?;
     let current = kept::conversation(transaction, id)?
         .unwrap_or_else(|| Conversation::new(id, State::NoGroup, now_ms));
     let pending = kept::pending_commit(transaction, id)?;
@@ -869,7 +882,7 @@ fn transition(
                     // cannot use, so a resync, never a local failure tried
                     // again forever. The commit is spent.
                     kept::drop_pending_commit(transaction, id)?;
-                    let (_, resync) = transition(transaction, id, Trigger::NoState, minor, now_ms)?;
+                    let (_, resync) = transition(transaction, id, Trigger::NoState, known, now_ms)?;
                     return Ok((current, resync));
                 };
                 group.merge_pending_commit(&provider).or_else(local)?;
@@ -909,6 +922,24 @@ fn transition(
                     }
                 }
             }
+            // Its own group at its recreation's target, lost or abandoned
+            // (review of the plan of 10c, A).
+            Action::DeleteTarget => {
+                if let Some(recreation) = current.recreation {
+                    let mut target = current.clone();
+                    target.generation = recreation.target;
+                    if let Some(group) = load_group(&provider, &target)?
+                        && let Err(error) = group.delete(&provider)
+                    {
+                        local(error)?;
+                    }
+                }
+            }
+            Action::GenerationLine {
+                seq,
+                generation,
+                cause,
+            } => kept::put_generation_line(transaction, id, generation, seq, cause, now_ms)?,
             _ => {}
         }
     }
@@ -982,6 +1013,13 @@ impl<I: Instance> Shared<I> {
 
     fn minor(&self) -> u32 {
         self.minor.load(Ordering::Acquire)
+    }
+
+    fn known(&self) -> Known {
+        Known {
+            minor: self.minor(),
+            instance_generation: self.instance_generation.load(Ordering::Acquire),
+        }
     }
 
     /// A request, at its turn; `RATE_LIMITED` holds every request.
@@ -1437,9 +1475,13 @@ async fn handle_events<I: Instance>(
             GatewayEvent::Connected {
                 protocol_minor,
                 message_retention_days,
+                instance_generation,
                 ..
             } => {
                 shared.minor.store(protocol_minor, Ordering::Release);
+                shared
+                    .instance_generation
+                    .store(instance_generation, Ordering::Release);
                 let early: Vec<Uuid> = lock(&shared.reserved_early).drain().collect();
                 for conversation in early {
                     shared.send(conversation, Input::Trigger(Trigger::Reserved));
@@ -1882,7 +1924,7 @@ async fn read_messages<I: Instance>(
     };
     let before = current.cursor;
     let (current, messages) = (current.clone(), messages.to_vec());
-    let (device, now_ms, minor) = (shared.device, (shared.now)(), shared.minor());
+    let (device, now_ms, minor) = (shared.device, (shared.now)(), shared.known());
     let (read, transitioned) = shared
         .store
         .transaction(move |transaction| {
@@ -1940,7 +1982,7 @@ async fn read_messages<I: Instance>(
 /// the list or a refusal suggests: it then reads up to it (the proposal may
 /// be behind the cursor) and joins again. Without a state, it resyncs.
 async fn check_removal<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid) -> Result<(), Failure> {
-    let (now_ms, minor) = ((shared.now)(), shared.minor());
+    let (now_ms, minor) = ((shared.now)(), shared.known());
     let transitioned = shared
         .store
         .transaction(move |transaction| {
@@ -1980,7 +2022,7 @@ async fn apply<I: Instance>(
     id: Uuid,
     trigger: Trigger,
 ) -> Result<(), Failure> {
-    let (now_ms, minor) = ((shared.now)(), shared.minor());
+    let (now_ms, minor) = ((shared.now)(), shared.known());
     let (before, step) = shared
         .store
         .transaction(move |transaction| transition(transaction, id, trigger, minor, now_ms))
@@ -2037,10 +2079,34 @@ fn perform<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid, before: &Conversation
             Action::JoinByWelcome => shared.send(id, Input::JoinByWelcome),
             Action::ExternalCommit(kind) => shared.send(id, Input::External(kind)),
             Action::SendReport => shared.send(id, Input::Report),
+            Action::ResendAfter { wait_ms } => {
+                let wait = Duration::from_millis(u64::from(wait_ms)).max(RETRY);
+                later(shared, id, Input::Flush, wait);
+            }
+            // The old sequence is read first, moving only the cursor, from
+            // commit 2 of task 10c (rule G); until then, what follows comes
+            // at once, as in task 10b.
+            Action::ReadOld(after) => {
+                let trigger = match after {
+                    state::AfterOldRead::Schedule => Trigger::OldRead {
+                        not_before_ms: (shared.now)(),
+                    },
+                    state::AfterOldRead::Adopt { generation, joined } => {
+                        Trigger::Adopt { generation, joined }
+                    }
+                };
+                shared.send(id, Input::Trigger(trigger));
+            }
+            // The recreation is claimed and built from commit 3 of task 10c;
+            // until then the conversation waits in `NeedsRecreation`, as in
+            // task 10b.
+            Action::Recreate => {}
             // Written in the transition's transaction.
             Action::DropPendingCommit
             | Action::WriteGap
             | Action::DeleteGroup
+            | Action::DeleteTarget
+            | Action::GenerationLine { .. }
             | Action::AcknowledgePending { .. }
             | Action::RecordResync
             | Action::RecordAlarm { .. }
@@ -2315,7 +2381,7 @@ async fn build<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid) -> Result<bool, F
     else {
         return Ok(false);
     };
-    let (now_ms, minor) = ((shared.now)(), shared.minor());
+    let (now_ms, minor) = ((shared.now)(), shared.known());
     let again = Arc::clone(shared);
     let (built, transitioned) = shared
         .store
@@ -2325,7 +2391,7 @@ async fn build<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid) -> Result<bool, F
             };
             if current.state != State::Joined
                 || current.read_only
-                || minor < 9
+                || minor.minor < 9
                 || kept::pending_commit(transaction, id)?.is_some()
             {
                 return Ok((false, None));
@@ -2541,7 +2607,7 @@ async fn send_pending<I: Instance>(
 async fn expire_pending<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid) -> Result<(), Failure> {
     let (now_ms, minor, retention) = (
         (shared.now)(),
-        shared.minor(),
+        shared.known(),
         shared.retention.load(Ordering::Acquire),
     );
     let transitioned = shared
@@ -2588,7 +2654,7 @@ async fn send_outbox<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid) -> Result<(
         let (now_ms, retention, minor) = (
             (shared.now)(),
             shared.retention.load(Ordering::Acquire),
-            shared.minor(),
+            shared.known(),
         );
         if retention == 0 || !shared.instance.is_connected() {
             return Ok(());
@@ -2945,7 +3011,7 @@ async fn join_by_welcome<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid) -> Resu
             .is_some_and(|listed| listed.group.is_some());
         let (now_ms, minor, welcome_id, joined_seq) = (
             (shared.now)(),
-            shared.minor(),
+            shared.known(),
             welcome.welcome_id,
             welcome.joined_seq,
         );
@@ -3061,7 +3127,7 @@ async fn join_by_welcome<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid) -> Resu
                     },
                     _ => Trigger::WelcomeFailed,
                 };
-                let (now_ms, minor) = ((shared.now)(), shared.minor());
+                let (now_ms, minor) = ((shared.now)(), shared.known());
                 let (before, step) = shared
                     .store
                     .transaction(move |transaction| {
@@ -3148,7 +3214,7 @@ async fn external_commit<I: Instance>(
     let Some(sender) = shared.external_sender(id, Input::External(kind)).await else {
         return Ok(());
     };
-    let (again, now_ms, minor) = (Arc::clone(shared), (shared.now)(), shared.minor());
+    let (again, now_ms, minor) = (Arc::clone(shared), (shared.now)(), shared.known());
     let (built, transitioned) = shared
         .store
         .transaction(move |transaction| {

@@ -111,6 +111,61 @@ impl State {
     }
 }
 
+/// Why a conversation's group is recreated (task 10c).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RecreationCause {
+    /// A restored backup: every conversation is recreated.
+    Restore,
+    /// No member of the group can commit any more.
+    DeadGroup,
+    /// The user asked, for a conversation broken by its resyncs.
+    UserRequest,
+}
+
+impl RecreationCause {
+    pub(crate) fn code(self) -> i64 {
+        match self {
+            Self::Restore => 1,
+            Self::DeadGroup => 2,
+            Self::UserRequest => 3,
+        }
+    }
+
+    pub(crate) fn from_code(code: i64) -> Option<Self> {
+        Some(match code {
+            1 => Self::Restore,
+            2 => Self::DeadGroup,
+            3 => Self::UserRequest,
+            _ => return None,
+        })
+    }
+}
+
+/// The recreation a conversation needs, or that this device's pending
+/// commit makes (task 10c). The conversation's `generation` stays the one
+/// of the group this device holds until the recreation is accepted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Recreation {
+    /// The generation it aims at.
+    pub(crate) target: u64,
+    pub(crate) cause: RecreationCause,
+    /// When this device, by its rank, may claim KeyPackages for it.
+    pub(crate) not_before_ms: Option<u64>,
+    /// Whether the old group's sequence was read to its end.
+    pub(crate) old_read: bool,
+}
+
+/// The user's retry of a conversation broken by its resyncs (decision 4 of
+/// task 10c).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResyncRetry {
+    None,
+    /// Its resync is under way, past the bounds for this one time.
+    Trying,
+    /// It failed: the recreation is offered.
+    Failed,
+}
+
 /// Where the one `ReportUnjoinable` of a conversation stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Report {
@@ -160,6 +215,16 @@ pub(crate) struct Conversation {
     /// When this device first saw the conversation (the list gives no
     /// creation time).
     pub(crate) created_at_ms: u64,
+    /// The recreation it needs or makes (task 10c).
+    pub(crate) recreation: Option<Recreation>,
+    pub(crate) resync_retry: ResyncRetry,
+    /// Messages this device sent since it last updated its leaf.
+    pub(crate) sent_since_update: u32,
+    /// The earlier DM of the same pair this one continues, after a restore.
+    pub(crate) continuation_of: Option<Uuid>,
+    /// The generation this device left for a later one, and why if known:
+    /// until the line of the new generation is written.
+    pub(crate) left: Option<(u64, Option<RecreationCause>)>,
 }
 
 impl Conversation {
@@ -181,6 +246,11 @@ impl Conversation {
             report: Report::None,
             report_sends: 0,
             created_at_ms,
+            recreation: None,
+            resync_retry: ResyncRetry::None,
+            sent_since_update: 0,
+            continuation_of: None,
+            left: None,
         }
     }
 }
@@ -204,7 +274,9 @@ fn uuid(bytes: &[u8]) -> rusqlite::Result<Uuid> {
 const CONVERSATION_COLUMNS: &str = "conversation_id, state, removal_seq, broken_cause, \
     generation, cursor, acked_seq, read_only, failed_epoch, tries_epoch, tries, \
     creations_refused, leaf_updated_at_ms, report, report_sends, report_retry_at_ms, \
-    created_at_ms, recreation_requested, creations_reset_at_ms";
+    created_at_ms, recreation_requested, creations_reset_at_ms, recreation_target, \
+    recreation_cause, recreation_not_before_ms, recreation_old_read, resync_retry, \
+    sent_since_update, continuation_of, left_generation, left_cause";
 
 fn conversation_row(row: &Row<'_>) -> rusqlite::Result<Conversation> {
     let id: Vec<u8> = row.get(0)?;
@@ -239,6 +311,41 @@ fn conversation_row(row: &Row<'_>) -> rusqlite::Result<Conversation> {
         created_at_ms: unsigned(row.get(16)?)?,
         recreation_requested: row.get(17)?,
         creations_reset_at_ms: row.get::<_, Option<i64>>(18)?.map(unsigned).transpose()?,
+        recreation: match (
+            row.get::<_, Option<i64>>(19)?,
+            row.get::<_, Option<i64>>(20)?,
+        ) {
+            (Some(target), Some(cause)) => Some(Recreation {
+                target: unsigned(target)?,
+                cause: RecreationCause::from_code(cause).ok_or(rusqlite::Error::InvalidQuery)?,
+                not_before_ms: row.get::<_, Option<i64>>(21)?.map(unsigned).transpose()?,
+                old_read: row.get(22)?,
+            }),
+            (None, None) => None,
+            _ => return Err(rusqlite::Error::InvalidQuery),
+        },
+        resync_retry: match row.get::<_, i64>(23)? {
+            0 => ResyncRetry::None,
+            1 => ResyncRetry::Trying,
+            2 => ResyncRetry::Failed,
+            _ => return Err(rusqlite::Error::InvalidQuery),
+        },
+        sent_since_update: small(row.get(24)?)?,
+        continuation_of: row
+            .get::<_, Option<Vec<u8>>>(25)?
+            .map(|bytes| uuid(&bytes))
+            .transpose()?,
+        left: match row.get::<_, Option<i64>>(26)? {
+            Some(generation) => Some((
+                unsigned(generation)?,
+                row.get::<_, Option<i64>>(27)?
+                    .map(|code| {
+                        RecreationCause::from_code(code).ok_or(rusqlite::Error::InvalidQuery)
+                    })
+                    .transpose()?,
+            )),
+            None => None,
+        },
     })
 }
 
@@ -297,7 +404,7 @@ pub(crate) fn put_conversation(
             &format!(
                 "INSERT INTO conversations ({CONVERSATION_COLUMNS}, updated_at_ms) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, \
-                         ?17, ?18, ?19, ?20) \
+                         ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29) \
                  ON CONFLICT (conversation_id) DO UPDATE SET \
                      state = excluded.state, removal_seq = excluded.removal_seq, \
                      broken_cause = excluded.broken_cause, generation = excluded.generation, \
@@ -311,6 +418,15 @@ pub(crate) fn put_conversation(
                      created_at_ms = excluded.created_at_ms, \
                      recreation_requested = excluded.recreation_requested, \
                      creations_reset_at_ms = excluded.creations_reset_at_ms, \
+                     recreation_target = excluded.recreation_target, \
+                     recreation_cause = excluded.recreation_cause, \
+                     recreation_not_before_ms = excluded.recreation_not_before_ms, \
+                     recreation_old_read = excluded.recreation_old_read, \
+                     resync_retry = excluded.resync_retry, \
+                     sent_since_update = excluded.sent_since_update, \
+                     continuation_of = excluded.continuation_of, \
+                     left_generation = excluded.left_generation, \
+                     left_cause = excluded.left_cause, \
                      updated_at_ms = excluded.updated_at_ms"
             ),
             params![
@@ -333,6 +449,61 @@ pub(crate) fn put_conversation(
                 int(conversation.created_at_ms),
                 conversation.recreation_requested,
                 conversation.creations_reset_at_ms.map(int),
+                conversation
+                    .recreation
+                    .map(|recreation| int(recreation.target)),
+                conversation
+                    .recreation
+                    .map(|recreation| recreation.cause.code()),
+                conversation
+                    .recreation
+                    .and_then(|recreation| recreation.not_before_ms)
+                    .map(int),
+                conversation
+                    .recreation
+                    .is_some_and(|recreation| recreation.old_read),
+                match conversation.resync_retry {
+                    ResyncRetry::None => 0,
+                    ResyncRetry::Trying => 1,
+                    ResyncRetry::Failed => 2,
+                },
+                i64::from(conversation.sent_since_update),
+                conversation
+                    .continuation_of
+                    .map(|id| id.as_bytes().to_vec()),
+                conversation.left.map(|(generation, _)| int(generation)),
+                conversation
+                    .left
+                    .and_then(|(_, cause)| cause)
+                    .map(RecreationCause::code),
+                int(now_ms),
+            ],
+        )
+        .map(|_| ())
+        .map_err(|error| database(&error))
+}
+
+/// Writes the line of the generation `generation` of `conversation`,
+/// entered at `seq` (rule C of task 10c): once per generation.
+pub(crate) fn put_generation_line(
+    connection: &Connection,
+    conversation: Uuid,
+    generation: u64,
+    seq: u64,
+    cause: Option<RecreationCause>,
+    now_ms: u64,
+) -> Result<(), LocalStoreError> {
+    connection
+        .execute(
+            "INSERT INTO generation_lines \
+                 (conversation_id, generation, seq, cause, backup_taken_at_ms, written_at_ms) \
+             VALUES (?1, ?2, ?3, ?4, NULL, ?5) \
+             ON CONFLICT (conversation_id, generation) DO NOTHING",
+            params![
+                conversation.as_bytes().as_slice(),
+                int(generation),
+                int(seq),
+                cause.map(RecreationCause::code),
                 int(now_ms),
             ],
         )

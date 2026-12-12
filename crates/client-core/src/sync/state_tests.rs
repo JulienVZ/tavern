@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! The transition table, row by row (ADR 0019, task 10b).
+//! The transition table, row by row (ADR 0019, tasks 10b and 10c).
 
 use uuid::Uuid;
 
 use super::*;
-use crate::local::sync::{AlarmCause, BrokenCause, CommitKind, Conversation, Report, State};
+use crate::local::sync::{
+    AlarmCause, BrokenCause, CommitKind, Conversation, Recreation, RecreationCause, Report,
+    ResyncRetry, State,
+};
 
 /// An alarm raised by device 7's message.
 const ALARM: Trigger = Trigger::Alarm {
@@ -28,6 +31,7 @@ fn context() -> Context {
         resyncs_day: 0,
         resyncs_month: 0,
         welcome_waiting: false,
+        instance_generation: 0,
     }
 }
 
@@ -53,6 +57,10 @@ fn listed(group: Option<(u64, u64)>, joined: bool) -> Listed {
         read_only: false,
         needs_recreation: false,
     }
+}
+
+fn accepted(seq: u64) -> Trigger {
+    Trigger::CommitAnswered(Answer::Accepted { seq })
 }
 
 fn refused(code: Refusal) -> Trigger {
@@ -85,27 +93,41 @@ fn global_transitions_come_first() {
         State::Unjoinable,
     ] {
         let conversation = in_state(state);
-        assert_eq!(
-            after(&conversation, Some(CommitKind::Member), Trigger::Recreate),
-            (State::NeedsRecreation, vec![DropPendingCommit]),
-            "{state:?}"
-        );
+        // Told to recreate, or refused for an old group: the list alone
+        // starts a recreation (review of the plan of 10c, I1).
+        for trigger in [Trigger::Recreate, refused(Refusal::GroupRecreationRequired)] {
+            assert_eq!(
+                after(&conversation, Some(CommitKind::Member), trigger),
+                (state, vec![ReadList]),
+                "{state:?}"
+            );
+        }
         let mut needs = listed(Some((0, 4)), true);
         needs.needs_recreation = true;
+        let step = step_of(&conversation, None, Trigger::Listed(needs));
+        let expected: &[Action] = if state == State::Creating {
+            &[DeleteGroup, ReadOld(AfterOldRead::Schedule)]
+        } else {
+            &[ReadOld(AfterOldRead::Schedule)]
+        };
         assert_eq!(
-            after(&conversation, None, Trigger::Listed(needs)),
-            (State::NeedsRecreation, vec![]),
+            (step.conversation.state, step.actions.as_slice()),
+            (State::NeedsRecreation, expected),
             "{state:?}"
         );
+        // A dead group: the next generation; the generation held unchanged
+        // (review of the plan of 10c, A).
         assert_eq!(
-            after(
-                &conversation,
-                Some(CommitKind::Member),
-                refused(Refusal::GroupRecreationRequired)
-            ),
-            (State::NeedsRecreation, vec![DropPendingCommit]),
+            step.conversation.recreation,
+            Some(Recreation {
+                target: 1,
+                cause: RecreationCause::DeadGroup,
+                not_before_ms: None,
+                old_read: false,
+            }),
             "{state:?}"
         );
+        assert_eq!(step.conversation.generation, 0, "{state:?}");
         assert_eq!(
             after(&conversation, None, ALARM),
             (State::Broken(BrokenCause::Alarm), vec![RECORD]),
@@ -141,8 +163,10 @@ fn global_transitions_come_first() {
             (State::Broken(BrokenCause::ResyncBounds), vec![])
         );
     }
+    let mut needs = listed(Some((0, 4)), true);
+    needs.needs_recreation = true;
     assert_eq!(
-        after(&broken, None, Trigger::Recreate).0,
+        after(&broken, None, Trigger::Listed(needs)).0,
         State::NeedsRecreation
     );
 
@@ -496,25 +520,66 @@ fn joined_and_reading() {
         after(&conversation, None, Trigger::RemovalReached),
         (State::Joining, vec![ExternalCommit(CommitKind::Join)])
     );
-    // Review of a19dd6d..a8b802d, minor 4: a later generation in the list.
+    // Rule G (review of a19dd6d..a8b802d, minor 4; of the plan of 10c, B):
+    // a later generation in the list; the old sequence read to its end
+    // first, nothing else.
+    for joined in [true, false] {
+        assert_eq!(
+            after(
+                &conversation,
+                Some(CommitKind::Member),
+                Trigger::Listed(listed(Some((1, 1)), joined))
+            ),
+            (
+                State::Joined,
+                vec![ReadOld(AfterOldRead::Adopt {
+                    generation: 1,
+                    joined
+                })]
+            )
+        );
+    }
+    // Then entered: no gap, no resync; the generation left noted for its
+    // line.
     let step = step_of(
         &conversation,
         Some(CommitKind::Member),
-        Trigger::Listed(listed(Some((1, 1)), true)),
+        Trigger::Adopt {
+            generation: 1,
+            joined: true,
+        },
     );
     assert_eq!(step.conversation.state, State::AwaitingWelcome);
     assert_eq!(step.conversation.generation, 1);
+    assert_eq!(step.conversation.left, Some((0, None)));
     assert_eq!(step.actions, [DropPendingCommit, DeleteGroup, Barrier]);
     let step = step_of(
         &conversation,
         None,
-        Trigger::Listed(listed(Some((1, 1)), false)),
+        Trigger::Adopt {
+            generation: 1,
+            joined: false,
+        },
     );
     assert_eq!(step.conversation.state, State::Joining);
     assert_eq!(step.conversation.generation, 1);
     assert_eq!(
         step.actions,
         [DeleteGroup, ExternalCommit(CommitKind::Join)]
+    );
+    // An `Adopt` that is no longer later changes nothing.
+    let mut entered = conversation.clone();
+    entered.generation = 1;
+    assert_eq!(
+        after(
+            &entered,
+            None,
+            Trigger::Adopt {
+                generation: 1,
+                joined: true
+            }
+        ),
+        (State::Joined, vec![])
     );
     for state in [
         State::NeedsRecreation,
@@ -526,12 +591,28 @@ fn joined_and_reading() {
             after(
                 &in_state(state),
                 None,
-                Trigger::Listed(listed(Some((1, 1)), true))
+                Trigger::Adopt {
+                    generation: 1,
+                    joined: true
+                }
             ),
             (State::AwaitingWelcome, vec![DeleteGroup, Barrier]),
             "{state:?}"
         );
     }
+    // An alarm holds.
+    let alarmed = in_state(State::Broken(BrokenCause::Alarm));
+    assert_eq!(
+        after(
+            &alarmed,
+            None,
+            Trigger::Adopt {
+                generation: 1,
+                joined: true
+            }
+        ),
+        (State::Broken(BrokenCause::Alarm), vec![])
+    );
 }
 
 #[test]
@@ -980,7 +1061,21 @@ fn a_welcome_is_processed_in_every_state() {
             (3, 40, Report::None, 0),
             "{state:?}"
         );
-        assert_eq!(joined.actions, [Read, UpdateDue], "{state:?}");
+        // Read before at an earlier generation (its cursor): the line of
+        // the one it enters (rule C of task 10c).
+        assert_eq!(
+            joined.actions,
+            [
+                GenerationLine {
+                    seq: 40,
+                    generation: 3,
+                    cause: None
+                },
+                Read,
+                UpdateDue
+            ],
+            "{state:?}"
+        );
     }
     let creating = in_state(State::Creating);
     let pending = Some(CommitKind::Creation);
@@ -1047,4 +1142,572 @@ fn a_creation_that_failed_is_tried_again() {
         after(&in_state(State::Joined), None, Trigger::RetryCreation),
         (State::Joined, vec![])
     );
+}
+
+// --- Task 10c: recreations, rule G, the leaf ---
+
+/// `state`, needing (or making) a recreation at generation 1 of a group
+/// held at 0.
+fn recreating(state: State, old_read: bool, not_before_ms: Option<u64>) -> Conversation {
+    let mut conversation = in_state(state);
+    conversation.recreation = Some(Recreation {
+        target: 1,
+        cause: RecreationCause::DeadGroup,
+        not_before_ms,
+        old_read,
+    });
+    conversation
+}
+
+fn needs(group: Option<(u64, u64)>) -> Trigger {
+    let mut listed = listed(group, true);
+    listed.needs_recreation = true;
+    Trigger::Listed(listed)
+}
+
+fn restored(generation: u64) -> Context {
+    Context {
+        instance_generation: generation,
+        ..context()
+    }
+}
+
+#[test]
+fn the_list_s_recreation_aims_at_the_right_generation() {
+    // I1: after a restore, the first generation of the new instance
+    // generation, for a group of an earlier one or for none; else the next.
+    assert_eq!(
+        recreation_asked(Some(3), 1),
+        Some((65_536, RecreationCause::Restore))
+    );
+    assert_eq!(
+        recreation_asked(None, 1),
+        Some((65_536, RecreationCause::Restore))
+    );
+    assert_eq!(
+        recreation_asked(Some(65_536), 1),
+        Some((65_537, RecreationCause::DeadGroup))
+    );
+    assert_eq!(
+        recreation_asked(Some(3), 0),
+        Some((4, RecreationCause::DeadGroup))
+    );
+    assert_eq!(recreation_asked(None, 0), None, "no group, no restore");
+    assert_eq!(recreation_asked(Some(0xFFFF), 0), None, "its block used up");
+    // A conversation without a group at the restore (I1, scenario 3).
+    let step = step(&in_state(State::NoGroup), None, restored(1), needs(None));
+    assert_eq!(step.conversation.state, State::NeedsRecreation);
+    assert_eq!(
+        step.conversation.recreation.map(|r| (r.target, r.cause)),
+        Some((65_536, RecreationCause::Restore))
+    );
+}
+
+#[test]
+fn a_recreation_pending_is_never_abandoned_for_the_same_target() {
+    // I2: its own recreation at the target the list asks for waits for its
+    // answer, whatever the reconnections.
+    let mine = recreating(State::Creating, true, Some(NOW_MS));
+    let pending = Some(CommitKind::Creation);
+    assert_eq!(
+        after(&mine, pending, needs(Some((0, 4)))),
+        (State::Creating, vec![])
+    );
+    // Another target (another restore since): abandoned, its own group at
+    // the old target deleted, the new one read for.
+    let step = step(&mine, pending, restored(1), needs(Some((0, 4))));
+    assert_eq!(step.conversation.state, State::NeedsRecreation);
+    assert_eq!(
+        step.actions,
+        [
+            DropPendingCommit,
+            DeleteTarget,
+            ReadOld(AfterOldRead::Schedule)
+        ]
+    );
+    assert_eq!(step.conversation.recreation.map(|r| r.target), Some(65_536));
+}
+
+#[test]
+fn needing_a_recreation_checks_its_conditions_again() {
+    // Minor 6: at each pass (the list), and when its time comes.
+    let unread = recreating(State::NeedsRecreation, false, None);
+    for trigger in [needs(Some((0, 4))), Trigger::RecreationDue] {
+        assert_eq!(
+            after(&unread, None, trigger),
+            (
+                State::NeedsRecreation,
+                vec![ReadOld(AfterOldRead::Schedule)]
+            )
+        );
+    }
+    let due = recreating(State::NeedsRecreation, true, Some(NOW_MS));
+    for trigger in [needs(Some((0, 4))), Trigger::RecreationDue] {
+        assert_eq!(
+            after(&due, None, trigger),
+            (State::NeedsRecreation, vec![Recreate])
+        );
+    }
+    let early = recreating(State::NeedsRecreation, true, Some(NOW_MS + 1));
+    assert_eq!(
+        after(&early, None, Trigger::RecreationDue),
+        (State::NeedsRecreation, vec![])
+    );
+    let mut read_only = due.clone();
+    read_only.read_only = true;
+    assert_eq!(
+        after(&read_only, None, Trigger::RecreationDue),
+        (State::NeedsRecreation, vec![])
+    );
+    let mut given_up = due.clone();
+    given_up.creations_refused = CREATIONS;
+    assert!(given_up.creation_failed());
+    assert_eq!(
+        after(&given_up, None, Trigger::RecreationDue),
+        (State::NeedsRecreation, vec![])
+    );
+    let old = Context {
+        minor: 8,
+        ..context()
+    };
+    assert!(
+        step(&due, None, old, Trigger::RecreationDue)
+            .actions
+            .is_empty()
+    );
+    // The old sequence read: scheduled by its rank.
+    let step = step_of(
+        &unread,
+        None,
+        Trigger::OldRead {
+            not_before_ms: NOW_MS,
+        },
+    );
+    assert_eq!(step.actions, [Recreate]);
+    let recreation = step.conversation.recreation.unwrap();
+    assert!(recreation.old_read);
+    assert_eq!(recreation.not_before_ms, Some(NOW_MS));
+    assert!(
+        step_of(
+            &unread,
+            None,
+            Trigger::OldRead {
+                not_before_ms: NOW_MS + 20_000
+            }
+        )
+        .actions
+        .is_empty(),
+        "its rank's wait"
+    );
+}
+
+#[test]
+fn reading_the_old_sequence_changes_nothing() {
+    // B: while the old group is read, what reading finds moves no state.
+    let reading = recreating(State::NeedsRecreation, false, None);
+    for trigger in [
+        Trigger::SelfRemoval { seq: 11 },
+        Trigger::CommitNeeded,
+        Trigger::OutOfSync,
+        Trigger::Gap,
+        Trigger::EpochSeen { epoch: 5 },
+        Trigger::NotAMember,
+        Trigger::NoState,
+        Trigger::RemovalReached,
+        Trigger::JoinConversation,
+        Trigger::LaterGeneration,
+    ] {
+        assert_eq!(
+            after(&reading, None, trigger),
+            (State::NeedsRecreation, vec![]),
+            "{trigger:?}"
+        );
+    }
+}
+
+#[test]
+fn a_recreation_kept_claimed_or_refused() {
+    let due = recreating(State::NeedsRecreation, true, Some(NOW_MS));
+    let kept = step_of(&due, None, Trigger::RecreationKept);
+    assert_eq!(kept.conversation.state, State::Creating);
+    assert!(kept.actions.is_empty());
+    assert_eq!(
+        kept.conversation.generation, 0,
+        "the group held, until its answer (A)"
+    );
+    // I4: FORBIDDEN at the claim: read-only, no claim.
+    let refused = step_of(&due, None, Trigger::ClaimRefused);
+    assert_eq!(refused.conversation.state, State::NeedsRecreation);
+    assert!(refused.conversation.read_only);
+    assert!(refused.actions.is_empty());
+    assert!(
+        step_of(&refused.conversation, None, Trigger::RecreationDue)
+            .actions
+            .is_empty()
+    );
+    // Given up: tried again on a change of circumstances (once a day), or
+    // when the user asks.
+    let mut given_up = due.clone();
+    given_up.creations_refused = CREATIONS;
+    let reset = step_of(&given_up, None, Trigger::CircumstancesChanged);
+    assert_eq!(reset.actions, [ReadList]);
+    assert_eq!(reset.conversation.creations_refused, 0);
+    assert_eq!(reset.conversation.creations_reset_at_ms, Some(NOW_MS));
+    let mut again = given_up.clone();
+    again.creations_reset_at_ms = Some(NOW_MS - 1);
+    assert!(
+        step_of(&again, None, Trigger::CircumstancesChanged)
+            .actions
+            .is_empty()
+    );
+    assert_eq!(
+        after(&given_up, None, Trigger::RetryCreation),
+        (State::NeedsRecreation, vec![Recreate])
+    );
+}
+
+#[test]
+fn its_own_recreation_answered() {
+    let mine = recreating(State::Creating, true, Some(NOW_MS));
+    let pending = Some(CommitKind::Creation);
+    // Accepted: its own; the target held from now on.
+    let won = step_of(&mine, pending, accepted(70));
+    assert_eq!(won.conversation.state, State::Joined);
+    assert_eq!(won.conversation.generation, 1);
+    assert_eq!(won.conversation.cursor, 70);
+    assert_eq!(won.conversation.recreation, None);
+    assert_eq!(
+        won.actions,
+        [
+            MergePendingCommit { seq: 70 },
+            GenerationLine {
+                seq: 70,
+                generation: 1,
+                cause: Some(RecreationCause::DeadGroup)
+            },
+            UpdateDue
+        ]
+    );
+    // I2: `RATE_LIMITED`, the same bytes after its wait, no claim.
+    assert_eq!(
+        after(
+            &mine,
+            pending,
+            Trigger::CommitAnswered(Answer::Refused {
+                code: Refusal::RateLimited,
+                retry_after_ms: 3_000_000
+            })
+        ),
+        (State::Creating, vec![ResendAfter { wait_ms: 3_000_000 }])
+    );
+    for trigger in [
+        Trigger::CommitAnswered(Answer::Unknown),
+        refused(Refusal::Other),
+    ] {
+        assert_eq!(
+            after(&mine, pending, trigger),
+            (State::Creating, vec![ResendPendingCommit])
+        );
+    }
+    // A: lost; its group at the target deleted, the old sequence not read
+    // again; its Welcome, or the list with a barrier.
+    let lost = step_of(&mine, pending, refused(Refusal::StaleEpoch));
+    assert_eq!(lost.conversation.state, State::AwaitingWelcome);
+    assert_eq!(lost.conversation.generation, 1);
+    assert_eq!(
+        lost.conversation.left,
+        Some((0, Some(RecreationCause::DeadGroup)))
+    );
+    assert_eq!(lost.actions, [DropPendingCommit, DeleteTarget, Barrier]);
+    let lost = step(&mine, pending, waiting(), refused(Refusal::StaleEpoch));
+    assert_eq!(
+        lost.actions,
+        [DropPendingCommit, DeleteTarget, Barrier, JoinByWelcome]
+    );
+    // Its Welcome then: the line, with the cause noted when it left.
+    let joined = step_of(
+        &lost.conversation,
+        None,
+        Trigger::WelcomeJoined {
+            joined_seq: 71,
+            generation: 1,
+        },
+    );
+    assert_eq!(
+        joined.actions,
+        [
+            GenerationLine {
+                seq: 71,
+                generation: 1,
+                cause: Some(RecreationCause::DeadGroup)
+            },
+            Read,
+            UpdateDue
+        ]
+    );
+    assert_eq!(joined.conversation.left, None);
+    // No longer friends: read-only, waiting; a later recreation by another
+    // device at the same target is a later generation than the one held (A).
+    let unfriended = step_of(&mine, pending, refused(Refusal::NotFriends));
+    assert_eq!(unfriended.conversation.state, State::NeedsRecreation);
+    assert!(unfriended.conversation.read_only);
+    assert_eq!(unfriended.actions, [DropPendingCommit, DeleteTarget]);
+    assert_eq!(
+        after(
+            &unfriended.conversation,
+            None,
+            Trigger::Listed(listed(Some((1, 0)), true))
+        ),
+        (
+            State::NeedsRecreation,
+            vec![ReadOld(AfterOldRead::Adopt {
+                generation: 1,
+                joined: true
+            })]
+        )
+    );
+    // Invalid: made again once, then given up.
+    let invalid = step_of(&mine, pending, refused(Refusal::InvalidCommit));
+    assert_eq!(invalid.conversation.state, State::NeedsRecreation);
+    assert_eq!(invalid.actions, [DropPendingCommit, DeleteTarget, Recreate]);
+    let mut second = mine.clone();
+    second.creations_refused = 1;
+    let given_up = step_of(&second, pending, refused(Refusal::InvalidCommit));
+    assert!(given_up.conversation.creation_failed());
+    assert_eq!(given_up.actions, [DropPendingCommit, DeleteTarget]);
+    assert_eq!(
+        after(&mine, pending, Trigger::PendingExpired),
+        (
+            State::NeedsRecreation,
+            vec![DropPendingCommit, DeleteTarget, ReadList]
+        )
+    );
+    // The list at its target: its answer decides (A); later: lost to it.
+    assert_eq!(
+        after(&mine, pending, Trigger::Listed(listed(Some((1, 0)), true))),
+        (State::Creating, vec![])
+    );
+    let later = step_of(&mine, pending, Trigger::Listed(listed(Some((2, 0)), true)));
+    assert_eq!(later.conversation.state, State::AwaitingWelcome);
+    assert_eq!(later.conversation.generation, 2);
+    assert_eq!(later.actions, [DropPendingCommit, DeleteTarget, Barrier]);
+    assert_eq!(
+        after(&mine, pending, Trigger::Welcome),
+        (State::Creating, vec![])
+    );
+}
+
+#[test]
+fn a_conversation_broken_by_its_resyncs_is_retried_then_recreated() {
+    // Decision 4: the user's retry, counted, past the bounds once (M5).
+    let mut broken = in_state(State::Broken(BrokenCause::ResyncBounds));
+    let retry = step_of(&broken, None, Trigger::RetryResync);
+    assert_eq!(retry.conversation.state, State::Resyncing);
+    assert_eq!(retry.conversation.resync_retry, ResyncRetry::Trying);
+    assert_eq!(
+        retry.actions,
+        [RecordResync, ExternalCommit(CommitKind::Resync)]
+    );
+    let bounds = Context {
+        resyncs_day: 1,
+        resyncs_month: 3,
+        ..context()
+    };
+    assert_eq!(
+        step(&broken, None, bounds, Trigger::RetryResync)
+            .conversation
+            .state,
+        State::Resyncing,
+        "past the bounds"
+    );
+    // The recreation only once the retry failed.
+    assert_eq!(
+        after(&broken, None, Trigger::RecreateRequested),
+        (State::Broken(BrokenCause::ResyncBounds), vec![])
+    );
+    // Minor 5: its failure is broken again, never unjoinable.
+    let trying = retry.conversation;
+    for trigger in [
+        refused(Refusal::InvalidCommit),
+        Trigger::JoinExpired,
+        refused(Refusal::NotFriends),
+    ] {
+        let failed = step_of(&trying, Some(CommitKind::Resync), trigger);
+        assert_eq!(
+            failed.conversation.state,
+            State::Broken(BrokenCause::ResyncBounds),
+            "{trigger:?}"
+        );
+        assert_eq!(failed.conversation.resync_retry, ResyncRetry::Failed);
+        assert_eq!(failed.actions, [DropPendingCommit]);
+    }
+    let succeeded = step_of(&trying, Some(CommitKind::Resync), accepted(80));
+    assert_eq!(succeeded.conversation.state, State::Joined);
+    assert_eq!(succeeded.conversation.resync_retry, ResyncRetry::None);
+    // Then the recreation, at the next generation, at once (rank 0).
+    broken.resync_retry = ResyncRetry::Failed;
+    broken.generation = 4;
+    let step = step_of(&broken, None, Trigger::RecreateRequested);
+    assert_eq!(step.conversation.state, State::NeedsRecreation);
+    assert_eq!(step.actions, [ReadOld(AfterOldRead::Schedule)]);
+    assert_eq!(
+        step.conversation.recreation.map(|r| (r.target, r.cause)),
+        Some((5, RecreationCause::UserRequest))
+    );
+}
+
+#[test]
+fn an_alarm_lifted_starts_again_from_outside() {
+    // Minor 7: the local group deleted, outside, the list decides; a
+    // recreation noted meanwhile is applied only if the list still asks.
+    let mut alarmed = in_state(State::Broken(BrokenCause::Alarm));
+    for trigger in [
+        needs(Some((0, 4))),
+        Trigger::Recreate,
+        refused(Refusal::GroupRecreationRequired),
+    ] {
+        let noted = step_of(&alarmed, None, trigger);
+        assert_eq!(noted.conversation.state, State::Broken(BrokenCause::Alarm));
+        assert!(noted.conversation.recreation_requested);
+        assert!(noted.actions.is_empty());
+    }
+    alarmed.recreation_requested = true;
+    let lifted = step_of(&alarmed, None, Trigger::AlarmLifted);
+    assert_eq!(lifted.conversation.state, State::Outside);
+    assert!(!lifted.conversation.recreation_requested);
+    assert_eq!(lifted.actions, [DeleteGroup, ReadList]);
+    assert_eq!(
+        after(&lifted.conversation, None, needs(Some((0, 4)))).0,
+        State::NeedsRecreation
+    );
+}
+
+#[test]
+fn the_leaf_is_kept_up() {
+    // Decision 3: every 7 days, and after 100 messages this device sent.
+    let mut joined = in_state(State::Joined);
+    assert_eq!(
+        after(&joined, None, Trigger::LeafCheck),
+        (State::Joined, vec![UpdateDue]),
+        "never updated"
+    );
+    joined.leaf_updated_at_ms = Some(NOW_MS - LEAF_PERIOD_MS + 1);
+    assert_eq!(
+        after(&joined, None, Trigger::LeafCheck),
+        (State::Joined, vec![])
+    );
+    joined.leaf_updated_at_ms = Some(NOW_MS - LEAF_PERIOD_MS);
+    assert_eq!(
+        after(&joined, None, Trigger::LeafCheck),
+        (State::Joined, vec![UpdateDue])
+    );
+    joined.sent_since_update = MESSAGES_PER_UPDATE - 2;
+    let sent = step_of(&joined, None, Trigger::MessageSent);
+    assert_eq!(sent.conversation.sent_since_update, MESSAGES_PER_UPDATE - 1);
+    assert!(sent.actions.is_empty());
+    let hundredth = step_of(&sent.conversation, None, Trigger::MessageSent);
+    assert_eq!(hundredth.actions, [UpdateDue]);
+    // An external commit's leaf is fresh (m4).
+    let resyncing = in_state(State::Resyncing);
+    let merged = step_of(&resyncing, Some(CommitKind::Resync), accepted(40));
+    assert_eq!(merged.conversation.leaf_updated_at_ms, Some(NOW_MS));
+    assert_eq!(merged.conversation.sent_since_update, 0);
+}
+
+#[test]
+fn a_later_generation_is_entered_on_every_path() {
+    // Read in the sequence: a recreation, the list says which; never
+    // `OutOfSync`.
+    for state in [
+        State::Joined,
+        State::BeingRemoved { proposal: 20 },
+        State::AwaitingWelcome,
+    ] {
+        assert_eq!(
+            after(&in_state(state), None, Trigger::LaterGeneration),
+            (state, vec![ReadList]),
+            "{state:?}"
+        );
+    }
+    // I8: the GroupInfo of a later generation, entered before the external
+    // commit; then no gap, its line instead (m3).
+    for state in [State::Resyncing, State::Joining] {
+        let step = step_of(
+            &in_state(state),
+            None,
+            Trigger::LaterGroupInfo { generation: 65_536 },
+        );
+        assert_eq!(step.conversation.state, state);
+        assert_eq!(step.conversation.generation, 65_536);
+        assert_eq!(
+            step.conversation.left,
+            Some((0, Some(RecreationCause::Restore)))
+        );
+        let kind = if state == State::Resyncing {
+            CommitKind::Resync
+        } else {
+            CommitKind::Join
+        };
+        assert_eq!(step.actions, [DeleteGroup, ExternalCommit(kind)]);
+        let merged = step_of(&step.conversation, Some(kind), accepted(90));
+        assert_eq!(
+            merged.actions,
+            [
+                GenerationLine {
+                    seq: 90,
+                    generation: 65_536,
+                    cause: Some(RecreationCause::Restore)
+                },
+                MergePendingCommit { seq: 90 },
+                Read
+            ],
+            "{state:?}"
+        );
+        assert_eq!(merged.conversation.left, None);
+    }
+    // The same generation: nothing.
+    assert_eq!(
+        after(
+            &in_state(State::Joining),
+            None,
+            Trigger::LaterGroupInfo { generation: 0 }
+        ),
+        (State::Joining, vec![])
+    );
+    // A Welcome after a need: the line, with its cause.
+    let needing = recreating(State::NeedsRecreation, true, Some(NOW_MS));
+    let joined = step_of(
+        &needing,
+        None,
+        Trigger::WelcomeJoined {
+            joined_seq: 50,
+            generation: 1,
+        },
+    );
+    assert_eq!(joined.conversation.recreation, None);
+    assert_eq!(
+        joined.actions,
+        [
+            GenerationLine {
+                seq: 50,
+                generation: 1,
+                cause: Some(RecreationCause::DeadGroup)
+            },
+            Read,
+            UpdateDue
+        ]
+    );
+    // A new device, which read nothing before: no line.
+    let mut fresh = in_state(State::AwaitingWelcome);
+    fresh.cursor = 0;
+    fresh.acked_seq = 0;
+    let first = step_of(
+        &fresh,
+        None,
+        Trigger::WelcomeJoined {
+            joined_seq: 9,
+            generation: 2,
+        },
+    );
+    assert_eq!(first.actions, [Read, UpdateDue]);
 }
