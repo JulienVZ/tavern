@@ -373,6 +373,47 @@ impl Dm {
             .unwrap()
     }
 
+    /// Bob recreates the conversation's group at `generation` with Alice's
+    /// device (task 10c): its commit in the sequence (epoch 0), the Welcome
+    /// for her, and the GroupInfo of its epoch 1.
+    pub(crate) async fn bob_recreates(
+        &mut self,
+        generation: u32,
+    ) -> (proto::StoredMessage, Vec<u8>, proto::GroupInfo) {
+        let claimed = vec![self.alice.claimed(&self.keys).await];
+        let (participants, keys, sender) = (
+            self.participants.clone(),
+            self.keys.clone(),
+            self.external_sender,
+        );
+        let (commit, welcome, group_info) = self
+            .bob
+            .mls(move |provider, signer, credential| {
+                let expected = ExpectedGroup {
+                    identity: GroupIdentity {
+                        conversation_id: *CONVERSATION.as_bytes(),
+                        generation,
+                    },
+                    participants: &participants,
+                };
+                let (mut group, commit) = Group::create(
+                    provider, signer, credential, &expected, &sender, &claimed, &keys,
+                )?;
+                group.merge_pending_commit(provider)?;
+                Ok((commit.commit, commit.welcome.unwrap(), commit.group_info))
+            })
+            .await
+            .unwrap();
+        (
+            self.push(0, proto::MessageKind::Commit, &commit),
+            welcome,
+            proto::GroupInfo {
+                epoch: 1,
+                mls_group_info: group_info,
+            },
+        )
+    }
+
     /// Another conversation of theirs, as the list shows it to Alice: its
     /// group at generation 0, epoch 1, Alice's device in it.
     pub(crate) async fn listed_other(&self, conversation: Uuid) -> rest::Conversation {

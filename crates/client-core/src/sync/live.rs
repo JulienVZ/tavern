@@ -272,6 +272,37 @@ pub enum MessageContent {
     Gap {
         until: u64,
     },
+    /// The conversation's group was recreated: this device entered a later
+    /// generation of it at this row's number, and messages sent before it
+    /// may be missing (task 10c, decision 5).
+    Generation {
+        generation: u64,
+        cause: Option<GenerationCause>,
+        /// For a restored backup: when the backup was taken, if known.
+        backup_taken_at_ms: Option<u64>,
+    },
+}
+
+/// Why a conversation's group was recreated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GenerationCause {
+    /// The instance was restored from a backup.
+    Restore,
+    /// No member of the group could commit any more.
+    DeadGroup,
+    /// The user asked, for a conversation broken by its resyncs.
+    UserRequest,
+}
+
+impl From<crate::local::sync::RecreationCause> for GenerationCause {
+    fn from(cause: crate::local::sync::RecreationCause) -> Self {
+        use crate::local::sync::RecreationCause;
+        match cause {
+            RecreationCause::Restore => Self::Restore,
+            RecreationCause::DeadGroup => Self::DeadGroup,
+            RecreationCause::UserRequest => Self::UserRequest,
+        }
+    }
 }
 
 /// A row of a conversation, in the order of its sequence.
@@ -331,6 +362,15 @@ impl SyncEngine {
                     MessageKind::Text(body) => MessageContent::Text(text(&body)),
                     MessageKind::Unreadable => MessageContent::Unreadable,
                     MessageKind::Gap { until } => MessageContent::Gap { until },
+                    MessageKind::Generation {
+                        generation,
+                        cause,
+                        backup_taken_at_ms,
+                    } => MessageContent::Generation {
+                        generation,
+                        cause: cause.map(GenerationCause::from),
+                        backup_taken_at_ms,
+                    },
                 },
             })
             .collect())

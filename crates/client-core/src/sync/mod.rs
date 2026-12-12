@@ -16,8 +16,8 @@ pub(crate) mod read;
 
 pub(crate) use self::live::Live;
 pub use self::live::{
-    ConversationState, ConversationView, MessageContent, MessageView, OutgoingStatus, OutgoingView,
-    SyncEngine,
+    ConversationState, ConversationView, GenerationCause, MessageContent, MessageView,
+    OutgoingStatus, OutgoingView, SyncEngine,
 };
 #[cfg(test)]
 pub(crate) mod testing;
@@ -44,7 +44,7 @@ use tokio::task::JoinSet;
 use uuid::Uuid;
 
 use self::pace::{Pace, Priority};
-use self::state::{Action, Context, Listed, Step, Trigger};
+use self::state::{Action, AfterOldRead, Context, Listed, Step, Trigger};
 use crate::error::ClientError;
 use crate::gateway::{GatewayEvent, Relation, RequestError};
 use crate::local::mls::SqlStorage;
@@ -374,6 +374,8 @@ enum Input {
     External(CommitKind),
     /// Sends `ReportUnjoinable`.
     Report,
+    /// Reads the old group's sequence to its end, then what follows.
+    ReadOld(AfterOldRead),
 }
 
 impl Input {
@@ -394,6 +396,7 @@ impl Input {
             Self::JoinByWelcome => "join-by-welcome",
             Self::External(_) => "external",
             Self::Report => "report",
+            Self::ReadOld(_) => "read-old",
         }
     }
 
@@ -454,6 +457,8 @@ enum Retry {
     ReadThen,
     /// `ReportUnjoinable`.
     Report,
+    /// The reading of an old group's sequence to its end (task 10c).
+    ReadOld,
 }
 
 /// What every task of the engine shares.
@@ -1749,7 +1754,9 @@ async fn handle<I: Instance>(
             }
             if message.seq == current.cursor + 1 {
                 // In order: processed at once, no fetch.
-                if !read_messages(shared, &current, std::slice::from_ref(message)).await? {
+                if read_messages(shared, &current, std::slice::from_ref(message), false).await?
+                    == Batch::KeysUnreadable
+                {
                     shared.retry(id, Retry::Read, Input::Read);
                 }
                 return Ok(());
@@ -1794,6 +1801,7 @@ async fn handle<I: Instance>(
         Input::JoinByWelcome => join_by_welcome(shared, id).await,
         Input::External(kind) => external_commit(shared, id, *kind).await,
         Input::Report => report(shared, id).await,
+        Input::ReadOld(after) => read_old(shared, id, *after).await,
     }
 }
 
@@ -1893,7 +1901,7 @@ async fn catch_up<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid) -> Result<Read
             return Ok(Reading::End);
         }
         let before = current.cursor;
-        if !read_messages(shared, &current, &batch.messages).await? {
+        if read_messages(shared, &current, &batch.messages, false).await? == Batch::KeysUnreadable {
             return Ok(Reading::Short);
         }
         let after = conversation(shared, id, (shared.now)()).await?;
@@ -1906,21 +1914,35 @@ async fn catch_up<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid) -> Result<Read
     }
 }
 
+/// What reading a batch came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Batch {
+    /// Read; in neutral mode, `ended` if a message of a later generation
+    /// ends the old sequence.
+    Read { ended: bool },
+    /// The keys could not be read now: the caller tries again, as for a
+    /// reading stopped short.
+    KeysUnreadable,
+    /// A key is unavailable: the conversation waits.
+    KeyUnavailable,
+}
+
 /// One batch, in one transaction with the transition it stops on (review
-/// of a19dd6d..a8b802d, 1); the acknowledgement is grouped. Returns false
-/// if the keys could not be read now: the caller tries again, as for a
-/// reading stopped short; a key unavailable waits.
+/// of a19dd6d..a8b802d, 1); the acknowledgement is grouped. In neutral mode
+/// (the old sequence, task 10c, B), nothing it finds but an alarm moves
+/// the state.
 async fn read_messages<I: Instance>(
     shared: &Arc<Shared<I>>,
     current: &Conversation,
     messages: &[proto::StoredMessage],
-) -> Result<bool, Failure> {
+    neutral: bool,
+) -> Result<Batch, Failure> {
     let id = current.id;
     let members = lock(&shared.members).get(&id).cloned().unwrap_or_default();
     let roster = match shared.roster(id, &members).await {
         Keyring::Keys(keys) => keys,
-        Keyring::Unavailable => return Ok(true),
-        Keyring::Unreadable => return Ok(false),
+        Keyring::Unavailable => return Ok(Batch::KeyUnavailable),
+        Keyring::Unreadable => return Ok(Batch::KeysUnreadable),
     };
     let before = current.cursor;
     let (current, messages) = (current.clone(), messages.to_vec());
@@ -1937,6 +1959,7 @@ async fn read_messages<I: Instance>(
                 },
                 roster: &roster,
                 now_ms,
+                neutral,
             };
             let read =
                 read::read_batch(transaction, &reader, &current, pending.as_ref(), &messages)?;
@@ -1944,10 +1967,10 @@ async fn read_messages<I: Instance>(
                 kept::drop_pending_commit(transaction, id)?;
             }
             // What stops the batch, or a commit to build again once the
-            // batch is read, in its transaction.
+            // batch is read (never in neutral mode), in its transaction.
             let trigger = read
                 .stop
-                .or(read.superseded_pending.then_some(Trigger::CommitNeeded));
+                .or((read.superseded_pending && !neutral).then_some(Trigger::CommitNeeded));
             let transitioned = match trigger {
                 Some(trigger) => Some(transition(transaction, id, trigger, minor, now_ms)?),
                 None => None,
@@ -1975,7 +1998,93 @@ async fn read_messages<I: Instance>(
         );
         later(shared, id, Input::Trigger(Trigger::CommitNeeded), delay);
     }
-    Ok(true)
+    Ok(Batch::Read { ended: read.ended })
+}
+
+/// What reading the old group's sequence came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OldSequence {
+    /// Read to its end.
+    Read,
+    /// Not now: tried again later and later (not sent, unanswered, keys
+    /// that cannot be read now), or at the next pass (a key unavailable).
+    Later,
+    /// An alarm stopped it: nothing follows.
+    Stopped,
+}
+
+/// Reads the old group's sequence to its end in neutral mode (task 10c,
+/// review of its plan, B), then what follows.
+async fn read_old<I: Instance>(
+    shared: &Arc<Shared<I>>,
+    id: Uuid,
+    after: AfterOldRead,
+) -> Result<(), Failure> {
+    if read_to_end(shared, id, &|| Input::ReadOld(after)).await? != OldSequence::Read {
+        return Ok(());
+    }
+    let trigger = match after {
+        // The rank of this device comes with commit 3 of task 10c; until
+        // then, at once.
+        AfterOldRead::Schedule => Trigger::OldRead {
+            not_before_ms: (shared.now)(),
+        },
+        AfterOldRead::Adopt { generation, joined } => Trigger::Adopt { generation, joined },
+    };
+    apply(shared, id, trigger).await
+}
+
+/// Reads the old group's sequence to its end in neutral mode: a refusal,
+/// or a sequence empty or deleted, counts as its end; not sent or
+/// unanswered, or keys that cannot be read now, `again` is tried later and
+/// later; a key unavailable waits for the next pass.
+async fn read_to_end<I: Instance>(
+    shared: &Arc<Shared<I>>,
+    id: Uuid,
+    again: &(dyn Fn() -> Input + Sync),
+) -> Result<OldSequence, Failure> {
+    loop {
+        let current = conversation(shared, id, (shared.now)()).await?;
+        let request = ClientPayload::FetchMessages(proto::FetchMessages {
+            conversation_id: id.as_bytes().to_vec(),
+            after_seq: current.cursor,
+            limit: FETCH_LIMIT,
+        });
+        let batch = match shared.request(Priority::Read, request).await {
+            Ok(ServerPayload::MessageBatch(batch)) => {
+                shared.answered(id, Retry::ReadOld);
+                batch
+            }
+            Err(RequestError::Refused { .. }) => {
+                shared.answered(id, Retry::ReadOld);
+                break;
+            }
+            Ok(_) | Err(_) => {
+                shared.retry(id, Retry::ReadOld, again());
+                return Ok(OldSequence::Later);
+            }
+        };
+        if batch.messages.is_empty() {
+            break;
+        }
+        match read_messages(shared, &current, &batch.messages, true).await? {
+            Batch::KeysUnreadable => {
+                shared.retry(id, Retry::ReadOld, again());
+                return Ok(OldSequence::Later);
+            }
+            Batch::KeyUnavailable => return Ok(OldSequence::Later),
+            Batch::Read { ended: true } => break,
+            Batch::Read { ended: false } => {}
+        }
+        let read = conversation(shared, id, (shared.now)()).await?;
+        if read.state != current.state {
+            return Ok(OldSequence::Stopped);
+        }
+        if read.cursor == current.cursor || !batch.more {
+            break;
+        }
+    }
+    Ok(OldSequence::Read)
 }
 
 /// Whether this device's state of the group holds its own removal, which
@@ -2083,20 +2192,7 @@ fn perform<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid, before: &Conversation
                 let wait = Duration::from_millis(u64::from(wait_ms)).max(RETRY);
                 later(shared, id, Input::Flush, wait);
             }
-            // The old sequence is read first, moving only the cursor, from
-            // commit 2 of task 10c (rule G); until then, what follows comes
-            // at once, as in task 10b.
-            Action::ReadOld(after) => {
-                let trigger = match after {
-                    state::AfterOldRead::Schedule => Trigger::OldRead {
-                        not_before_ms: (shared.now)(),
-                    },
-                    state::AfterOldRead::Adopt { generation, joined } => {
-                        Trigger::Adopt { generation, joined }
-                    }
-                };
-                shared.send(id, Input::Trigger(trigger));
-            }
+            Action::ReadOld(after) => shared.send(id, Input::ReadOld(after)),
             // The recreation is claimed and built from commit 3 of task 10c;
             // until then the conversation waits in `NeedsRecreation`, as in
             // task 10b.
@@ -3005,6 +3101,24 @@ async fn join_by_welcome<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid) -> Resu
                 _ => None,
             },
         };
+        // The Welcome of a later generation (task 10c, rule G): the old
+        // group's sequence is read to its end first, so that nothing sent
+        // before the recreation is passed over; it waits meanwhile.
+        if let Some(identity) = peeked {
+            let current = conversation(shared, id, (shared.now)()).await?;
+            if u64::from(identity.generation) > current.generation
+                && matches!(
+                    current.state,
+                    State::Joined
+                        | State::BeingRemoved { .. }
+                        | State::NeedsRecreation
+                        | State::Broken(kept::BrokenCause::ResyncBounds)
+                )
+                && read_to_end(shared, id, &|| Input::JoinByWelcome).await? != OldSequence::Read
+            {
+                return Ok(());
+            }
+        }
         let (members, roster) = (members.clone(), roster.clone());
         let listed_group = lock(&shared.listed)
             .get(&id)
@@ -3204,6 +3318,22 @@ async fn external_commit<I: Instance>(
             return Ok(());
         }
     };
+    // A GroupInfo of a later generation (task 10c, I8): the device enters it
+    // first, then the external commit is built at it, never refused as of
+    // another group.
+    if let Ok(of) = tavern_crypto::mls::group_info_group(&group_info.mls_group_info)
+        && of.conversation_id == *id.as_bytes()
+        && u64::from(of.generation) > current.generation
+    {
+        return apply(
+            shared,
+            id,
+            Trigger::LaterGroupInfo {
+                generation: u64::from(of.generation),
+            },
+        )
+        .await;
+    }
     let members = lock(&shared.members).get(&id).cloned().unwrap_or_default();
     let Some(roster) = shared
         .keys_or_retry(id, &members, Retry::Commit, Input::External(kind))

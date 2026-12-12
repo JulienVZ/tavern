@@ -6,8 +6,15 @@
 //! moves the cursor. Reading stops before anything that changes the
 //! conversation's state (a gap, a commit this device cannot process, its
 //! own removal, an alarm), with what precedes it kept.
+//!
+//! The old group's sequence, read to its end before a recreation or before
+//! a later generation is entered (task 10c, review of its plan, B), is read
+//! in neutral mode: only the cursor moves; what would stop a batch (a gap,
+//! a commit it cannot process, a removal) is passed over, a message it
+//! cannot read written as such; an alarm still stops it. A message of a
+//! later generation of the conversation ends it.
 
-use tavern_crypto::mls::{ExpectedGroup, Group, Incoming, Provider, Roster};
+use tavern_crypto::mls::{ExpectedGroup, Group, Incoming, Provider, Roster, message_group};
 use tavern_protocol::gateway::v1 as proto;
 use uuid::Uuid;
 
@@ -38,6 +45,9 @@ pub(crate) struct Read {
     /// The server asked to remove another leaf: a member's commit carries
     /// it, after a random delay (I10).
     pub(crate) removal_proposed: bool,
+    /// In neutral mode, a message of a later generation of the conversation
+    /// was found: the old sequence ends before it.
+    pub(crate) ended: bool,
 }
 
 /// Who is reading, and the group it expects.
@@ -47,6 +57,8 @@ pub(crate) struct Reader<'a, R: Roster> {
     pub(crate) expected: ExpectedGroup<'a>,
     pub(crate) roster: &'a R,
     pub(crate) now_ms: u64,
+    /// Reading the old group's sequence to its end (task 10c, B).
+    pub(crate) neutral: bool,
 }
 
 fn sender(message: &proto::StoredMessage) -> Option<Uuid> {
@@ -72,22 +84,65 @@ pub(crate) fn read_batch<R: Roster>(
         merged_pending: false,
         superseded_pending: false,
         removal_proposed: false,
+        ended: false,
     };
-    // A device being removed reads up to its removal, no further.
+    // A device being removed reads up to its removal, no further (the old
+    // sequence is read to its end).
     let limit = match conversation.state {
-        State::BeingRemoved { proposal } => Some(proposal),
+        State::BeingRemoved { proposal } if !reader.neutral => Some(proposal),
         _ => None,
     };
     let mut group = None;
-    for message in messages {
+    'messages: for message in messages {
+        let kind = proto::MessageKind::try_from(message.kind).unwrap_or_default();
+        // Stops the batch at this message; in neutral mode passes over it
+        // instead (an alarm excepted), written as unreadable if it is a
+        // message, the cursor past it.
+        macro_rules! stop {
+            ($trigger:expr) => {{
+                let trigger = $trigger;
+                if reader.neutral && !matches!(trigger, Trigger::Alarm { .. }) {
+                    if kind == proto::MessageKind::Application {
+                        store_unreadable(
+                            transaction,
+                            id,
+                            message.seq,
+                            sender(message),
+                            message.server_time_ms,
+                        )?;
+                        read.written += 1;
+                    }
+                    read.cursor = message.seq;
+                    continue 'messages;
+                }
+                read.stop = Some(trigger);
+                break 'messages;
+            }};
+        }
         if message.seq <= read.cursor {
             continue;
         }
         if limit.is_some_and(|limit| read.cursor >= limit) {
             break;
         }
+        // A commit of a later generation of this conversation: its
+        // recreation, never a commit this device fails to process (task
+        // 10c, rule G); the end of the old sequence.
+        if kind == proto::MessageKind::Commit
+            && let Ok(of) = message_group(&message.mls_message)
+            && of.conversation_id == *id.as_bytes()
+            && u64::from(of.generation) > u64::from(reader.expected.identity.generation)
+        {
+            if reader.neutral {
+                read.ended = true;
+            } else {
+                read.stop = Some(Trigger::LaterGeneration);
+            }
+            break;
+        }
         if message.seq > read.cursor + 1 {
-            // Written at once; widened once the resync is accepted.
+            // Written at once; widened once the resync is accepted. Between
+            // two numbers seen, in neutral mode too, which reads on.
             sync::store_gap(
                 transaction,
                 id,
@@ -95,8 +150,10 @@ pub(crate) fn read_batch<R: Roster>(
                 message.seq - 1,
                 reader.now_ms,
             )?;
-            read.stop = Some(Trigger::Gap);
-            break;
+            if !reader.neutral {
+                read.stop = Some(Trigger::Gap);
+                break;
+            }
         }
         if group.is_none() {
             group = match Group::load(&provider, reader.expected.identity) {
@@ -109,18 +166,15 @@ pub(crate) fn read_batch<R: Roster>(
             };
         }
         let Some(current) = group.as_mut() else {
-            read.stop = Some(Trigger::NoState);
-            break;
+            stop!(Trigger::NoState);
         };
         // The instance sequences a message only for the group's current
         // epoch: another epoch here means this device's state is not the
         // group's (review of v2, b).
         if message.epoch != current.epoch() {
-            read.stop = Some(Trigger::OutOfSync);
-            break;
+            stop!(Trigger::OutOfSync);
         }
         let own = sender(message) == Some(reader.device);
-        let kind = proto::MessageKind::try_from(message.kind).unwrap_or_default();
         match kind {
             proto::MessageKind::Application if own => {
                 // Its own message: not processed (its key is spent), matched
@@ -151,13 +205,9 @@ pub(crate) fn read_batch<R: Roster>(
                     Err(error) => match classify(error) {
                         MlsOutcome::Local(failure) => return Err(failure),
                         MlsOutcome::Alarm(cause, user) => {
-                            read.stop = Some(alarm(cause, user, message, group.as_ref()));
-                            break;
+                            stop!(alarm(cause, user, message, group.as_ref()));
                         }
-                        MlsOutcome::OutOfSync => {
-                            read.stop = Some(Trigger::OutOfSync);
-                            break;
-                        }
+                        MlsOutcome::OutOfSync => stop!(Trigger::OutOfSync),
                         // Cannot be decrypted, tampered with, malformed, or
                         // refused by OpenMLS for any other reason: shown as
                         // such, and the batch goes on.
@@ -178,19 +228,12 @@ pub(crate) fn read_batch<R: Roster>(
                 let hash = tavern_crypto::token::hash(&message.mls_message);
                 let ours = pending.is_some_and(|pending| pending.commit_hash == hash);
                 if !ours {
-                    read.stop = Some(Trigger::OutOfSync);
-                    break;
+                    stop!(Trigger::OutOfSync);
                 }
                 match current.process(&provider, &message.mls_message, reader.roster) {
                     Ok(Incoming::OwnCommit) => read.merged_pending = true,
-                    Ok(_) => {
-                        read.stop = Some(Trigger::OutOfSync);
-                        break;
-                    }
-                    Err(error) => {
-                        read.stop = Some(refused_handshake(error, message, group.as_ref())?);
-                        break;
-                    }
+                    Ok(_) => stop!(Trigger::OutOfSync),
+                    Err(error) => stop!(refused_handshake(error, message, group.as_ref())?),
                 }
             }
             proto::MessageKind::Commit => {
@@ -201,8 +244,7 @@ pub(crate) fn read_batch<R: Roster>(
                     // Another device's commit took the pending commit's
                     // epoch: OpenMLS's pending state goes with it.
                     if let Err(error) = current.discard_pending_commit(&provider) {
-                        read.stop = Some(refused_handshake(error, message, group.as_ref())?);
-                        break;
+                        stop!(refused_handshake(error, message, group.as_ref())?);
                     }
                     read.superseded_pending = true;
                 }
@@ -210,18 +252,14 @@ pub(crate) fn read_batch<R: Roster>(
                     Ok(Incoming::Commit { self_removed, .. }) => {
                         if self_removed {
                             read.cursor = message.seq;
-                            read.stop = Some(Trigger::RemovalReached);
-                            break;
+                            stop!(Trigger::RemovalReached);
                         }
                     }
                     Ok(_) => {}
                     // A commit the instance accepted that this device cannot
                     // process: what precedes it is kept, and it resyncs (or
                     // raises the alarm).
-                    Err(error) => {
-                        read.stop = Some(refused_handshake(error, message, group.as_ref())?);
-                        break;
-                    }
+                    Err(error) => stop!(refused_handshake(error, message, group.as_ref())?),
                 }
             }
             proto::MessageKind::Proposal => {
@@ -229,22 +267,18 @@ pub(crate) fn read_batch<R: Roster>(
                     Ok(Incoming::Proposal) => {
                         if current.being_removed() && limit.is_none() {
                             read.cursor = message.seq;
-                            read.stop = Some(Trigger::SelfRemoval { seq: message.seq });
-                            break;
+                            stop!(Trigger::SelfRemoval { seq: message.seq });
                         }
-                        read.removal_proposed = true;
+                        // In neutral mode, no commit follows from it.
+                        if !reader.neutral {
+                            read.removal_proposed = true;
+                        }
                     }
                     Ok(_) => {}
-                    Err(error) => {
-                        read.stop = Some(refused_handshake(error, message, group.as_ref())?);
-                        break;
-                    }
+                    Err(error) => stop!(refused_handshake(error, message, group.as_ref())?),
                 }
             }
-            proto::MessageKind::Unspecified => {
-                read.stop = Some(Trigger::OutOfSync);
-                break;
-            }
+            proto::MessageKind::Unspecified => stop!(Trigger::OutOfSync),
         }
         read.cursor = message.seq;
     }

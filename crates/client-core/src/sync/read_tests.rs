@@ -35,6 +35,16 @@ async fn read(
     pending: Option<PendingCommit>,
     messages: Vec<proto::StoredMessage>,
 ) -> Result<Read, Failure> {
+    read_as(dm, pending, messages, false).await
+}
+
+/// The same, in neutral mode if `neutral` (the old sequence, task 10c).
+async fn read_as(
+    dm: &Dm,
+    pending: Option<PendingCommit>,
+    messages: Vec<proto::StoredMessage>,
+    neutral: bool,
+) -> Result<Read, Failure> {
     let (participants, keys, device) =
         (dm.participants.clone(), dm.keys.clone(), dm.alice.device_id);
     dm.alice
@@ -46,6 +56,7 @@ async fn read(
                 expected: expected(&participants),
                 roster: &keys,
                 now_ms: NOW_MS,
+                neutral,
             };
             read_batch(
                 transaction,
@@ -333,4 +344,66 @@ async fn an_application_message_in_the_clear_is_unreadable() {
     let read = read(&dm, None, vec![message, next]).await.unwrap();
     assert_eq!((read.cursor, read.stop, read.written), (3, None, 2));
     assert_eq!(rows(&dm).await, [(2, 2, vec![]), (3, 1, b"next".to_vec())]);
+}
+
+/// Task 10c, rule G: the commit of a later generation of the conversation
+/// (its recreation) stops the batch as such, never `OutOfSync`; what
+/// precedes it is kept.
+#[tokio::test]
+async fn a_recreation_in_the_sequence_is_told_apart() {
+    let mut dm = Dm::new().await;
+    joined(&dm, State::Joined).await;
+    let first = dm.bob_sends(b"before").await;
+    let (recreation, _, _) = dm.bob_recreates(1).await;
+    let read = read(&dm, None, vec![first, recreation]).await.unwrap();
+    assert_eq!(
+        (read.cursor, read.stop),
+        (2, Some(Trigger::LaterGeneration))
+    );
+    assert!(!read.ended);
+}
+
+/// Task 10c, review of its plan, B: the old sequence read in neutral mode
+/// moves only the cursor. A gap between numbers seen is written and read
+/// past; a commit it cannot process, a message of another epoch and its
+/// own removal are passed over (the message written as unreadable); the
+/// commit of a later generation ends it, the cursor before it.
+#[tokio::test]
+async fn the_old_sequence_is_read_past_what_would_stop_it() {
+    let mut dm = Dm::new().await;
+    joined(&dm, State::Joined).await;
+    let first = dm.bob_sends(b"first").await;
+    let _purged = dm.bob_sends(b"purged").await;
+    let after_gap = dm.bob_sends(b"after the gap").await;
+    let bad = dm.garbage(proto::MessageKind::Commit).await;
+    let removal = dm.server_removes_alice();
+    let mut other_epoch = dm.bob_sends(b"another epoch").await;
+    other_epoch.epoch += 5;
+    let last = dm.bob_sends(b"last").await;
+    let (recreation, _, _) = dm.bob_recreates(1).await;
+    let messages = vec![
+        first,
+        after_gap,
+        bad,
+        removal,
+        other_epoch.clone(),
+        last.clone(),
+        recreation,
+    ];
+    let read = read_as(&dm, None, messages, true).await.unwrap();
+    assert_eq!(read.stop, None);
+    assert!(read.ended);
+    assert!(!read.removal_proposed);
+    assert_eq!(read.cursor, last.seq, "before the recreation");
+    let rows = rows(&dm).await;
+    let text = |seq: u64| rows.iter().find(|(at, _, _)| *at == seq).cloned();
+    assert_eq!(text(2).map(|row| row.2), Some(b"first".to_vec()));
+    assert_eq!(text(3).map(|row| row.1), Some(3), "the gap");
+    assert_eq!(text(4).map(|row| row.2), Some(b"after the gap".to_vec()));
+    assert_eq!(
+        text(other_epoch.seq).map(|row| row.1),
+        Some(2),
+        "unreadable"
+    );
+    assert_eq!(cursor(&dm).await, last.seq);
 }

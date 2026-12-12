@@ -730,6 +730,7 @@ async fn a_removal_behind_the_cursor_is_found_from_the_list() {
                 expected: super::testing::expected(&participants),
                 roster: &keys,
                 now_ms: NOW_MS,
+                neutral: false,
             };
             read::read_batch(transaction, &reader, &conversation, None, &[removal])
         })

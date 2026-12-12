@@ -35,7 +35,10 @@ use openmls_traits::OpenMlsProvider;
 use openmls_traits::storage::{CURRENT_VERSION, StorageProvider};
 
 pub use credential::{LeafError, Roster, VerifiedLeaf};
-pub use group::{Commit, ExpectedGroup, Group, Incoming, Joined, MembershipChanges, Plaintext};
+pub use group::{
+    Commit, ExpectedGroup, Group, Incoming, Joined, MembershipChanges, Plaintext, group_info_group,
+    message_group,
+};
 pub use key_package::ClaimedKeyPackage;
 /// A leaf's credential and signature key ([`credential::for_device`]).
 pub use openmls::prelude::CredentialWithKey;

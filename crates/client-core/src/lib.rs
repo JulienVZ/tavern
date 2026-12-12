@@ -40,6 +40,6 @@ pub use store::{
 #[cfg(feature = "test-faults")]
 pub use sync::{CommitSent, CrashPoint, FaultCommit, MessageSent};
 pub use sync::{
-    ConversationState, ConversationView, MessageContent, MessageView, OutgoingStatus, OutgoingView,
-    SyncEngine, SyncEvent,
+    ConversationState, ConversationView, GenerationCause, MessageContent, MessageView,
+    OutgoingStatus, OutgoingView, SyncEngine, SyncEvent,
 };

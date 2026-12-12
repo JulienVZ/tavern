@@ -420,6 +420,27 @@ fn a_dm_runs_through_the_wrapper() {
     );
 }
 
+/// Task 10c: the group of a message and of a GroupInfo, read from their
+/// framing; anything else refused.
+#[test]
+fn the_group_of_a_message_is_read_from_its_framing() {
+    let mut dm = Dm::new();
+    let application = dm.send(0, b"which group");
+    assert_eq!(message_group(&application).unwrap(), identity());
+    let device = &dm.devices[2];
+    let update = dm.groups[2]
+        .self_update(&device.provider, &device.signer(), &dm.pins)
+        .unwrap();
+    assert_eq!(message_group(&update.commit).unwrap(), identity());
+    assert_eq!(group_info_group(&dm.first_group_info).unwrap(), identity());
+    assert!(group_info_group(&update.commit).is_err(), "not a GroupInfo");
+    assert!(
+        message_group(&dm.first_group_info).is_err(),
+        "not a message"
+    );
+    assert!(message_group(b"garbage").is_err());
+}
+
 #[test]
 fn a_key_package_of_another_ciphersuite_is_refused() {
     let alice = Account::new(1);

@@ -437,6 +437,7 @@ async fn a_build_whose_keys_failed_is_tried_again() {
                 expected: super::testing::expected(&participants),
                 roster: &keys,
                 now_ms: NOW_MS,
+                neutral: false,
             };
             read::read_batch(transaction, &reader, &conversation, None, &[removal])
         })

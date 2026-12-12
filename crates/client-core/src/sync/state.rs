@@ -242,17 +242,9 @@ pub(crate) enum Trigger {
     Adopt { generation: u64, joined: bool },
     /// The GroupInfo of an external commit is of a later generation than the
     /// conversation's (review of the plan of 10c, I8).
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "produced from commit 2 of task 10c")
-    )]
     LaterGroupInfo { generation: u64 },
     /// Reading found a commit of a later generation of this conversation:
     /// a recreation, never `OutOfSync`.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "produced from commit 2 of task 10c")
-    )]
     LaterGeneration,
     /// The user retries a conversation broken by its resyncs (decision 4).
     #[cfg_attr(

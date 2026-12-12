@@ -254,6 +254,26 @@ fn parse(bytes: &[u8]) -> Result<MlsMessageIn, MlsError> {
     Ok(message)
 }
 
+/// The group a commit, a proposal or an application message is for, read
+/// from its framing before anything is processed: a recreation of the
+/// conversation's group is told apart from a message this device cannot
+/// process (task 10c, rule G).
+pub fn message_group(message: &[u8]) -> Result<GroupIdentity, MlsError> {
+    let protocol: ProtocolMessage = parse(message)?
+        .try_into_protocol_message()
+        .map_err(|_| MlsError::Malformed)?;
+    GroupIdentity::from_group_id(protocol.group_id())
+}
+
+/// The group a GroupInfo is of (task 10c, I8: a later generation is
+/// entered before the external commit).
+pub fn group_info_group(group_info: &[u8]) -> Result<GroupIdentity, MlsError> {
+    let MlsMessageBodyIn::GroupInfo(group_info) = parse(group_info)?.extract() else {
+        return Err(MlsError::GroupInfo);
+    };
+    GroupIdentity::from_group_id(group_info.group_context().group_id())
+}
+
 fn commit_from_bundle(bundle: CommitMessageBundle) -> Result<Commit, MlsError> {
     let (commit, welcome, group_info) = bundle.into_contents();
     Ok(Commit {

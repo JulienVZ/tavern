@@ -663,3 +663,178 @@ async fn a_participant_without_a_trusted_key_makes_it_wait() {
     assert!(!running.engine.keys_unavailable(OTHER));
     stop(running.engine).await;
 }
+
+/// The rows of Alice's conversation as the application reads them.
+async fn rows_of(dm: &Dm) -> Vec<kept::MessageRow> {
+    dm.alice
+        .store
+        .transaction(|transaction| kept::messages(transaction, CONVERSATION, None, 100))
+        .await
+        .unwrap()
+}
+
+/// Task 10c, rule G by the list: a conversation broken by its resyncs
+/// (which the passes do not read), recreated by another device, Alice
+/// outside the later generation. The old sequence is read to its end first
+/// (Bob's last message, in neutral mode), then she enters the later
+/// generation by external commit: no gap (m3), the generation's line at its
+/// number, the old group deleted.
+#[tokio::test(start_paused = true)]
+async fn a_later_generation_in_the_list_is_entered_after_the_old_sequence() {
+    let mut dm = Dm::new().await;
+    super::engine_tests::joined(&dm).await;
+    let mut broken = kept_conversation(&dm).await.unwrap();
+    broken.state = State::Broken(kept::BrokenCause::ResyncBounds);
+    put(&dm, broken).await;
+    let last = dm.bob_sends(b"last of the old group").await;
+    let (_recreation, _, group_info) = dm.bob_recreates(1).await;
+    let instance = FakeInstance::of(&dm);
+    instance.takes_commits.store(true, Ordering::Release);
+    *instance.group_info.lock().unwrap() = Some(group_info);
+    let mut listed = dm.listed().await;
+    (listed.generation, listed.epoch, listed.joined) = (Some(1), Some(1), false);
+    *instance.conversations.lock().unwrap() = vec![listed];
+    let running = start(&dm, &instance);
+    *instance.gateway.lock().unwrap() = Some(running.gateway.clone());
+    running.gateway.send(connected(9)).await.unwrap();
+    until("joined the later generation", || async {
+        kept_conversation(&dm)
+            .await
+            .is_some_and(|kept| kept.state == State::Joined && kept.generation == 1)
+    })
+    .await;
+    assert!(
+        !has_group(&dm, CONVERSATION, 0).await,
+        "the old group deleted"
+    );
+    let rows = rows_of(&dm).await;
+    assert!(
+        rows.iter().any(|row| row.seq == last.seq
+            && row.kind == kept::MessageKind::Text(b"last of the old group".to_vec())),
+        "read before: {rows:?}"
+    );
+    assert!(
+        !rows
+            .iter()
+            .any(|row| matches!(row.kind, kept::MessageKind::Gap { .. })),
+        "no gap: {rows:?}"
+    );
+    let line = rows
+        .iter()
+        .find(|row| matches!(row.kind, kept::MessageKind::Generation { .. }))
+        .unwrap();
+    assert_eq!(
+        line.kind,
+        kept::MessageKind::Generation {
+            generation: 1,
+            cause: None,
+            backup_taken_at_ms: None,
+        }
+    );
+    assert_eq!(
+        line.seq,
+        kept_conversation(&dm).await.unwrap().cursor.min(line.seq)
+    );
+    stop(running.engine).await;
+}
+
+/// Task 10c, rule G by a Welcome: one of a later generation, received
+/// before the pass reads the sequence, while Alice is a member of the old
+/// group. The old sequence is read to its end first, then the Welcome
+/// joined: its line at the recreation's number.
+#[tokio::test(start_paused = true)]
+async fn a_welcome_of_a_later_generation_waits_for_the_old_sequence() {
+    let mut dm = Dm::new().await;
+    super::engine_tests::joined(&dm).await;
+    let last = dm.bob_sends(b"sent just before").await;
+    let (recreation, welcome, _) = dm.bob_recreates(1).await;
+    let instance = FakeInstance::of(&dm);
+    *instance.conversations.lock().unwrap() = vec![dm.listed().await];
+    // Queued before the pass's barrier: in the inbox before any reading.
+    instance
+        .before_heartbeat
+        .lock()
+        .unwrap()
+        .push(welcome_event(CONVERSATION, welcome, recreation.seq));
+    let running = start(&dm, &instance);
+    *instance.gateway.lock().unwrap() = Some(running.gateway.clone());
+    running.gateway.send(connected(9)).await.unwrap();
+    until("joined", || async {
+        kept_conversation(&dm)
+            .await
+            .is_some_and(|kept| kept.state == State::Joined && kept.generation == 1)
+    })
+    .await;
+    let rows = rows_of(&dm).await;
+    assert!(
+        rows.iter().any(|row| row.seq == last.seq
+            && row.kind == kept::MessageKind::Text(b"sent just before".to_vec())),
+        "{rows:?}"
+    );
+    assert!(rows.iter().any(|row| row.seq == recreation.seq
+        && matches!(
+            row.kind,
+            kept::MessageKind::Generation { generation: 1, .. }
+        )));
+    assert!(
+        !rows
+            .iter()
+            .any(|row| matches!(row.kind, kept::MessageKind::Gap { .. }))
+    );
+    assert_eq!(kept_conversation(&dm).await.unwrap().cursor, recreation.seq);
+    stop(running.engine).await;
+}
+
+/// Task 10c, I8: a device left out of a recreation, its row still at the
+/// old generation, is told to join; the GroupInfo is of the later
+/// generation. It enters it first, then joins by external commit at it:
+/// never `UnexpectedGroup`, unjoinable or a report; its line, no gap.
+#[tokio::test(start_paused = true)]
+async fn a_join_with_a_stale_generation_enters_the_later_one() {
+    let mut dm = Dm::new().await;
+    super::engine_tests::joined(&dm).await;
+    let mut outside = kept_conversation(&dm).await.unwrap();
+    outside.state = State::Outside;
+    put(&dm, outside).await;
+    let (_recreation, _, group_info) = dm.bob_recreates(1).await;
+    let instance = FakeInstance::of(&dm);
+    instance.takes_commits.store(true, Ordering::Release);
+    *instance.group_info.lock().unwrap() = Some(group_info);
+    // The list it read last, still at the old generation.
+    let mut listed = dm.listed().await;
+    listed.joined = false;
+    *instance.conversations.lock().unwrap() = vec![listed];
+    let running = start(&dm, &instance);
+    *instance.gateway.lock().unwrap() = Some(running.gateway.clone());
+    running.gateway.send(connected(9)).await.unwrap();
+    running
+        .gateway
+        .send(GatewayEvent::JoinConversation {
+            conversation_id: CONVERSATION,
+        })
+        .await
+        .unwrap();
+    until("joined the later generation", || async {
+        kept_conversation(&dm)
+            .await
+            .is_some_and(|kept| kept.state == State::Joined && kept.generation == 1)
+    })
+    .await;
+    assert!(
+        instance
+            .sent(|payload| matches!(payload, ClientPayload::ReportUnjoinable(_)))
+            .is_empty(),
+        "no report"
+    );
+    let rows = rows_of(&dm).await;
+    assert!(rows.iter().any(|row| matches!(
+        row.kind,
+        kept::MessageKind::Generation { generation: 1, .. }
+    )));
+    assert!(
+        !rows
+            .iter()
+            .any(|row| matches!(row.kind, kept::MessageKind::Gap { .. }))
+    );
+    stop(running.engine).await;
+}

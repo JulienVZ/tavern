@@ -20,9 +20,10 @@ use tavern_client_core::password::{self, PasswordStrength};
 use tavern_client_core::qr::{self, QrMatrix};
 use tavern_client_core::{
     Client, ClientError, Compatibility, ConversationState, ConversationView, GatewayEvent,
-    InstanceClient, InstanceUrl, KeychainStore, LoginStep, MessageContent, MessageView, NewAccount,
-    OutgoingStatus, PendingTotp, SecretStore, SecurityNotice, SecurityNoticeKind, SessionEnd,
-    SignedIn, SyncEngine, SyncEvent, compatibility, fetch_health, fetch_version,
+    GenerationCause, InstanceClient, InstanceUrl, KeychainStore, LoginStep, MessageContent,
+    MessageView, NewAccount, OutgoingStatus, PendingTotp, SecretStore, SecurityNotice,
+    SecurityNoticeKind, SessionEnd, SignedIn, SyncEngine, SyncEvent, compatibility, fetch_health,
+    fetch_version,
 };
 use tavern_protocol::rest::{
     AdminUser, CreatedInvite, DeviceInfo, HealthResponse, InviteInfo, Platform,
@@ -676,9 +677,19 @@ struct MessageItem {
 #[derive(Debug, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum MessageItemContent {
-    Text { text: String },
+    Text {
+        text: String,
+    },
     Unreadable,
-    Gap { until: u64 },
+    Gap {
+        until: u64,
+    },
+    #[serde(rename_all = "camelCase")]
+    Generation {
+        generation: u64,
+        cause: Option<&'static str>,
+        backup_taken_at_ms: Option<u64>,
+    },
 }
 
 impl From<ConversationView> for ConversationItem {
@@ -733,6 +744,19 @@ impl From<MessageView> for MessageItem {
                 MessageContent::Text(text) => MessageItemContent::Text { text },
                 MessageContent::Unreadable => MessageItemContent::Unreadable,
                 MessageContent::Gap { until } => MessageItemContent::Gap { until },
+                MessageContent::Generation {
+                    generation,
+                    cause,
+                    backup_taken_at_ms,
+                } => MessageItemContent::Generation {
+                    generation,
+                    cause: cause.map(|cause| match cause {
+                        GenerationCause::Restore => "restore",
+                        GenerationCause::DeadGroup => "dead_group",
+                        GenerationCause::UserRequest => "user_request",
+                    }),
+                    backup_taken_at_ms,
+                },
             },
         }
     }
@@ -1098,6 +1122,14 @@ mod tests {
         assert_eq!(
             row(MessageContent::Unreadable),
             r#"{"seq":4,"senderDeviceId":null,"sentAtMs":9,"localId":2,"kind":"unreadable"}"#
+        );
+        assert_eq!(
+            row(MessageContent::Generation {
+                generation: 65_536,
+                cause: Some(GenerationCause::Restore),
+                backup_taken_at_ms: Some(7),
+            }),
+            r#"{"seq":4,"senderDeviceId":null,"sentAtMs":9,"localId":2,"kind":"generation","generation":65536,"cause":"restore","backupTakenAtMs":7}"#
         );
         let item = ConversationItem::from(ConversationView {
             conversation_id: id,

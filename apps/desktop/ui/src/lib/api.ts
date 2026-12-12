@@ -184,6 +184,16 @@ export type MessageRow = {
   | { kind: "unreadable" }
   /** Messages missed, from `seq` up to `until`. */
   | { kind: "gap"; until: number }
+  /**
+   * The conversation's group was recreated: entered at `seq`, messages
+   * before it may be missing. `backupTakenAtMs` for a restored backup.
+   */
+  | {
+      kind: "generation";
+      generation: number;
+      cause: "restore" | "dead_group" | "user_request" | null;
+      backupTakenAtMs: number | null;
+    }
 );
 
 /** Failure of a command: a code the interface maps to a localised message. */

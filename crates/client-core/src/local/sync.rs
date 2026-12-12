@@ -1452,6 +1452,12 @@ pub(crate) enum MessageKind {
     Unreadable,
     /// Numbers missed, from the row's up to this one.
     Gap { until: u64 },
+    /// The line of a generation the conversation entered (task 10c).
+    Generation {
+        generation: u64,
+        cause: Option<RecreationCause>,
+        backup_taken_at_ms: Option<u64>,
+    },
 }
 
 /// A row of a conversation, as the application shows it.
@@ -1466,7 +1472,8 @@ pub(crate) struct MessageRow {
 }
 
 /// The rows of `conversation` before `before` (all if `None`), the latest
-/// `limit` of them, in order: the history, page by page.
+/// `limit` of them, in order: the history, page by page, with the line of
+/// each generation entered at its number.
 pub(crate) fn messages(
     connection: &Connection,
     conversation: Uuid,
@@ -1475,9 +1482,14 @@ pub(crate) fn messages(
 ) -> Result<Vec<MessageRow>, LocalStoreError> {
     let mut statement = connection
         .prepare(
-            "SELECT seq, sender_device_id, sent_at_ms, body, kind, gap_until, outbox_id \
+            "SELECT seq, sender_device_id, sent_at_ms, body, kind, gap_until, outbox_id, \
+                    NULL, NULL, NULL \
              FROM messages WHERE conversation_id = ?1 AND seq < ?2 \
-             ORDER BY seq DESC LIMIT ?3",
+             UNION ALL \
+             SELECT seq, NULL, written_at_ms, NULL, 4, NULL, NULL, \
+                    generation, cause, backup_taken_at_ms \
+             FROM generation_lines WHERE conversation_id = ?1 AND seq < ?2 \
+             ORDER BY 1 DESC, 5 DESC LIMIT ?3",
         )
         .map_err(|error| database(&error))?;
     let mut rows = statement
@@ -1494,6 +1506,20 @@ pub(crate) fn messages(
                     (2, _) => MessageKind::Unreadable,
                     (3, Some(until)) => MessageKind::Gap {
                         until: unsigned(until)?,
+                    },
+                    (4, _) => MessageKind::Generation {
+                        generation: unsigned(row.get(7)?)?,
+                        cause: row
+                            .get::<_, Option<i64>>(8)?
+                            .map(|code| {
+                                RecreationCause::from_code(code)
+                                    .ok_or(rusqlite::Error::InvalidQuery)
+                            })
+                            .transpose()?,
+                        backup_taken_at_ms: row
+                            .get::<_, Option<i64>>(9)?
+                            .map(unsigned)
+                            .transpose()?,
                     },
                     _ => return Err(rusqlite::Error::InvalidQuery),
                 };
