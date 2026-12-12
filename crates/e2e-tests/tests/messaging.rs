@@ -13,7 +13,9 @@ use std::io::Write as _;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tavern_client_core::{ConversationState, CrashPoint, FaultCommit, MessageContent};
+use tavern_client_core::{
+    ConversationState, CrashPoint, FaultCommit, GenerationCause, MessageContent,
+};
 use tavern_e2e_tests::Server;
 use tavern_e2e_tests::messaging::{
     Person, Running, befriend, dm, joined_dm, person, person_at, settled, sign_in, start, until,
@@ -585,10 +587,13 @@ async fn a_pending_commit_past_the_retention_is_never_sent_blindly() {
 }
 
 /// Test 10: a group whose every leaf is being removed is dead: the
-/// participants' devices are asked to recreate it (`NeedsRecreation`).
+/// participants' devices are asked to recreate it; one of them does, at
+/// its turn (task 10c, rule D), the other joins by its Welcome. One
+/// recreation on the server; on each device, the generation's line; the
+/// messages go on.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs PostgreSQL"]
-async fn a_dead_group_asks_for_its_recreation() {
+async fn a_dead_group_is_recreated() {
     let server = Server::spawn().await;
     let (_alice, _bob, alice_sync, bob_sync, conversation) = joined_dm(&server).await;
     // Both leaves near the end of their KeyPackage's lifetime, never
@@ -607,11 +612,46 @@ async fn a_dead_group_asks_for_its_recreation() {
         .await
         .unwrap();
     assert!(dead);
+    until("recreated", Duration::from_secs(120), || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM mls_groups WHERE conversation_id = $1 AND generation = 1",
+        )
+        .bind(conversation)
+        .fetch_one(&server.state.db)
+        .await
+        .unwrap()
+            == 1
+    })
+    .await;
     for running in [&alice_sync, &bob_sync] {
-        running
-            .reaches(conversation, ConversationState::NeedsRecreation)
-            .await;
+        until("in the new group", Duration::from_secs(120), || async {
+            running
+                .sync
+                .messages(conversation, None, 100)
+                .await
+                .unwrap()
+                .iter()
+                .any(|row| {
+                    matches!(
+                        row.content,
+                        MessageContent::Generation {
+                            generation: 1,
+                            cause: Some(GenerationCause::DeadGroup) | None,
+                            ..
+                        }
+                    )
+                })
+        })
+        .await;
     }
+    settled(&alice_sync, &bob_sync, conversation).await;
+    let generations: Vec<i64> =
+        sqlx::query_scalar("SELECT generation FROM mls_groups WHERE conversation_id = $1")
+            .bind(conversation)
+            .fetch_all(&server.state.db)
+            .await
+            .unwrap();
+    assert_eq!(generations, [1], "one recreation, the dead group gone");
     alice_sync.stop().await;
     bob_sync.stop().await;
 }

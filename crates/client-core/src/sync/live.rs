@@ -96,6 +96,14 @@ impl Instance for Live {
         });
     }
 
+    fn user(&self) -> Uuid {
+        self.client.user_id()
+    }
+
+    async fn own_devices(&self) -> Result<Vec<rest::DeviceInfo>, ClientError> {
+        Ok(self.client.devices().await?.devices)
+    }
+
     async fn external_sender(&self) -> Result<[u8; PUBLIC_KEY_LEN], ClientError> {
         self.external_sender
             .get_or_try_init(|| async {
@@ -423,6 +431,25 @@ impl SyncEngine {
     /// The user asks to try again the creation of `conversation`'s group.
     pub fn retry_creation(&self, conversation: Uuid) {
         self.engine.retry_creation(conversation);
+    }
+
+    /// The user retries a conversation broken by its resyncs (task 10c,
+    /// decision 4): one resync, past the bounds this one time; if it fails,
+    /// the conversation offers its recreation.
+    pub fn retry_conversation(&self, conversation: Uuid) {
+        self.engine.retry_conversation(conversation);
+    }
+
+    /// The user asks for the recreation of a conversation whose retry
+    /// failed (task 10c, decision 4).
+    pub fn recreate_conversation(&self, conversation: Uuid) {
+        self.engine.recreate_conversation(conversation);
+    }
+
+    /// The user lifted the alarm of `conversation` (task 11's action).
+    #[cfg(feature = "test-faults")]
+    pub fn lift_alarm(&self, conversation: Uuid) {
+        self.engine.lift_alarm(conversation);
     }
 
     /// Acknowledges the devices the user saw, as listed at connection.

@@ -218,24 +218,12 @@ pub(crate) enum Trigger {
     OldRead { not_before_ms: u64 },
     /// The conditions of a recreation are to be checked again: a pass, a
     /// friendship or a device list that changed, the time of its rank.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "produced from commit 3 of task 10c")
-    )]
     RecreationDue,
     /// This device kept its recreation's commit (the old group deleted in
     /// the same transaction).
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "produced from commit 3 of task 10c")
-    )]
     RecreationKept,
     /// The claim of a recreation was refused `FORBIDDEN`: the users are no
     /// longer friends (review of the plan of 10c, I4).
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "produced from commit 3 of task 10c")
-    )]
     ClaimRefused,
     /// The old group read to its end, the device enters the later
     /// generation the list shows (rule G).
@@ -247,22 +235,17 @@ pub(crate) enum Trigger {
     /// a recreation, never `OutOfSync`.
     LaterGeneration,
     /// The user retries a conversation broken by its resyncs (decision 4).
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "produced from commit 3 of task 10c")
-    )]
     RetryResync,
     /// The user asks for the recreation of a conversation whose retry
     /// failed (decision 4).
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "produced from commit 3 of task 10c")
-    )]
     RecreateRequested,
     /// The user lifted the alarm (task 11).
     #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "produced from commit 3 of task 10c")
+        not(any(test, feature = "test-faults")),
+        expect(
+            dead_code,
+            reason = "produced by the user's action of task 11; tests make it"
+        )
     )]
     AlarmLifted,
     /// The time to check the leaf's age has come (every 24 hours, and at
@@ -770,8 +753,10 @@ pub(crate) fn step(
         (State::Broken(BrokenCause::Alarm), _) => Step::stay(conversation),
         // Broken by its resyncs (decision 4 of task 10c): the user's retry
         // resyncs once, counted, past the bounds for this one time (M5).
+        // Never dropped for an instance not known yet: the external commit
+        // waits for a pass with one that takes it.
         (State::Broken(BrokenCause::ResyncBounds), Trigger::RetryResync)
-            if !conversation.read_only && context.minor >= 9 =>
+            if !conversation.read_only =>
         {
             let mut next = conversation.clone();
             next.resync_retry = ResyncRetry::Trying;

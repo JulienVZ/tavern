@@ -1520,6 +1520,17 @@ fn a_conversation_broken_by_its_resyncs_is_retried_then_recreated() {
         State::Resyncing,
         "past the bounds"
     );
+    let unknown = Context {
+        minor: 0,
+        ..context()
+    };
+    assert_eq!(
+        step(&broken, None, unknown, Trigger::RetryResync)
+            .conversation
+            .state,
+        State::Resyncing,
+        "never dropped before the instance is known"
+    );
     // The recreation only once the retry failed.
     assert_eq!(
         after(&broken, None, Trigger::RecreateRequested),

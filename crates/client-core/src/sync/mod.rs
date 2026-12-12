@@ -161,6 +161,10 @@ const REMOVAL_DELAY_MS: u128 = 2_000;
 /// replayed once (the rule of task 10a: the reader of events never waits
 /// for the application; review of a8b802d..da59e63, 1).
 const RELAY_LIMIT: usize = 1024;
+/// A rank's wait before a recreation's claim (task 10c, rule D): 20 to 30
+/// seconds a rank.
+const RECREATION_RANK_MS: u64 = 20_000;
+const RECREATION_JITTER_MS: u64 = 10_000;
 
 /// What the engine needs of the instance: the gateway's requests, its
 /// state, and the REST reads of a pass.
@@ -206,6 +210,12 @@ pub(crate) trait Instance: Send + Sync + 'static {
     fn external_sender(
         &self,
     ) -> impl Future<Output = Result<[u8; PUBLIC_KEY_LEN], ClientError>> + Send;
+    /// This device's user.
+    fn user(&self) -> Uuid;
+    /// The devices of this device's account (`GET /v1/devices`).
+    fn own_devices(
+        &self,
+    ) -> impl Future<Output = Result<Vec<rest::DeviceInfo>, ClientError>> + Send;
 }
 
 /// What this device signs with.
@@ -376,6 +386,8 @@ enum Input {
     Report,
     /// Reads the old group's sequence to its end, then what follows.
     ReadOld(AfterOldRead),
+    /// Claims, builds and keeps this device's recreation of the group.
+    Recreate,
 }
 
 impl Input {
@@ -397,6 +409,7 @@ impl Input {
             Self::External(_) => "external",
             Self::Report => "report",
             Self::ReadOld(_) => "read-old",
+            Self::Recreate => "recreate",
         }
     }
 
@@ -473,6 +486,8 @@ struct Shared<I: Instance> {
     minor: AtomicU32,
     /// The instance generation of the last `Connected`.
     instance_generation: AtomicU64,
+    /// This account's devices, read once a connection (rule D).
+    own_devices: Mutex<Option<Vec<rest::DeviceInfo>>>,
     /// The message retention the instance announced at the last
     /// `Connected`, in days; 0 before.
     retention: AtomicU32,
@@ -555,6 +570,7 @@ impl<I: Instance> Engine<I> {
             signing,
             minor: AtomicU32::new(0),
             instance_generation: AtomicU64::new(0),
+            own_devices: Mutex::new(None),
             retention: AtomicU32::new(0),
             retries: Mutex::new(HashMap::new()),
             actors: Mutex::new(HashMap::new()),
@@ -673,6 +689,28 @@ impl<I: Instance> Engine<I> {
     pub(crate) fn retry_creation(&self, conversation: Uuid) {
         self.shared
             .send(conversation, Input::Trigger(Trigger::RetryCreation));
+    }
+
+    /// The user retries a conversation broken by its resyncs: one resync,
+    /// counted, past the bounds this one time (task 10c, decision 4).
+    pub(crate) fn retry_conversation(&self, conversation: Uuid) {
+        self.shared
+            .send(conversation, Input::Trigger(Trigger::RetryResync));
+    }
+
+    /// The user asks for the recreation of a conversation whose retry
+    /// failed (task 10c, decision 4).
+    pub(crate) fn recreate_conversation(&self, conversation: Uuid) {
+        self.shared
+            .send(conversation, Input::Trigger(Trigger::RecreateRequested));
+    }
+
+    /// The user lifted the alarm of `conversation`: the user's action is
+    /// task 11's; tests make it.
+    #[cfg(any(test, feature = "test-faults"))]
+    pub(crate) fn lift_alarm(&self, conversation: Uuid) {
+        self.shared
+            .send(conversation, Input::Trigger(Trigger::AlarmLifted));
     }
 
     /// This device reserved `conversation` (`POST /v1/conversations`) with
@@ -1495,8 +1533,10 @@ async fn handle_events<I: Instance>(
                     .retention
                     .store(message_retention_days, Ordering::Release);
                 // The identity keys are compared again with what the
-                // instance serves, once per connection.
+                // instance serves, once per connection; this account's
+                // devices are read again.
                 lock(&shared.keys).0.clear();
+                *lock(&shared.own_devices) = None;
                 shared.welcomes_replay_asked.store(false, Ordering::Release);
                 let pass = Arc::clone(shared);
                 spawn(shared, async move { full_pass(pass).await });
@@ -1536,10 +1576,21 @@ async fn handle_events<I: Instance>(
                 added: true,
                 ..
             } => {
-                // A friend again: a key unavailable may be trusted now.
+                // A friend again: a key unavailable may be trusted now. A
+                // recreation's conditions are checked again (review of the
+                // plan of 10c, minor 6), the list read for a read-only flag
+                // lifted.
                 lock(&shared.keys).0.remove(user_id.as_bytes());
+                *lock(&shared.own_devices) = None;
+                if matches!(event, GatewayEvent::FriendshipChanged { .. }) {
+                    let again = Arc::clone(shared);
+                    spawn(shared, async move {
+                        list(&again).await;
+                    });
+                }
                 for conversation in shared.conversations_of(user_id) {
                     shared.send(conversation, Input::Trigger(Trigger::CircumstancesChanged));
+                    shared.send(conversation, Input::Trigger(Trigger::RecreationDue));
                     if lock(&shared.keys_unavailable).contains(&conversation) {
                         shared.send(conversation, Input::Read);
                         shared.send(conversation, Input::Flush);
@@ -1802,6 +1853,7 @@ async fn handle<I: Instance>(
         Input::External(kind) => external_commit(shared, id, *kind).await,
         Input::Report => report(shared, id).await,
         Input::ReadOld(after) => read_old(shared, id, *after).await,
+        Input::Recreate => recreate(shared, id).await,
     }
 }
 
@@ -2024,10 +2076,8 @@ async fn read_old<I: Instance>(
         return Ok(());
     }
     let trigger = match after {
-        // The rank of this device comes with commit 3 of task 10c; until
-        // then, at once.
         AfterOldRead::Schedule => Trigger::OldRead {
-            not_before_ms: (shared.now)(),
+            not_before_ms: (shared.now)().saturating_add(recreation_wait(shared, id).await?),
         },
         AfterOldRead::Adopt { generation, joined } => Trigger::Adopt { generation, joined },
     };
@@ -2193,10 +2243,7 @@ fn perform<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid, before: &Conversation
                 later(shared, id, Input::Flush, wait);
             }
             Action::ReadOld(after) => shared.send(id, Input::ReadOld(after)),
-            // The recreation is claimed and built from commit 3 of task 10c;
-            // until then the conversation waits in `NeedsRecreation`, as in
-            // task 10b.
-            Action::Recreate => {}
+            Action::Recreate => shared.send(id, Input::Recreate),
             // Written in the transition's transaction.
             Action::DropPendingCommit
             | Action::WriteGap
@@ -2210,6 +2257,24 @@ fn perform<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid, before: &Conversation
             // The outbox sends only in `Joined` without a pending commit:
             // the state is the pause.
             Action::PauseOutbox => {}
+        }
+    }
+    // A recreation's turn later (rule D): checked again when it comes.
+    if step.conversation.state == State::NeedsRecreation
+        && before.recreation != step.conversation.recreation
+        && let Some(at) = step
+            .conversation
+            .recreation
+            .and_then(|recreation| recreation.not_before_ms)
+    {
+        let now_ms = (shared.now)();
+        if at > now_ms {
+            later(
+                shared,
+                id,
+                Input::Trigger(Trigger::RecreationDue),
+                Duration::from_millis(at - now_ms),
+            );
         }
     }
     // A report to send again later (`RATE_LIMITED`): when its time comes.
@@ -2310,63 +2375,23 @@ async fn create<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid) -> Result<(), Fa
     else {
         return Ok(());
     };
-    let mut claimed = Vec::new();
-    for user in &members.0 {
-        match shared
-            .instance
-            .claim_key_packages(Uuid::from_bytes(*user), roster.clone())
-            .await
-        {
-            Ok(packages) => claimed.extend(packages),
-            // The limits per pair (3 an hour, 10 a day): tried again when
-            // the instance says, never before.
-            Err(ClientError::Api {
-                code: rest::ErrorCode::RateLimited,
-                retry_after_ms,
-            }) => {
-                let wait = Duration::from_millis(retry_after_ms.unwrap_or(60_000)).max(RETRY);
-                let after = (shared.now)()
-                    .saturating_add(u64::try_from(wait.as_millis()).unwrap_or(u64::MAX));
-                lock(&shared.claims_after).insert(id, after);
-                later(shared, id, Input::Create, wait);
-                return Ok(());
-            }
-            // A package whose identity does not verify under the key this
-            // device trusts (review of 10b, important 1): an alarm, and no
-            // more claim for this conversation.
-            Err(ClientError::UntrustedKeyMaterial) => {
-                return apply(
-                    shared,
-                    id,
-                    Trigger::Alarm {
-                        cause: AlarmCause::Leaf,
-                        device: None,
-                        user: Some(Uuid::from_bytes(*user)),
-                    },
-                )
-                .await;
-            }
-            // Not reached, or failed on its side: tried again.
-            Err(
-                error @ (ClientError::Unreachable(_)
-                | ClientError::ServerError
-                | ClientError::Api {
-                    code: rest::ErrorCode::Internal,
-                    ..
+    let claimed = match claim_all(shared, id, &members.0, &roster, &|| Input::Flush).await? {
+        Claimed::Packages(claimed) => claimed,
+        // Between users who are not friends (review of the plan of 10c,
+        // I4): read-only, the creation left, never claimed again in a loop.
+        Claimed::NotFriends => {
+            return apply(
+                shared,
+                id,
+                Trigger::CommitAnswered(state::Answer::Refused {
+                    code: state::Refusal::NotFriends,
+                    retry_after_ms: 0,
                 }),
-            ) => {
-                tracing::warn!(%error, "cannot claim the KeyPackages of a creation");
-                shared.retry(id, Retry::Commit, Input::Flush);
-                return Ok(());
-            }
-            // Any other refusal (FORBIDDEN, between users who are not
-            // friends): its handling is task 10c's (review of its plan, I4).
-            Err(error) => {
-                tracing::warn!(%error, "cannot claim the KeyPackages of a creation");
-                return Ok(());
-            }
+            )
+            .await;
         }
-    }
+        Claimed::Handled => return Ok(()),
+    };
     let Some(sender) = shared.external_sender(id, Input::Flush).await else {
         return Ok(());
     };
@@ -2419,6 +2444,342 @@ async fn create<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid) -> Result<(), Fa
         })
         .await?;
     if made {
+        Box::pin(flush(shared, id)).await?;
+    }
+    Ok(())
+}
+
+/// What claiming the KeyPackages of a first commit came to.
+enum Claimed {
+    Packages(Vec<ClaimedKeyPackage>),
+    /// Refused `FORBIDDEN`: the users are not friends (review of the plan
+    /// of 10c, I4).
+    NotFriends,
+    /// Taken care of: tried again later (the limits, a transient failure),
+    /// or an alarm.
+    Handled,
+}
+
+/// Claims a KeyPackage of each active device of `users` (this device
+/// excepted), checked against `roster`; `again` is tried later when the
+/// instance says (its limits) or later and later (a transient failure).
+async fn claim_all<I: Instance>(
+    shared: &Arc<Shared<I>>,
+    id: Uuid,
+    users: &[[u8; ID_LEN]],
+    roster: &Keys,
+    again: &(dyn Fn() -> Input + Sync),
+) -> Result<Claimed, Failure> {
+    let mut claimed = Vec::new();
+    for user in users {
+        match shared
+            .instance
+            .claim_key_packages(Uuid::from_bytes(*user), roster.clone())
+            .await
+        {
+            Ok(packages) => claimed.extend(packages),
+            // The limits per pair (3 an hour, 10 a day): tried again when
+            // the instance says, never before.
+            Err(ClientError::Api {
+                code: rest::ErrorCode::RateLimited,
+                retry_after_ms,
+            }) => {
+                let wait = Duration::from_millis(retry_after_ms.unwrap_or(60_000)).max(RETRY);
+                let after = (shared.now)()
+                    .saturating_add(u64::try_from(wait.as_millis()).unwrap_or(u64::MAX));
+                lock(&shared.claims_after).insert(id, after);
+                later(shared, id, again(), wait);
+                return Ok(Claimed::Handled);
+            }
+            Err(ClientError::Api {
+                code: rest::ErrorCode::Forbidden,
+                ..
+            }) => return Ok(Claimed::NotFriends),
+            // A package whose identity does not verify under the key this
+            // device trusts (review of 10b, important 1): an alarm, and no
+            // more claim for this conversation.
+            Err(ClientError::UntrustedKeyMaterial) => {
+                apply(
+                    shared,
+                    id,
+                    Trigger::Alarm {
+                        cause: AlarmCause::Leaf,
+                        device: None,
+                        user: Some(Uuid::from_bytes(*user)),
+                    },
+                )
+                .await?;
+                return Ok(Claimed::Handled);
+            }
+            // Not reached, failed on its side, or any other refusal: tried
+            // again later and later while connected.
+            Err(error) => {
+                tracing::warn!(%error, "cannot claim the KeyPackages of a first commit");
+                shared.retry(id, Retry::Commit, again());
+                return Ok(Claimed::Handled);
+            }
+        }
+    }
+    Ok(Claimed::Packages(claimed))
+}
+
+/// The wait of this device before it claims for a recreation (task 10c,
+/// rule D): its rank, by SHA-256 of the conversation and the device, among
+/// the devices it knows of the conversation (the leaves of its old group,
+/// and itself), times 20 to 30 seconds; rank 0 at once. Without a local
+/// group, it ranks after its own user's place among the participants and
+/// its own place among its account's active devices; at rank 1 at least
+/// if the group exists elsewhere (M1). The user's request goes at once.
+async fn recreation_wait<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid) -> Result<u64, Failure> {
+    let current = conversation(shared, id, (shared.now)()).await?;
+    if current
+        .recreation
+        .is_some_and(|recreation| recreation.cause == kept::RecreationCause::UserRequest)
+    {
+        return Ok(0);
+    }
+    let held = current.clone();
+    let leaves: Vec<[u8; ID_LEN]> = shared
+        .store
+        .transaction(move |transaction| {
+            let provider = Provider::new(SqlStorage::new(transaction));
+            Ok::<_, Failure>(
+                load_group(&provider, &held)?
+                    .map(|group| {
+                        group
+                            .devices()
+                            .into_iter()
+                            .map(|leaf| leaf.device_id)
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            )
+        })
+        .await?;
+    let place = |of: &[u8; ID_LEN], among: &[[u8; ID_LEN]]| -> u64 {
+        let key = |device: &[u8; ID_LEN]| {
+            tavern_crypto::token::hash(&[id.as_bytes().as_slice(), device.as_slice()].concat())
+        };
+        let mine = key(of);
+        u64::try_from(among.iter().filter(|other| key(other) < mine).count()).unwrap_or(u64::MAX)
+    };
+    let device = *shared.device.as_bytes();
+    let rank = if leaves.is_empty() {
+        let members = lock(&shared.members).get(&id).cloned().unwrap_or_default();
+        let me = *shared.instance.user().as_bytes();
+        let mut own = own_active_devices(shared).await.unwrap_or_default();
+        if !own.contains(&device) {
+            own.push(device);
+        }
+        let rank = place(&me, &members.0) + place(&device, &own);
+        let elsewhere = lock(&shared.listed)
+            .get(&id)
+            .is_some_and(|listed| listed.group.is_some());
+        if elsewhere { rank.max(1) } else { rank }
+    } else {
+        let mut known = leaves;
+        if !known.contains(&device) {
+            known.push(device);
+        }
+        place(&device, &known)
+    };
+    let step =
+        RECREATION_RANK_MS + u64::from(Uuid::new_v4().as_u128() as u16) % RECREATION_JITTER_MS;
+    Ok(rank.saturating_mul(step))
+}
+
+/// The active devices of this device's account, this one included, from
+/// `GET /v1/devices` (kept for the connection): seen within the retention,
+/// which the inactivity limit never exceeds (review of the plan of 10c,
+/// minor 3). `None` if they cannot be read now.
+async fn own_active_devices<I: Instance>(shared: &Arc<Shared<I>>) -> Option<Vec<[u8; ID_LEN]>> {
+    let cached = lock(&shared.own_devices).clone();
+    let devices = match cached {
+        Some(devices) => devices,
+        None => match shared.instance.own_devices().await {
+            Ok(devices) => {
+                *lock(&shared.own_devices) = Some(devices.clone());
+                devices
+            }
+            Err(error) => {
+                tracing::warn!(%error, "cannot read this account's devices");
+                return None;
+            }
+        },
+    };
+    let retention_ms = u64::from(shared.retention.load(Ordering::Acquire)) * state::DAY_MS;
+    let now_ms = (shared.now)();
+    Some(
+        devices
+            .into_iter()
+            .filter(|device| {
+                device.current
+                    || now_ms.saturating_sub(
+                        device
+                            .last_seen_at_ms
+                            .unwrap_or(device.created_at_ms)
+                            .max(device.created_at_ms),
+                    ) <= retention_ms
+            })
+            .map(|device| *device.device_id.as_bytes())
+            .collect(),
+    )
+}
+
+/// Claims KeyPackages and builds this device's recreation of the group
+/// (task 10c): its turn come (rule D), the old sequence read, writable;
+/// just before claiming, no Welcome of the target waiting and the list
+/// showing no generation as late (else the list decides); a claim for its
+/// own user only with another active device of it. The commit kept and
+/// the old group deleted in one transaction (review of the plan of 10c,
+/// I3), then sent.
+async fn recreate<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid) -> Result<(), Failure> {
+    let now_ms = (shared.now)();
+    let current = conversation(shared, id, now_ms).await?;
+    let Some(recreation) = current.recreation else {
+        return Ok(());
+    };
+    if current.state != State::NeedsRecreation
+        || !recreation.old_read
+        || current.read_only
+        || current.creation_failed()
+        || recreation.not_before_ms.is_none_or(|at| now_ms < at)
+        || shared.minor() < 9
+        || !shared.instance.is_connected()
+        || lock(&shared.claims_after)
+            .get(&id)
+            .is_some_and(|after| now_ms < *after)
+    {
+        return Ok(());
+    }
+    // Rule D: another device may have been first.
+    if shared
+        .store
+        .transaction(move |transaction| welcome_waits(transaction, id))
+        .await?
+    {
+        shared.send(id, Input::JoinByWelcome);
+        return Ok(());
+    }
+    let listed = match shared.instance.conversations().await {
+        Ok(listed) => listed,
+        Err(error) => {
+            tracing::warn!(%error, "cannot read the list before a recreation");
+            shared.retry(id, Retry::Commit, Input::Recreate);
+            return Ok(());
+        }
+    };
+    let Some(row) = listed.iter().find(|row| row.conversation_id == id) else {
+        return Ok(());
+    };
+    // A recreation the user asks for is not one the list shows.
+    let listed_asks =
+        row.needs_recreation || recreation.cause == kept::RecreationCause::UserRequest;
+    if !listed_asks
+        || row
+            .generation
+            .is_some_and(|generation| u64::from(generation) >= recreation.target)
+    {
+        let again = Arc::clone(shared);
+        spawn(shared, async move {
+            list(&again).await;
+        });
+        return Ok(());
+    }
+    let members = lock(&shared.members).get(&id).cloned().unwrap_or_default();
+    if members.0.is_empty() {
+        return Ok(());
+    }
+    let Some(roster) = shared
+        .keys_or_retry(id, &members, Retry::Commit, Input::Recreate)
+        .await
+    else {
+        return Ok(());
+    };
+    let Some(own) = own_active_devices(shared).await else {
+        shared.retry(id, Retry::Commit, Input::Recreate);
+        return Ok(());
+    };
+    let me = *shared.instance.user().as_bytes();
+    let device = *shared.device.as_bytes();
+    let others_of_mine = own.iter().any(|other| *other != device);
+    let users: Vec<[u8; ID_LEN]> = members
+        .0
+        .iter()
+        .filter(|user| **user != me || others_of_mine)
+        .copied()
+        .collect();
+    let claimed = match claim_all(shared, id, &users, &roster, &|| Input::Recreate).await? {
+        Claimed::Packages(claimed) => claimed,
+        Claimed::NotFriends => return apply(shared, id, Trigger::ClaimRefused).await,
+        Claimed::Handled => return Ok(()),
+    };
+    let Some(sender) = shared.external_sender(id, Input::Recreate).await else {
+        return Ok(());
+    };
+    let (again, known) = (Arc::clone(shared), shared.known());
+    let transitioned = shared
+        .store
+        .transaction(move |transaction| {
+            let Some(current) = kept::conversation(transaction, id)? else {
+                return Ok(None);
+            };
+            if current.state != State::NeedsRecreation
+                || current.recreation.map(|r| r.target) != Some(recreation.target)
+                || kept::pending_commit(transaction, id)?.is_some()
+            {
+                return Ok(None);
+            }
+            let mut target = current.clone();
+            target.generation = recreation.target;
+            let made = signed(
+                &again.signing,
+                transaction,
+                |provider, signer, credential| {
+                    // The old group, read to its end, can no longer be used
+                    // (review of the plan of 10c, I3).
+                    if let Some(old) = Group::load(provider, identity(&current))? {
+                        old.delete(provider)?;
+                    }
+                    Group::create(
+                        provider,
+                        signer,
+                        credential,
+                        &expected(&target, &members),
+                        &sender,
+                        &claimed,
+                        &roster,
+                    )
+                },
+            );
+            let commit = match made {
+                Ok((_, commit)) => commit,
+                Err(error) => {
+                    local(error)?;
+                    tracing::warn!("a recreation could not be built");
+                    return Ok(None);
+                }
+            };
+            keep(
+                transaction,
+                id,
+                CommitKind::Creation,
+                &target,
+                0,
+                commit,
+                now_ms,
+            )?;
+            Ok::<_, Failure>(Some(transition(
+                transaction,
+                id,
+                Trigger::RecreationKept,
+                known,
+                now_ms,
+            )?))
+        })
+        .await?;
+    if let Some((before, step)) = transitioned {
+        perform(shared, id, &before, step);
         Box::pin(flush(shared, id)).await?;
     }
     Ok(())
@@ -3580,3 +3941,7 @@ mod send_tests;
 #[cfg(test)]
 #[path = "join_tests.rs"]
 mod join_tests;
+
+#[cfg(test)]
+#[path = "recreate_tests.rs"]
+mod recreate_tests;

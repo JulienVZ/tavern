@@ -616,6 +616,14 @@ pub(crate) struct FakeInstance {
     /// and how many reads failed.
     pub(crate) keys_fail_until: Mutex<Option<tokio::time::Instant>>,
     pub(crate) keys_failed: AtomicUsize,
+    /// Alice's user, and her account's devices.
+    pub(crate) user: Mutex<Uuid>,
+    pub(crate) own_devices: Mutex<Vec<rest::DeviceInfo>>,
+    /// Whose KeyPackages were claimed, and when.
+    pub(crate) claimed_for: Mutex<Vec<(tokio::time::Instant, Uuid)>>,
+    /// From this time on, the list read is this one instead of
+    /// `conversations`.
+    pub(crate) list_from: Mutex<Option<(tokio::time::Instant, Vec<rest::Conversation>)>>,
 }
 
 impl FakeInstance {
@@ -626,6 +634,7 @@ impl FakeInstance {
         *instance.sequence.lock().unwrap() = dm.sequence.clone();
         *instance.device.lock().unwrap() = Some(dm.alice.device_id);
         *instance.external_sender.lock().unwrap() = dm.external_sender;
+        *instance.user.lock().unwrap() = dm.alice.user_id;
         instance
     }
 
@@ -836,6 +845,11 @@ impl Instance for FakeInstance {
     async fn conversations(&self) -> Result<Vec<rest::Conversation>, ClientError> {
         let sent = self.requests.lock().unwrap().len();
         self.lists.lock().unwrap().push(sent);
+        if let Some((from, list)) = self.list_from.lock().unwrap().clone()
+            && tokio::time::Instant::now() >= from
+        {
+            return Ok(list);
+        }
         Ok(self.conversations.lock().unwrap().clone())
     }
 
@@ -844,6 +858,10 @@ impl Instance for FakeInstance {
         user: Uuid,
         _roster: Keys,
     ) -> Result<Vec<ClaimedKeyPackage>, ClientError> {
+        self.claimed_for
+            .lock()
+            .unwrap()
+            .push((tokio::time::Instant::now(), user));
         if let Some(error) = self.claim_errors.lock().unwrap().pop_front() {
             return Err(error);
         }
@@ -856,6 +874,14 @@ impl Instance for FakeInstance {
 
     fn upkeep_key_packages(&self) {
         self.upkeeps.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn user(&self) -> Uuid {
+        *self.user.lock().unwrap()
+    }
+
+    async fn own_devices(&self) -> Result<Vec<rest::DeviceInfo>, ClientError> {
+        Ok(self.own_devices.lock().unwrap().clone())
     }
 
     async fn external_sender(&self) -> Result<[u8; 32], ClientError> {
