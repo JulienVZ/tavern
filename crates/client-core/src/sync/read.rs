@@ -12,7 +12,8 @@
 //! in neutral mode: only the cursor moves; what would stop a batch (a gap,
 //! a commit it cannot process, a removal) is passed over, a message it
 //! cannot read written as such; an alarm still stops it. A message of a
-//! later generation of the conversation ends it.
+//! later generation of the conversation, of any kind, ends it, before any
+//! gap is written.
 
 use tavern_crypto::mls::{ExpectedGroup, Group, Incoming, Provider, Roster, message_group};
 use tavern_protocol::gateway::v1 as proto;
@@ -125,11 +126,12 @@ pub(crate) fn read_batch<R: Roster>(
         if limit.is_some_and(|limit| read.cursor >= limit) {
             break;
         }
-        // A commit of a later generation of this conversation: its
-        // recreation, never a commit this device fails to process (task
-        // 10c, rule G); the end of the old sequence.
-        if kind == proto::MessageKind::Commit
-            && let Ok(of) = message_group(&message.mls_message)
+        // A message of a later generation of this conversation, of any
+        // kind, before any gap: its recreation, or what follows it (a device
+        // the recreation added is served from after its number, review of
+        // 361a116..463d1e0, K1); never a message this device fails to
+        // process, nor a gap; the end of the old sequence.
+        if let Ok(of) = message_group(&message.mls_message)
             && of.conversation_id == *id.as_bytes()
             && u64::from(of.generation) > u64::from(reader.expected.identity.generation)
         {

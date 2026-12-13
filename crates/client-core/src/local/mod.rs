@@ -602,6 +602,17 @@ pub(crate) fn store_text(
     transaction: &rusqlite::Transaction<'_>,
     text: &StoredText<'_>,
 ) -> Result<(), LocalStoreError> {
+    // An unreadable row at its number gives way to the text, as it does to
+    // an outbox entry (review of 361a116..463d1e0, K1).
+    transaction
+        .execute(
+            "DELETE FROM messages WHERE conversation_id = ?1 AND seq = ?2 AND kind = 2",
+            (
+                text.conversation.as_bytes().as_slice(),
+                i64::try_from(text.seq).unwrap_or(i64::MAX),
+            ),
+        )
+        .map_err(|error| database(&error))?;
     transaction
         .execute(
             "INSERT INTO messages (conversation_id, seq, sender_device_id, sent_at_ms, body) \

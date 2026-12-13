@@ -339,3 +339,132 @@ fn the_designated_user_differs_from_one_conversation_to_another() {
     }
     assert_eq!(first.len(), 2, "rank 0 on both sides");
 }
+
+/// Review of 361a116..463d1e0, minor 3: a claim that fails for one user
+/// keeps what it got for the others; tried again, a user served is never
+/// claimed again (its packages are single-use, its pair limited to 3 an
+/// hour). Each user's first claim fails here, whatever their order: each
+/// is claimed twice, never three times.
+#[tokio::test(start_paused = true)]
+async fn a_user_served_is_not_claimed_again_at_the_next_try() {
+    let dm = Dm::new().await;
+    joined(&dm).await;
+    let instance = FakeInstance::of(&dm);
+    instance.takes_commits.store(true, Ordering::Release);
+    *instance.conversations.lock().unwrap() = vec![dead(&dm).await];
+    let device = |device_id, current| rest::DeviceInfo {
+        device_id,
+        platform: rest::Platform::Linux,
+        certificate: rest::B64(Vec::new()),
+        name_encrypted: None,
+        created_at_ms: NOW_MS,
+        last_seen_at_ms: Some(NOW_MS),
+        current,
+    };
+    // Another active device of Alice's: her own user is claimed too.
+    *instance.own_devices.lock().unwrap() = vec![
+        device(dm.alice.device_id, true),
+        device(Uuid::from_u128(0xa2), false),
+    ];
+    let failure = || ClientError::Api {
+        code: rest::ErrorCode::Internal,
+        retry_after_ms: None,
+    };
+    for user in [dm.alice.user_id, dm.bob.user_id] {
+        instance
+            .claim_errors_for
+            .lock()
+            .unwrap()
+            .insert(user, [failure()].into());
+    }
+    let package = dm.bob.claimed(&dm.keys).await;
+    instance
+        .claims
+        .lock()
+        .unwrap()
+        .insert(dm.bob.user_id, vec![vec![package]]);
+    let running = start(&dm, &instance);
+    *instance.gateway.lock().unwrap() = Some(running.gateway.clone());
+    running.gateway.send(connected(9)).await.unwrap();
+    until("recreated", || async {
+        kept_conversation(&dm)
+            .await
+            .is_some_and(|kept| kept.state == State::Joined && kept.generation == 1)
+    })
+    .await;
+    let claims = instance.claimed_for.lock().unwrap().clone();
+    for user in [dm.alice.user_id, dm.bob.user_id] {
+        assert_eq!(
+            claims.iter().filter(|(_, of)| *of == user).count(),
+            2,
+            "{claims:?}"
+        );
+    }
+    stop(running.engine).await;
+}
+
+/// Minor 2: without a local group, the account's devices that cannot be
+/// read are read again once before the rank is set.
+#[tokio::test(start_paused = true)]
+async fn the_account_s_devices_are_read_again_before_the_rank() {
+    let dm = Dm::new().await;
+    joined(&dm).await;
+    // Its local group lost.
+    dm.alice
+        .mls(|provider, _, _| {
+            Group::load(provider, super::testing::identity())?
+                .unwrap()
+                .delete(provider)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let instance = FakeInstance::of(&dm);
+    *instance.conversations.lock().unwrap() = vec![dead(&dm).await];
+    instance.own_devices_failing.store(1, Ordering::Release);
+    let running = start(&dm, &instance);
+    *instance.gateway.lock().unwrap() = Some(running.gateway.clone());
+    running.gateway.send(connected(9)).await.unwrap();
+    until("its turn set", || async {
+        kept_conversation(&dm).await.is_some_and(|kept| {
+            kept.recreation
+                .is_some_and(|recreation| recreation.not_before_ms.is_some())
+        })
+    })
+    .await;
+    assert_eq!(instance.own_devices_reads.load(Ordering::Acquire), 2);
+    stop(running.engine).await;
+}
+
+/// Minor 2: without a local group, a device whose account's devices are
+/// unknown is at rank 1 at least: never rank 0 for every device.
+#[test]
+fn a_device_whose_account_is_unknown_is_never_at_rank_0() {
+    let (alice, bob) = (
+        *uuid::Uuid::from_u128(0xa11ce).as_bytes(),
+        *uuid::Uuid::from_u128(0xb0b).as_bytes(),
+    );
+    let (alice_device, bob_device) = (
+        *uuid::Uuid::from_u128(0xa1).as_bytes(),
+        *uuid::Uuid::from_u128(0xb1).as_bytes(),
+    );
+    for n in 0..20u128 {
+        let conversation = uuid::Uuid::from_u128(0x0000_0000_0000_7000_8000_0000_0000_c000 + n);
+        for (user, device) in [(alice, alice_device), (bob, bob_device)] {
+            assert!(
+                rank_without_group(conversation, (user, device), &[alice, bob], None, false) >= 1
+            );
+        }
+        // Known, one of them goes first.
+        let known = [(alice, alice_device), (bob, bob_device)].map(|(user, device)| {
+            rank_without_group(
+                conversation,
+                (user, device),
+                &[alice, bob],
+                Some(vec![device]),
+                false,
+            )
+        });
+        assert!(known.contains(&0), "{known:?}");
+    }
+}

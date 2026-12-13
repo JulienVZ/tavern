@@ -1440,3 +1440,31 @@ async fn a_welcome_waits_for_an_instance_up_to_date() {
     until("joined", || async { welcome_kept(&dm).await }).await;
     stop(running.engine).await;
 }
+
+/// Review of 361a116..463d1e0, minor 1: a try of a commit while another
+/// waits is never dropped. The wait hands over `Flush`, which does both;
+/// the same input stays itself, and a reading keeps its own.
+#[tokio::test(start_paused = true)]
+async fn a_try_while_another_waits_hands_over_flush() {
+    let dm = Dm::new().await;
+    let instance = FakeInstance::of(&dm);
+    let running = start(&dm, &instance);
+    let shared = &running.engine.shared;
+    let waiting = |kind| {
+        lock(&shared.waits)
+            .get(&(CONVERSATION, kind))
+            .map(Input::name)
+    };
+    shared.retry(CONVERSATION, Retry::Commit, Input::Build);
+    shared.retry(CONVERSATION, Retry::Commit, Input::Build);
+    assert_eq!(waiting(Retry::Commit), Some("build"));
+    shared.retry(CONVERSATION, Retry::Commit, Input::JoinByWelcome);
+    assert_eq!(waiting(Retry::Commit), Some("flush"));
+    shared.retry(CONVERSATION, Retry::ReadOld, Input::Read);
+    shared.retry(CONVERSATION, Retry::ReadOld, Input::Flush);
+    assert_eq!(waiting(Retry::ReadOld), Some("read"));
+    // Each wait hands its input over once.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(waiting(Retry::Commit), None);
+    stop(running.engine).await;
+}

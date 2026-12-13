@@ -415,6 +415,33 @@ async fn unreadable_messages_and_gaps_are_rows_of_the_conversation() {
     assert_eq!(rows, [(3, 2, None, 0), (4, 3, Some(9), 0)]);
 }
 
+/// Review of 361a116..463d1e0, K1: an unreadable row gives way to the
+/// text read at its number, never an error that would stall the reading;
+/// a text already there is not replaced.
+#[tokio::test]
+async fn an_unreadable_row_gives_way_to_the_text() {
+    let (_dir, store) = store();
+    let id = conversation_id(1);
+    let text = move |seq, body: &'static [u8]| super::StoredText {
+        conversation: id,
+        seq,
+        sender_device: Some(Uuid::from_u128(7)),
+        sent_at_ms: NOW_MS,
+        body,
+    };
+    let rows = with(&store, move |tx| {
+        store_unreadable(tx, id, 3, Some(Uuid::from_u128(7)), NOW_MS)?;
+        super::store_text(tx, &text(3, b"read"))?;
+        messages(tx, id, None, 10)
+    })
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].kind, MessageKind::Text(b"read".to_vec()));
+    let again = with(&store, move |tx| super::store_text(tx, &text(3, b"other"))).await;
+    assert!(again.is_err(), "a text is never replaced");
+}
+
 /// The inbox: a Welcome is kept once whatever the replays; settled, its
 /// bytes leave the file and its row stays until acknowledged, so that a
 /// replay is still recognised; acknowledged first, it goes once settled.

@@ -474,6 +474,9 @@ enum Retry {
     ReadOld,
 }
 
+/// The KeyPackages claimed for a conversation, by user.
+type ClaimedByUser = HashMap<[u8; ID_LEN], Vec<ClaimedKeyPackage>>;
+
 /// What every task of the engine shares.
 struct Shared<I: Instance> {
     store: LocalStore,
@@ -492,9 +495,11 @@ struct Shared<I: Instance> {
     /// `Connected`, in days; 0 before.
     retention: AtomicU32,
     /// Tries in a row without an answer, or with a transient refusal, by
-    /// conversation and kind (the next waits longer, 1 to 60 s), and
-    /// whether one waits now.
-    retries: Mutex<HashMap<(Uuid, Retry), (u32, bool)>>,
+    /// conversation and kind (the next waits longer, 1 to 60 s).
+    retries: Mutex<HashMap<(Uuid, Retry), u32>>,
+    /// The input each wait hands over when it ends, by conversation and
+    /// kind: one wait at a time.
+    waits: Mutex<HashMap<(Uuid, Retry), Input>>,
     /// The actor of each conversation.
     actors: Mutex<HashMap<Uuid, mpsc::UnboundedSender<Input>>>,
     /// The members of each conversation, from the last list.
@@ -507,6 +512,10 @@ struct Shared<I: Instance> {
     /// For a conversation whose claim of KeyPackages the limits per pair
     /// refused: no claim before this time (ms), whatever asks for one.
     claims_after: Mutex<HashMap<Uuid, u64>>,
+    /// The KeyPackages a claim got before another user's failed, by
+    /// conversation and user: a user served is never claimed again at the
+    /// next try (review of 361a116..463d1e0, minor 3).
+    claimed: Mutex<HashMap<Uuid, ClaimedByUser>>,
     /// The identity keys read so far, by user.
     keys: Mutex<Keys>,
     /// The number of the last barrier sent.
@@ -573,10 +582,12 @@ impl<I: Instance> Engine<I> {
             own_devices: Mutex::new(None),
             retention: AtomicU32::new(0),
             retries: Mutex::new(HashMap::new()),
+            waits: Mutex::new(HashMap::new()),
             actors: Mutex::new(HashMap::new()),
             members: Mutex::new(HashMap::new()),
             listed: Mutex::new(HashMap::new()),
             claims_after: Mutex::new(HashMap::new()),
+            claimed: Mutex::new(HashMap::new()),
             reserved_early: Mutex::new(HashSet::new()),
             keys: Mutex::new(Keys::default()),
             barriers: AtomicU64::new(0),
@@ -1287,24 +1298,27 @@ impl<I: Instance> Shared<I> {
             return;
         }
         // One try waits at a time for each kind: another failure meanwhile
-        // only makes the next wait longer.
+        // makes the next wait longer, and its input joins the waiting one.
+        let key = (conversation, kind);
         let wait = {
             let mut retries = lock(&self.retries);
-            let (count, waiting) = retries.entry((conversation, kind)).or_insert((0, false));
+            let count = retries.entry(key).or_insert(0);
             *count = count.saturating_add(1);
-            if *waiting {
+            let mut waits = lock(&self.waits);
+            if let Some(waiting) = waits.get_mut(&key) {
+                join_waits(kind, waiting, input);
                 return;
             }
-            *waiting = true;
+            waits.insert(key, input);
             backoff(*count)
         };
         let again = Arc::clone(self);
         spawn(self, async move {
             tokio::time::sleep(wait).await;
-            if let Some((_, waiting)) = lock(&again.retries).get_mut(&(conversation, kind)) {
-                *waiting = false;
+            let input = lock(&again.waits).remove(&key);
+            if let Some(input) = input {
+                again.send(conversation, input);
             }
-            again.send(conversation, input);
         });
     }
 
@@ -1582,6 +1596,11 @@ async fn handle_events<I: Instance>(
                 // lifted.
                 lock(&shared.keys).0.remove(user_id.as_bytes());
                 *lock(&shared.own_devices) = None;
+                // Its devices may have changed: its packages kept are
+                // claimed again.
+                for kept in lock(&shared.claimed).values_mut() {
+                    kept.remove(user_id.as_bytes());
+                }
                 if matches!(event, GatewayEvent::FriendshipChanged { .. }) {
                     let again = Arc::clone(shared);
                     spawn(shared, async move {
@@ -1857,6 +1876,18 @@ async fn handle<I: Instance>(
     }
 }
 
+/// A try of `kind` while one waits already (review of 361a116..463d1e0,
+/// minor 1): never dropped. A commit's or the outbox's wait hands over
+/// `Flush` instead, which does whatever waits (a Welcome, the pending
+/// commit, a first commit, a member's or an external commit, a
+/// recreation, the outbox), unless both are the same; a reading's keeps
+/// its own (`Flush` reads nothing).
+fn join_waits(kind: Retry, waiting: &mut Input, new: Input) {
+    if matches!(kind, Retry::Commit | Retry::Send) && waiting.name() != new.name() {
+        *waiting = Input::Flush;
+    }
+}
+
 /// Whether a commit of `id` waits.
 async fn has_pending<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid) -> Result<bool, Failure> {
     Ok(shared
@@ -2084,10 +2115,11 @@ async fn read_old<I: Instance>(
     apply(shared, id, trigger).await
 }
 
-/// Reads the old group's sequence to its end in neutral mode: a refusal,
-/// or a sequence empty or deleted, counts as its end; not sent or
-/// unanswered, or keys that cannot be read now, `again` is tried later and
-/// later; a key unavailable waits for the next pass.
+/// Reads the old group's sequence to its end in neutral mode: an empty
+/// batch, or `NOT_A_MEMBER` (the sequence is gone), counts as its end; any
+/// other refusal, not sent or unanswered, or keys that cannot be read now,
+/// `again` is tried later and later; a key unavailable waits for the next
+/// pass.
 async fn read_to_end<I: Instance>(
     shared: &Arc<Shared<I>>,
     id: Uuid,
@@ -2105,7 +2137,13 @@ async fn read_to_end<I: Instance>(
                 shared.answered(id, Retry::ReadOld);
                 batch
             }
-            Err(RequestError::Refused { .. }) => {
+            // The sequence is gone: its end. Any other refusal (its limits,
+            // a failure on its side) is tried again, never taken for the end
+            // (review of 361a116..463d1e0, I1).
+            Err(RequestError::Refused {
+                code: proto::ErrorCode::NotAMember,
+                ..
+            }) => {
                 shared.answered(id, Retry::ReadOld);
                 break;
             }
@@ -2462,7 +2500,8 @@ enum Claimed {
 
 /// Claims a KeyPackage of each active device of `users` (this device
 /// excepted), checked against `roster`; `again` is tried later when the
-/// instance says (its limits) or later and later (a transient failure).
+/// instance says (its limits) or later and later (a transient failure),
+/// with what was claimed so far kept for it (minor 3).
 async fn claim_all<I: Instance>(
     shared: &Arc<Shared<I>>,
     id: Uuid,
@@ -2470,14 +2509,20 @@ async fn claim_all<I: Instance>(
     roster: &Keys,
     again: &(dyn Fn() -> Input + Sync),
 ) -> Result<Claimed, Failure> {
-    let mut claimed = Vec::new();
+    let mut kept = lock(&shared.claimed).remove(&id).unwrap_or_default();
+    kept.retain(|user, _| users.contains(user));
     for user in users {
+        if kept.contains_key(user) {
+            continue;
+        }
         match shared
             .instance
             .claim_key_packages(Uuid::from_bytes(*user), roster.clone())
             .await
         {
-            Ok(packages) => claimed.extend(packages),
+            Ok(packages) => {
+                kept.insert(*user, packages);
+            }
             // The limits per pair (3 an hour, 10 a day): tried again when
             // the instance says, never before.
             Err(ClientError::Api {
@@ -2488,6 +2533,7 @@ async fn claim_all<I: Instance>(
                 let after = (shared.now)()
                     .saturating_add(u64::try_from(wait.as_millis()).unwrap_or(u64::MAX));
                 lock(&shared.claims_after).insert(id, after);
+                lock(&shared.claimed).insert(id, kept);
                 later(shared, id, again(), wait);
                 return Ok(Claimed::Handled);
             }
@@ -2515,12 +2561,19 @@ async fn claim_all<I: Instance>(
             // again later and later while connected.
             Err(error) => {
                 tracing::warn!(%error, "cannot claim the KeyPackages of a first commit");
+                lock(&shared.claimed).insert(id, kept);
                 shared.retry(id, Retry::Commit, again());
                 return Ok(Claimed::Handled);
             }
         }
     }
-    Ok(Claimed::Packages(claimed))
+    Ok(Claimed::Packages(
+        users
+            .iter()
+            .filter_map(|user| kept.remove(user))
+            .flatten()
+            .collect(),
+    ))
 }
 
 /// The wait of this device before it claims for a recreation (task 10c,
@@ -2529,7 +2582,9 @@ async fn claim_all<I: Instance>(
 /// and itself), times 20 to 30 seconds; rank 0 at once. Without a local
 /// group, it ranks after its own user's place among the participants and
 /// its own place among its account's active devices; at rank 1 at least
-/// if the group exists elsewhere (M1). The user's request goes at once.
+/// if the group exists elsewhere (M1), or if its account's devices cannot
+/// be read, once tried again (review of 361a116..463d1e0, minor 2). The
+/// user's request goes at once.
 async fn recreation_wait<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid) -> Result<u64, Failure> {
     let current = conversation(shared, id, (shared.now)()).await?;
     if current
@@ -2556,30 +2611,60 @@ async fn recreation_wait<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid) -> Resu
             )
         })
         .await?;
-    let place = |of: &[u8; ID_LEN], among: &[[u8; ID_LEN]]| place_in(id, of, among);
     let device = *shared.device.as_bytes();
     let rank = if leaves.is_empty() {
         let members = lock(&shared.members).get(&id).cloned().unwrap_or_default();
-        let me = *shared.instance.user().as_bytes();
-        let mut own = own_active_devices(shared).await.unwrap_or_default();
-        if !own.contains(&device) {
-            own.push(device);
-        }
-        let rank = place(&me, &members.0) + place(&device, &own);
+        let own = match own_active_devices(shared).await {
+            Some(own) => Some(own),
+            None => {
+                tokio::time::sleep(RETRY).await;
+                own_active_devices(shared).await
+            }
+        };
         let elsewhere = lock(&shared.listed)
             .get(&id)
             .is_some_and(|listed| listed.group.is_some());
-        if elsewhere { rank.max(1) } else { rank }
+        rank_without_group(
+            id,
+            (*shared.instance.user().as_bytes(), device),
+            &members.0,
+            own,
+            elsewhere,
+        )
     } else {
         let mut known = leaves;
         if !known.contains(&device) {
             known.push(device);
         }
-        place(&device, &known)
+        place_in(id, &device, &known)
     };
     let step =
         RECREATION_RANK_MS + u64::from(Uuid::new_v4().as_u128() as u16) % RECREATION_JITTER_MS;
     Ok(rank.saturating_mul(step))
+}
+
+/// The rank of device `me.1` of user `me.0` without a local group (rule
+/// D): its user's place among the participants, plus its own among its
+/// account's active devices `own`; at 1 at least if the group exists
+/// elsewhere (M1), or if `own` is unknown (never 0 for every device).
+fn rank_without_group(
+    conversation: Uuid,
+    (user, device): ([u8; ID_LEN], [u8; ID_LEN]),
+    participants: &[[u8; ID_LEN]],
+    own: Option<Vec<[u8; ID_LEN]>>,
+    elsewhere: bool,
+) -> u64 {
+    let unknown = own.is_none();
+    let mut own = own.unwrap_or_default();
+    if !own.contains(&device) {
+        own.push(device);
+    }
+    let rank = place_in(conversation, &user, participants) + place_in(conversation, &device, &own);
+    if elsewhere || unknown {
+        rank.max(1)
+    } else {
+        rank
+    }
 }
 
 /// The place of `of` among `among` (a user among the participants, a
@@ -2957,6 +3042,8 @@ async fn flush<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid) -> Result<(), Fai
             };
             Box::pin(external_commit(shared, id, kind)).await
         }
+        // A recreation whose time may have come (it checks).
+        None if current.state == State::NeedsRecreation => Box::pin(recreate(shared, id)).await,
         // A report still to send.
         None if current.state == State::Unjoinable
             && matches!(

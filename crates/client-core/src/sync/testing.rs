@@ -10,7 +10,7 @@
 )]
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tavern_crypto::identity::{AccountRootSecret, DeviceKey, ExternalSenderKey, ID_LEN};
@@ -484,13 +484,24 @@ impl Dm {
 
     /// Bob sends `text`: its place in the sequence.
     pub(crate) async fn bob_sends(&mut self, text: &'static [u8]) -> proto::StoredMessage {
-        let epoch = self.epoch().await;
-        let bytes = self
+        self.bob_sends_in(0, text).await
+    }
+
+    /// Bob sends `text` in his group of `generation`: its place.
+    pub(crate) async fn bob_sends_in(
+        &mut self,
+        generation: u32,
+        text: &'static [u8],
+    ) -> proto::StoredMessage {
+        let of = GroupIdentity {
+            conversation_id: *CONVERSATION.as_bytes(),
+            generation,
+        };
+        let (epoch, bytes) = self
             .bob
             .mls(move |provider, signer, _| {
-                Ok(Group::load(provider, identity())?
-                    .unwrap()
-                    .encrypt(provider, signer, text)?)
+                let mut group = Group::load(provider, of)?.unwrap();
+                Ok((group.epoch(), group.encrypt(provider, signer, text)?))
             })
             .await
             .unwrap();
@@ -564,6 +575,9 @@ pub(crate) struct FakeInstance {
     pub(crate) refuse_fetch: Mutex<Option<proto::ErrorCode>>,
     /// Errors the next `FetchMessages` get, in turn, before the sequence.
     pub(crate) fetch_errors: Mutex<std::collections::VecDeque<RequestError>>,
+    /// The number Alice's device joined at, as the instance keeps it: it
+    /// serves only what follows (`after.max(joined)`).
+    pub(crate) joined_seq: AtomicU64,
     /// How many requests had been sent at each read of the list.
     pub(crate) lists: Mutex<Vec<usize>>,
     /// How many times the engine asked for a replay of the connection.
@@ -612,6 +626,12 @@ pub(crate) struct FakeInstance {
     pub(crate) changed_keys: Mutex<Vec<Uuid>>,
     /// Errors the next claims of KeyPackages get, in turn.
     pub(crate) claim_errors: Mutex<std::collections::VecDeque<ClientError>>,
+    /// Errors the next claims for a user get, in turn, after those above.
+    pub(crate) claim_errors_for: Mutex<HashMap<Uuid, std::collections::VecDeque<ClientError>>>,
+    /// How many reads of the account's devices fail next, and how many
+    /// were made.
+    pub(crate) own_devices_failing: AtomicUsize,
+    pub(crate) own_devices_reads: AtomicUsize,
     /// Until then, reading identity keys fails (the instance answers 500),
     /// and how many reads failed.
     pub(crate) keys_fail_until: Mutex<Option<tokio::time::Instant>>,
@@ -763,7 +783,8 @@ impl Instance for FakeInstance {
                     .iter()
                     .filter(|message| {
                         message.conversation_id == fetch.conversation_id
-                            && message.seq > fetch.after_seq
+                            && message.seq
+                                > fetch.after_seq.max(self.joined_seq.load(Ordering::Acquire))
                     })
                     .cloned()
                     .collect();
@@ -865,6 +886,15 @@ impl Instance for FakeInstance {
         if let Some(error) = self.claim_errors.lock().unwrap().pop_front() {
             return Err(error);
         }
+        if let Some(error) = self
+            .claim_errors_for
+            .lock()
+            .unwrap()
+            .get_mut(&user)
+            .and_then(std::collections::VecDeque::pop_front)
+        {
+            return Err(error);
+        }
         let mut claims = self.claims.lock().unwrap();
         Ok(match claims.get_mut(&user) {
             Some(turns) if !turns.is_empty() => turns.remove(0),
@@ -881,6 +911,19 @@ impl Instance for FakeInstance {
     }
 
     async fn own_devices(&self) -> Result<Vec<rest::DeviceInfo>, ClientError> {
+        self.own_devices_reads.fetch_add(1, Ordering::AcqRel);
+        if self
+            .own_devices_failing
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok()
+        {
+            return Err(ClientError::Api {
+                code: rest::ErrorCode::Internal,
+                retry_after_ms: None,
+            });
+        }
         Ok(self.own_devices.lock().unwrap().clone())
     }
 

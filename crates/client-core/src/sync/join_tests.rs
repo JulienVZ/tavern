@@ -731,10 +731,10 @@ async fn a_later_generation_in_the_list_is_entered_after_the_old_sequence() {
             backup_taken_at_ms: None,
         }
     );
-    assert_eq!(
-        line.seq,
-        kept_conversation(&dm).await.unwrap().cursor.min(line.seq)
-    );
+    // At the number of her external commit, the last one read.
+    let joined_at = instance.acks.lock().unwrap().values().next().unwrap().seq;
+    assert_eq!(line.seq, joined_at);
+    assert_eq!(kept_conversation(&dm).await.unwrap().cursor, joined_at);
     stop(running.engine).await;
 }
 
@@ -835,6 +835,130 @@ async fn a_join_with_a_stale_generation_enters_the_later_one() {
         !rows
             .iter()
             .any(|row| matches!(row.kind, kept::MessageKind::Gap { .. }))
+    );
+    stop(running.engine).await;
+}
+
+/// Review of 361a116..463d1e0, K1: Alice's device, added by Bob's
+/// recreation, is served only what follows its number (as the instance
+/// does), and Bob's first message of the later generation comes first. The
+/// old sequence ends at it: no gap, nothing written at its number; the
+/// Welcome joined, the message read, the conversation never stalled.
+#[tokio::test(start_paused = true)]
+async fn a_message_of_the_later_generation_ends_the_old_sequence() {
+    let mut dm = Dm::new().await;
+    super::engine_tests::joined(&dm).await;
+    let (recreation, welcome, _) = dm.bob_recreates(1).await;
+    let first = dm.bob_sends_in(1, b"first of the new group").await;
+    let instance = FakeInstance::of(&dm);
+    instance.joined_seq.store(recreation.seq, Ordering::Release);
+    *instance.conversations.lock().unwrap() = vec![dm.listed().await];
+    instance
+        .before_heartbeat
+        .lock()
+        .unwrap()
+        .push(welcome_event(CONVERSATION, welcome, recreation.seq));
+    let running = start(&dm, &instance);
+    *instance.gateway.lock().unwrap() = Some(running.gateway.clone());
+    running.gateway.send(connected(9)).await.unwrap();
+    the_first_message_is_read(&dm, &running, &first).await;
+    stop(running.engine).await;
+}
+
+/// K1 by the list: it shows the later generation with Alice's device in
+/// it (`joined: true`), and the Welcome waits. The same outcome.
+#[tokio::test(start_paused = true)]
+async fn a_message_of_the_later_generation_ends_the_old_sequence_by_the_list() {
+    let mut dm = Dm::new().await;
+    super::engine_tests::joined(&dm).await;
+    let (recreation, welcome, _) = dm.bob_recreates(1).await;
+    let first = dm.bob_sends_in(1, b"first of the new group").await;
+    let instance = FakeInstance::of(&dm);
+    instance.joined_seq.store(recreation.seq, Ordering::Release);
+    let mut listed = dm.listed().await;
+    (listed.generation, listed.epoch, listed.joined) = (Some(1), Some(1), true);
+    listed.last_seq = first.seq;
+    *instance.conversations.lock().unwrap() = vec![listed];
+    instance
+        .before_heartbeat
+        .lock()
+        .unwrap()
+        .push(welcome_event(CONVERSATION, welcome, recreation.seq));
+    let running = start(&dm, &instance);
+    *instance.gateway.lock().unwrap() = Some(running.gateway.clone());
+    running.gateway.send(connected(9)).await.unwrap();
+    the_first_message_is_read(&dm, &running, &first).await;
+    stop(running.engine).await;
+}
+
+/// Alice joined the later generation and read `first`, its first message:
+/// no gap, no unreadable row, never stalled.
+async fn the_first_message_is_read(dm: &Dm, running: &Running, first: &proto::StoredMessage) {
+    until("joined and read", || async {
+        kept_conversation(dm).await.is_some_and(|kept| {
+            kept.state == State::Joined && kept.generation == 1 && kept.cursor == first.seq
+        })
+    })
+    .await;
+    let rows = rows_of(dm).await;
+    assert!(
+        rows.iter().any(|row| row.seq == first.seq
+            && row.kind == kept::MessageKind::Text(b"first of the new group".to_vec())),
+        "{rows:?}"
+    );
+    assert!(
+        !rows.iter().any(|row| matches!(
+            row.kind,
+            kept::MessageKind::Gap { .. } | kept::MessageKind::Unreadable
+        )),
+        "{rows:?}"
+    );
+    assert!(!running.engine.stalled(CONVERSATION));
+}
+
+/// Review of 361a116..463d1e0, I1: the first reading of the old sequence
+/// is refused for the instance's limits. Not its end: it is read again,
+/// and Bob's last message of the old group is read before the later
+/// generation is entered.
+#[tokio::test(start_paused = true)]
+async fn a_refused_reading_of_the_old_sequence_is_tried_again() {
+    let mut dm = Dm::new().await;
+    super::engine_tests::joined(&dm).await;
+    let mut broken = kept_conversation(&dm).await.unwrap();
+    broken.state = State::Broken(kept::BrokenCause::ResyncBounds);
+    put(&dm, broken).await;
+    let last = dm.bob_sends(b"last of the old group").await;
+    let (_recreation, _, group_info) = dm.bob_recreates(1).await;
+    let instance = FakeInstance::of(&dm);
+    instance.takes_commits.store(true, Ordering::Release);
+    *instance.group_info.lock().unwrap() = Some(group_info);
+    instance
+        .fetch_errors
+        .lock()
+        .unwrap()
+        .push_back(RequestError::Refused {
+            code: proto::ErrorCode::RateLimited,
+            retry_after_ms: 1_000,
+            current_epoch: 0,
+        });
+    let mut listed = dm.listed().await;
+    (listed.generation, listed.epoch, listed.joined) = (Some(1), Some(1), false);
+    *instance.conversations.lock().unwrap() = vec![listed];
+    let running = start(&dm, &instance);
+    *instance.gateway.lock().unwrap() = Some(running.gateway.clone());
+    running.gateway.send(connected(9)).await.unwrap();
+    until("joined the later generation", || async {
+        kept_conversation(&dm)
+            .await
+            .is_some_and(|kept| kept.state == State::Joined && kept.generation == 1)
+    })
+    .await;
+    assert!(instance.fetch_errors.lock().unwrap().is_empty());
+    let rows = rows_of(&dm).await;
+    assert!(
+        rows.iter().any(|row| row.seq == last.seq
+            && row.kind == kept::MessageKind::Text(b"last of the old group".to_vec())),
+        "{rows:?}"
     );
     stop(running.engine).await;
 }
