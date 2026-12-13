@@ -2556,13 +2556,7 @@ async fn recreation_wait<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid) -> Resu
             )
         })
         .await?;
-    let place = |of: &[u8; ID_LEN], among: &[[u8; ID_LEN]]| -> u64 {
-        let key = |device: &[u8; ID_LEN]| {
-            tavern_crypto::token::hash(&[id.as_bytes().as_slice(), device.as_slice()].concat())
-        };
-        let mine = key(of);
-        u64::try_from(among.iter().filter(|other| key(other) < mine).count()).unwrap_or(u64::MAX)
-    };
+    let place = |of: &[u8; ID_LEN], among: &[[u8; ID_LEN]]| place_in(id, of, among);
     let device = *shared.device.as_bytes();
     let rank = if leaves.is_empty() {
         let members = lock(&shared.members).get(&id).cloned().unwrap_or_default();
@@ -2586,6 +2580,18 @@ async fn recreation_wait<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid) -> Resu
     let step =
         RECREATION_RANK_MS + u64::from(Uuid::new_v4().as_u128() as u16) % RECREATION_JITTER_MS;
     Ok(rank.saturating_mul(step))
+}
+
+/// The place of `of` among `among` (a user among the participants, a
+/// device among devices) by SHA-256(conversation ‖ id): an order of its own
+/// for each conversation, so that the same user or device is not the one
+/// designated in all of them (after a restore, it would make every claim).
+fn place_in(conversation: Uuid, of: &[u8; ID_LEN], among: &[[u8; ID_LEN]]) -> u64 {
+    let key = |id: &[u8; ID_LEN]| {
+        tavern_crypto::token::hash(&[conversation.as_bytes().as_slice(), id.as_slice()].concat())
+    };
+    let mine = key(of);
+    u64::try_from(among.iter().filter(|other| key(other) < mine).count()).unwrap_or(u64::MAX)
 }
 
 /// The active devices of this device's account, this one included, from

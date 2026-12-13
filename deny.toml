@@ -9,6 +9,10 @@ all-features = true
 [advisories]
 version = 2
 yanked = "deny"
+# Every crate's "unmaintained" notice, transitive ones included: the policy
+# the entries below were written for. cargo-deny 0.22 narrowed the default to
+# the workspace's own crates (decision of 2026-12-13).
+unmaintained = "all"
 ignore = [
     # zvariant, zbus_names and zvariant_derive were merged into zbus 6 and are
     # flagged as no longer maintained as separate crates. They reach us on

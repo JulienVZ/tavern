@@ -96,6 +96,7 @@ pnpm client alice-2    # a third one, and so on
 
 ## Updating dependencies
 
+0. Run the version of cargo-deny the CI runs (the one the pinned `cargo-deny-action` installs, 0.22.0 today: `cargo install cargo-deny --locked --version 0.22.0`), and follow it when the action is upgraded: versions differ in their defaults, and a local check must reach the same verdict as the CI.
 1. Try the change first (a branch, or a copy of the manifest) and run `cargo deny check`. Report any advisory, and any licence outside the list in `deny.toml`, before going further: `deny.toml` gets no new exception without the maintainer's agreement.
 2. Update with `cargo update --package <crate>` (or the version in `Cargo.toml`), then run formatting, clippy, the tests, the PostgreSQL tests and the UI checks.
 3. Check the entries of `deny.toml` that name the upgraded crate or its dependents: an ignored advisory or a licence exception may no longer be needed, or may no longer be justified.

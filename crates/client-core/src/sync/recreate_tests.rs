@@ -313,3 +313,29 @@ async fn a_broken_conversation_is_retried_then_recreated() {
     );
     stop(running.engine).await;
 }
+
+/// Rule D without a local group: the participants are ranked by
+/// SHA-256(conversation ‖ user), an order of each conversation's own: over
+/// several conversations, rank 0 falls on either side, never on the same
+/// user in all (after a restore, that one would make every claim).
+#[test]
+fn the_designated_user_differs_from_one_conversation_to_another() {
+    let (alice, bob) = (
+        *uuid::Uuid::from_u128(0xa11ce).as_bytes(),
+        *uuid::Uuid::from_u128(0xb0b).as_bytes(),
+    );
+    let participants = [alice, bob];
+    let mut first = std::collections::HashSet::new();
+    for n in 0..20u128 {
+        let conversation = uuid::Uuid::from_u128(0x0000_0000_0000_7000_8000_0000_0000_c000 + n);
+        let ranks = [
+            place_in(conversation, &alice, &participants),
+            place_in(conversation, &bob, &participants),
+        ];
+        let mut sorted = ranks;
+        sorted.sort_unstable();
+        assert_eq!(sorted, [0, 1], "one rank each");
+        first.insert(if ranks[0] == 0 { alice } else { bob });
+    }
+    assert_eq!(first.len(), 2, "rank 0 on both sides");
+}
