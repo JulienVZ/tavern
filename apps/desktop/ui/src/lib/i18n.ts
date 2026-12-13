@@ -75,6 +75,8 @@ const en = {
     "Your account is ready. Friends, messages and calls arrive with the next versions.",
   "home.logout": "Sign out",
   "home.connection.offline": "Connection lost. Reconnecting…",
+  "home.instance_went_back":
+    "The instance went back to an earlier backup than this device knows. Nothing is sent or received any more. Tell the instance's administrator. To start again: “Sign out and erase this device”, then sign in again.",
 
   "history.title": "This device starts without message history",
   "history.body":
@@ -259,7 +261,7 @@ const en = {
   "error.too_many_devices":
     "This account already has 10 devices. Revoke one from another device first.",
   "error.device_revoked":
-    "This device was revoked from another device. Sign in again to add it as a new device.",
+    "The instance no longer knows this device: it was revoked from another device, or the instance was restored from a backup older than this device. Sign in again to add it as a new device.",
   "error.session_ended": "Your session ended. Sign in again.",
   "error.forbidden": "You are not allowed to do this.",
   "error.invalid_argument": "The instance refused this request.",
@@ -359,6 +361,8 @@ const fr: Catalogue = {
     "Votre compte est prêt. Les amis, les messages et les appels arrivent avec les prochaines versions.",
   "home.logout": "Se déconnecter",
   "home.connection.offline": "Connexion perdue. Reconnexion…",
+  "home.instance_went_back":
+    "L'instance est revenue à une sauvegarde plus ancienne que ce que cet appareil connaît. Plus rien n'est envoyé ni reçu. Prévenez l'administrateur de l'instance. Pour repartir : « Se déconnecter et effacer cet appareil », puis reconnectez-vous.",
 
   "history.title": "Cet appareil démarre sans historique de messages",
   "history.body":
@@ -549,7 +553,7 @@ const fr: Catalogue = {
   "error.too_many_devices":
     "Ce compte a déjà 10 appareils. Révoquez-en un depuis un autre appareil.",
   "error.device_revoked":
-    "Cet appareil a été révoqué depuis un autre appareil. Reconnectez-vous pour l'ajouter comme nouvel appareil.",
+    "L'instance ne connaît plus cet appareil : il a été révoqué depuis un autre appareil, ou l'instance a été restaurée depuis une sauvegarde antérieure à cet appareil. Reconnectez-vous pour l'ajouter comme nouvel appareil.",
   "error.session_ended": "Votre session est terminée. Reconnectez-vous.",
   "error.forbidden": "Vous n'êtes pas autorisé à faire cela.",
   "error.invalid_argument": "L'instance a refusé cette demande.",

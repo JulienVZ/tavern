@@ -727,7 +727,7 @@ async fn a_message_past_the_retention_is_never_sent_again() {
     .await;
     assert!(sends(&instance).is_empty());
     // As the application reads it.
-    let (conversation, entries) = running
+    let (conversation, entries, _) = running
         .engine
         .conversation(CONVERSATION)
         .await

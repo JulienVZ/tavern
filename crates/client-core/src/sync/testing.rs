@@ -631,6 +631,11 @@ pub(crate) struct FakeInstance {
     /// How many reads of the account's devices fail next, and how many
     /// were made.
     pub(crate) own_devices_failing: AtomicUsize,
+    /// The DM `POST /v1/conversations` gives, listed once created; the
+    /// errors it gets first, in turn; and each call, with its user.
+    pub(crate) created_dm: Mutex<Option<rest::Conversation>>,
+    pub(crate) create_dm_errors: Mutex<std::collections::VecDeque<ClientError>>,
+    pub(crate) dms_created: Mutex<Vec<(tokio::time::Instant, Uuid)>>,
     pub(crate) own_devices_reads: AtomicUsize,
     /// Until then, reading identity keys fails (the instance answers 500),
     /// and how many reads failed.
@@ -872,6 +877,26 @@ impl Instance for FakeInstance {
             return Ok(list);
         }
         Ok(self.conversations.lock().unwrap().clone())
+    }
+
+    async fn create_dm(&self, user: Uuid) -> Result<rest::Conversation, ClientError> {
+        self.dms_created
+            .lock()
+            .unwrap()
+            .push((tokio::time::Instant::now(), user));
+        if let Some(error) = self.create_dm_errors.lock().unwrap().pop_front() {
+            return Err(error);
+        }
+        let created = self.created_dm.lock().unwrap().clone().unwrap();
+        // Listed from now on.
+        let mut listed = self.conversations.lock().unwrap();
+        if !listed
+            .iter()
+            .any(|row| row.conversation_id == created.conversation_id)
+        {
+            listed.push(created.clone());
+        }
+        Ok(created)
     }
 
     async fn claim_key_packages(

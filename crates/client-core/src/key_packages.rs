@@ -521,6 +521,137 @@ pub(crate) async fn settle(
         .await
 }
 
+/// The names, in `client_state`, of the instance generation of the last
+/// `Ready` and of the last one whose restore this device handled (task
+/// 10c, C and R1 to R4).
+const GENERATION_SEEN: &str = "instance_generation_seen";
+const GENERATION_HANDLED: &str = "instance_generation_handled";
+
+/// The name, in `client_state`, of the date of the backup restored at
+/// instance generation `generation`, from its notice.
+pub(crate) fn backup_taken_at_name(generation: u64) -> String {
+    format!("backup_taken_at_ms:{generation}")
+}
+
+/// What the instance generation of a `Ready` came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Generation {
+    /// Recorded; `restored`: a restore was handled now.
+    Seen { restored: bool },
+    /// Lower than the one seen last: the instance went back (M2). Nothing
+    /// is written, nothing changes: everything stops.
+    WentBack { seen: u64 },
+}
+
+/// The instance generation `generation` of a `Ready`, before `Connected`
+/// is handed on (task 10c, C, R1 to R4), in one transaction without the
+/// instance: lower than the one seen last, the instance went back
+/// (`WentBack`, nothing written). Otherwise it is recorded as seen, with
+/// the date of the backup of an `INSTANCE_RESTORED` notice not yet
+/// acknowledged (`restore_notice`, kept before its acknowledgement); and a
+/// restore not yet handled (a generation above the one handled, or, the
+/// first time, such a notice: minor 1 of the review of the plan) is
+/// handled in the same transaction (R2): every one-time package forgotten,
+/// its private parts erased (M3), never sent again; every last resort
+/// never sent again, one sent kept in its grace (a Welcome made before may
+/// still wait), so that the next upkeep builds a new one. The first
+/// generation seen, without such a notice, is recorded as it is.
+pub(crate) async fn see_generation(
+    store: &LocalStore,
+    generation: u64,
+    restore_notice: Option<Option<u64>>,
+    now_ms: u64,
+) -> Result<Generation, Failure> {
+    store
+        .transaction(move |transaction| {
+            let read = |name: &str| -> Result<Option<u64>, Failure> {
+                let value: Option<i64> = transaction
+                    .query_row(
+                        "SELECT value FROM client_state WHERE name = ?1",
+                        [name],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                Ok(value.map(|value| u64::try_from(value).unwrap_or(0)))
+            };
+            let write = |name: &str, value: u64| -> Result<(), Failure> {
+                transaction.execute(
+                    "INSERT INTO client_state (name, value) VALUES (?1, ?2) \
+                     ON CONFLICT (name) DO UPDATE SET value = excluded.value",
+                    (name, ms(value)),
+                )?;
+                Ok(())
+            };
+            let (seen, handled) = (read(GENERATION_SEEN)?, read(GENERATION_HANDLED)?);
+            if let Some(seen) = seen
+                && generation < seen
+            {
+                return Ok(Generation::WentBack { seen });
+            }
+            write(GENERATION_SEEN, generation)?;
+            if let Some(Some(taken_at)) = restore_notice {
+                write(&backup_taken_at_name(generation), taken_at)?;
+            }
+            let restored = match handled {
+                Some(handled) => generation > handled,
+                None => restore_notice.is_some(),
+            };
+            if restored {
+                let provider = Provider::new(SqlStorage::new(transaction));
+                forget_before_restore(transaction, &provider, now_ms)?;
+                // The DMs the restored instance lacks are created again (L).
+                write(crate::local::sync::MISSING_DMS_DUE, generation)?;
+            }
+            if handled.is_none_or(|handled| generation > handled) {
+                write(GENERATION_HANDLED, generation)?;
+            }
+            Ok(Generation::Seen { restored })
+        })
+        .await
+}
+
+/// Tests: records `generation` as the one seen last.
+#[cfg(feature = "test-faults")]
+pub(crate) async fn saw_generation(store: &LocalStore, generation: u64) -> Result<(), Failure> {
+    store
+        .transaction(move |transaction| {
+            transaction.execute(
+                "INSERT INTO client_state (name, value) VALUES (?1, ?2) \
+                 ON CONFLICT (name) DO UPDATE SET value = excluded.value",
+                (GENERATION_SEEN, ms(generation)),
+            )?;
+            Ok(())
+        })
+        .await
+}
+
+/// R2: the packages of before a restore. The one-time ones, confirmed or
+/// not, are forgotten at once (M3): a Welcome the restored instance still
+/// holds for one is of an earlier generation, dropped anyway. The last
+/// resorts are never sent again; one sent (the instance may serve it) is
+/// kept in its grace from now, one never sent forgotten.
+fn forget_before_restore(
+    transaction: &rusqlite::Transaction<'_>,
+    provider: &Provider<SqlStorage<'_>>,
+    now_ms: u64,
+) -> Result<(), Failure> {
+    let gone: Vec<Vec<u8>> = transaction
+        .prepare("SELECT reference FROM key_packages WHERE last_resort = 0 OR sent = 0")?
+        .query_map([], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
+    for reference in gone {
+        key_package::forget(provider, &reference)?;
+        transaction.execute("DELETE FROM key_packages WHERE reference = ?1", [reference])?;
+    }
+    transaction.execute(
+        "UPDATE key_packages SET package = NULL, \
+             replaced_at_ms = coalesce(replaced_at_ms, ?1) \
+         WHERE last_resort = 1",
+        [ms(now_ms)],
+    )?;
+    Ok(())
+}
+
 /// When the instance last refused packages because of this device's
 /// clock, if it did.
 pub(crate) async fn refused_at(store: &LocalStore) -> Result<Option<u64>, Failure> {
@@ -655,10 +786,137 @@ mod tests {
                 .await
                 .unwrap()
         }
+
+        async fn see(&self, generation: u64, notice: Option<Option<u64>>) -> Generation {
+            see_generation(&self.store, generation, notice, NOW_MS)
+                .await
+                .unwrap()
+        }
+
+        async fn state(&self, name: &str) -> Option<i64> {
+            let name = name.to_owned();
+            self.store
+                .transaction(move |transaction| {
+                    Ok::<_, Failure>(
+                        transaction
+                            .query_row(
+                                "SELECT value FROM client_state WHERE name = ?1",
+                                [name],
+                                |row| row.get(0),
+                            )
+                            .optional()?,
+                    )
+                })
+                .await
+                .unwrap()
+        }
     }
 
     fn reference(entry: &(Vec<u8>, Vec<u8>)) -> Vec<u8> {
         entry.0.clone()
+    }
+
+    /// Packages on the instance: 20 one-time and a last resort confirmed,
+    /// 5 more not confirmed.
+    async fn packages_up(setup: &Setup) -> (ToUpload, ToUpload) {
+        let confirmed = setup.prepare(0, false, NOW_MS).await;
+        setup.settle(&confirmed, Outcome::Taken, NOW_MS).await;
+        let waiting = setup.prepare(15, false, NOW_MS).await;
+        setup.settle(&waiting, Outcome::Unknown, NOW_MS).await;
+        (confirmed, waiting)
+    }
+
+    /// Task 10c, C and R1 to R4: the first generation is recorded as it
+    /// is, nothing forgotten; the same again changes nothing; one lower is
+    /// the instance gone back, nothing written.
+    #[tokio::test]
+    async fn the_instance_generation_is_recorded_and_never_goes_back() {
+        let setup = Setup::new();
+        let (confirmed, waiting) = packages_up(&setup).await;
+        assert_eq!(
+            setup.see(2, None).await,
+            Generation::Seen { restored: false }
+        );
+        assert_eq!(
+            setup.see(2, None).await,
+            Generation::Seen { restored: false }
+        );
+        assert!(setup.held(&reference(&confirmed.one_time[0])).await);
+        assert_eq!(
+            setup.prepare(20, false, NOW_MS).await,
+            waiting,
+            "nothing changed"
+        );
+        assert_eq!(setup.see(1, None).await, Generation::WentBack { seen: 2 });
+        assert_eq!(setup.state(GENERATION_SEEN).await, Some(2));
+        assert_eq!(setup.state(GENERATION_HANDLED).await, Some(2));
+    }
+
+    /// R2 and M3: a later generation, a restore: every one-time package of
+    /// before forgotten (their private parts too), never sent again; the
+    /// last resort kept in its grace but never sent again; the next upkeep
+    /// builds a new last resort and 20 one-time packages. Handled once.
+    #[tokio::test]
+    async fn a_restore_forgets_the_packages_of_before() {
+        let setup = Setup::new();
+        let (confirmed, waiting) = packages_up(&setup).await;
+        setup.see(0, None).await;
+        assert_eq!(
+            setup.see(1 << 16, Some(Some(1234))).await,
+            Generation::Seen { restored: true }
+        );
+        assert_eq!(
+            setup.state(&backup_taken_at_name(1 << 16)).await,
+            Some(1234)
+        );
+        for package in confirmed.one_time.iter().chain(&waiting.one_time) {
+            assert!(!setup.held(&reference(package)).await);
+        }
+        let old_last_resort = reference(confirmed.last_resort.as_ref().unwrap());
+        assert!(setup.held(&old_last_resort).await, "in its grace");
+        // The restored instance holds none of them.
+        let next = setup.prepare(0, false, NOW_MS).await;
+        assert_eq!(next.one_time.len(), ONE_TIME_COUNT);
+        let before: Vec<Vec<u8>> = confirmed
+            .references()
+            .into_iter()
+            .chain(waiting.references())
+            .collect();
+        assert!(
+            next.references()
+                .iter()
+                .all(|reference| !before.contains(reference)),
+            "none of before sent again"
+        );
+        assert!(next.last_resort.is_some(), "a new last resort");
+        setup.settle(&next, Outcome::Taken, NOW_MS).await;
+        assert_eq!(
+            setup.see(1 << 16, None).await,
+            Generation::Seen { restored: false },
+            "handled once"
+        );
+        assert!(setup.held(&reference(&next.one_time[0])).await);
+    }
+
+    /// Minor 1 of the review of the plan of 10c: a store that never saw a
+    /// generation (new to schema 8) handles a restore whose notice it has
+    /// not acknowledged; without it, the generation is only recorded.
+    #[tokio::test]
+    async fn a_first_generation_with_a_restore_notice_is_a_restore() {
+        let setup = Setup::new();
+        let (confirmed, _) = packages_up(&setup).await;
+        assert_eq!(
+            setup.see(1 << 16, Some(None)).await,
+            Generation::Seen { restored: true }
+        );
+        assert!(!setup.held(&reference(&confirmed.one_time[0])).await);
+        let other = Setup::new();
+        let (confirmed, _) = packages_up(&other).await;
+        assert_eq!(
+            other.see(1 << 16, None).await,
+            Generation::Seen { restored: false }
+        );
+        assert!(other.held(&reference(&confirmed.one_time[0])).await);
     }
 
     /// Section 3: the device tops its one-time packages up to 20, with one

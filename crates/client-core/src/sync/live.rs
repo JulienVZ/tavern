@@ -58,6 +58,10 @@ impl Instance for Live {
         Ok(self.client.conversations().await?.conversations)
     }
 
+    async fn create_dm(&self, user: Uuid) -> Result<rest::Conversation, ClientError> {
+        self.client.create_dm(user).await
+    }
+
     async fn identity_keys(&self, users: Vec<Uuid>) -> Result<TrustedKeys, ClientError> {
         trusted_identity_keys(&self.client, &users).await
     }
@@ -246,6 +250,12 @@ pub struct ConversationView {
     pub keys_unavailable: bool,
     /// Its messages not yet in the sequence, in order.
     pub outgoing: Vec<OutgoingView>,
+    /// The earlier DM of the same pair this one continues, after a
+    /// restored backup: its history stays there (task 10c).
+    pub continuation_of: Option<Uuid>,
+    /// The DM that continues this one after a restored backup: this one is
+    /// read only, what is sent in it goes there.
+    pub continued_by: Option<Uuid>,
 }
 
 /// Where a message of this device not yet in the sequence stands.
@@ -389,7 +399,8 @@ impl SyncEngine {
         &self,
         conversation: Uuid,
     ) -> Result<Option<ConversationView>, ClientError> {
-        let Some((kept, outbox)) = self.engine.conversation(conversation).await? else {
+        let Some((kept, outbox, continued_by)) = self.engine.conversation(conversation).await?
+        else {
             return Ok(None);
         };
         Ok(Some(ConversationView {
@@ -400,6 +411,8 @@ impl SyncEngine {
             creation_failed: kept.creation_failed(),
             stalled: self.engine.stalled(conversation),
             keys_unavailable: self.engine.keys_unavailable(conversation),
+            continuation_of: kept.continuation_of,
+            continued_by,
             outgoing: outbox
                 .into_iter()
                 .map(|entry| OutgoingView {

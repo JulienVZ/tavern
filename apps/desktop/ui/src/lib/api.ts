@@ -133,6 +133,8 @@ export type GatewayEvent =
   | { type: "security_notice"; notice: SecurityNotice }
   | { type: "disconnected" }
   | { type: "session_ended"; reason: SessionEndReason }
+  /** The instance went back to an earlier backup than this device saw: the sync stopped. */
+  | { type: "instance_went_back" }
   /** The interface fell behind and events were dropped: read again what is shown. */
   | { type: "reload" };
 
@@ -171,6 +173,10 @@ export interface ConversationInfo {
   /** A participant has no identity key this device trusts: read only, waiting. */
   keysUnavailable: boolean;
   outgoing: Outgoing[];
+  /** The earlier DM of the same pair this one continues, after a restored backup. */
+  continuationOf: string | null;
+  /** The DM that continues this one: read only, sending goes there. */
+  continuedBy: string | null;
 }
 
 /** A row of a conversation, in the order of its sequence. */

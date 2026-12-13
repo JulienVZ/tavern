@@ -209,6 +209,17 @@ pub enum GatewayEvent {
         /// not say (minor below 9): nothing is sent again past it.
         message_retention_days: u32,
     },
+    /// The instance's generation is lower than the one this device saw
+    /// last: it went back to an earlier backup (task 10c, M2). Not told by
+    /// the instance: the client sends it instead of `Connected`, and the
+    /// sync stops, with no way out but resetting and enrolling this device
+    /// again.
+    InstanceWentBack {
+        /// The generation this device saw last.
+        seen: u64,
+        /// The one the instance announces.
+        announced: u64,
+    },
     /// This device's clock is off by more than an hour from the instance's,
     /// which refuses its KeyPackages: the user must set the clock right.
     ClockSkew {

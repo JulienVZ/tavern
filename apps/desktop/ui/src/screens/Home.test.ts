@@ -33,6 +33,8 @@ beforeEach(() => {
   session.newDevices = [];
   session.securityNotices = [];
   session.showStoreResetNotice = false;
+  session.instanceWentBack = false;
+  session.offline = false;
   session.endedMessage = null;
   onCommand("devices", () => []);
   onCommand("session_ended", () => undefined);
@@ -48,6 +50,17 @@ describe("a reload", () => {
       expect(session.account?.totpEnabled).toBe(false);
     });
     expect(callsTo("account")).toHaveLength(1);
+  });
+});
+
+describe("an instance gone back", () => {
+  it("shows that the sync stopped, in place of the connection's state", async () => {
+    render(Home);
+    handleGatewayEvent({ type: "disconnected" });
+    handleGatewayEvent({ type: "instance_went_back" });
+
+    expect(await screen.findByText(/went back to an earlier backup/)).toBeTruthy();
+    expect(screen.queryByText(/Connection lost/)).toBeNull();
   });
 });
 

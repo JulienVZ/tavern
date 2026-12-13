@@ -303,6 +303,16 @@ const V8_RECREATIONS: &str = "
     ) STRICT, WITHOUT ROWID;
 ";
 
+const V9_DM_PEERS: &str = "
+    -- The other user of each DM, as the list shows it (task 10c, L): a DM
+    -- the instance no longer lists after a restore is found again by its
+    -- pair, its continuation linked to it.
+    CREATE TABLE dm_peers (
+        conversation_id BLOB PRIMARY KEY CHECK (length(conversation_id) = 16),
+        peer            BLOB NOT NULL CHECK (length(peer) = 16)
+    ) STRICT, WITHOUT ROWID;
+";
+
 pub(super) const MIGRATIONS: &[&str] = &[
     V1_STORE_INFO,
     V2_MLS,
@@ -312,6 +322,7 @@ pub(super) const MIGRATIONS: &[&str] = &[
     V6_ALARMS,
     V7_IDENTITY_KEYS,
     V8_RECREATIONS,
+    V9_DM_PEERS,
 ];
 
 /// The schema version this client writes.

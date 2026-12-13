@@ -14,7 +14,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tavern_client_core::{
-    ConversationState, CrashPoint, FaultCommit, GenerationCause, MessageContent,
+    ConversationState, CrashPoint, FaultCommit, GatewayEvent, GenerationCause, MessageContent,
+    SyncEvent,
 };
 use tavern_e2e_tests::Server;
 use tavern_e2e_tests::messaging::{
@@ -1208,5 +1209,66 @@ async fn a_key_changed_while_away_breaks_the_dm() {
         "never replaced"
     );
     alice_sync.stop().await;
+    bob_sync.stop().await;
+}
+
+/// Task 10c, C and M2: the instance announces a generation lower than the
+/// one this device saw last. Checked before `Connected` is handed on: the
+/// sync says so and stops, never connected; nothing of Bob's is read,
+/// nothing of Alice's is sent.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL"]
+async fn an_instance_gone_back_stops_the_sync() {
+    let server = Server::spawn().await;
+    let (alice, _bob, alice_sync, bob_sync, conversation) = joined_dm(&server).await;
+    alice_sync.stop().await;
+    // Above any generation of the test database.
+    alice.client.saw_instance_generation(1 << 40).await.unwrap();
+    let (sync, mut events) = alice.client.start_sync().await.unwrap();
+    let told = loop {
+        let event = tokio::time::timeout(Duration::from_secs(30), events.recv())
+            .await
+            .expect("told within 30 s")
+            .expect("told before the end");
+        if let SyncEvent::Gateway(event) = event {
+            assert!(
+                !matches!(event, GatewayEvent::Connected { .. }),
+                "never connected"
+            );
+            if let GatewayEvent::InstanceWentBack { .. } = event {
+                break event;
+            }
+        }
+    };
+    assert!(matches!(
+        told,
+        GatewayEvent::InstanceWentBack { seen, .. } if seen == 1 << 40
+    ));
+    bob_sync
+        .sync
+        .send_text(conversation, "after")
+        .await
+        .unwrap();
+    sync.send_text(conversation, "never sent").await.unwrap();
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let alice_texts: Vec<String> = sync
+        .messages(conversation, None, 100)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|row| match row.content {
+            MessageContent::Text(text) => Some(text),
+            _ => None,
+        })
+        .collect();
+    assert!(!alice_texts.contains(&"after".to_owned()), "nothing read");
+    assert!(
+        !bob_sync
+            .texts(conversation)
+            .await
+            .contains(&"never sent".to_owned()),
+        "nothing sent"
+    );
+    sync.stop().await;
     bob_sync.stop().await;
 }

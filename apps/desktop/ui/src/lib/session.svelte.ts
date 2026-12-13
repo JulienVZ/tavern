@@ -52,6 +52,11 @@ export const session = $state({
   newDevices: [] as string[],
   /** The real-time connection is down. */
   offline: false,
+  /**
+   * The instance went back to an earlier backup than this device saw: its
+   * sync stopped, until the device is reset and enrolled again.
+   */
+  instanceWentBack: false,
   /** Security notices of the account that this device has not acknowledged. */
   securityNotices: [] as SecurityNotice[],
   /** Why the user is back on the sign-in screen, if the session ended. */
@@ -75,6 +80,7 @@ export function applyLogin(result: LoginResult): void {
   session.newDevices = [];
   session.securityNotices = [];
   session.offline = false;
+  session.instanceWentBack = false;
   session.screen = "home";
 }
 
@@ -143,6 +149,9 @@ export function handleGatewayEvent(event: GatewayEvent): void {
       break;
     case "disconnected":
       session.offline = true;
+      break;
+    case "instance_went_back":
+      session.instanceWentBack = true;
       break;
     case "session_ended":
       void api.sessionEnded().catch(() => undefined);

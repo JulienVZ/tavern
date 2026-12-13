@@ -52,8 +52,10 @@ pub enum ClientError {
     /// The session ended: the user must log in again.
     #[error("the session ended")]
     SessionEnded,
-    /// This device was revoked from another device. Its local record was
-    /// removed; logging in again enrols this computer as a new device.
+    /// The instance no longer knows this device: it was revoked from
+    /// another device, or the instance was restored from a backup older
+    /// than its enrolment (task 10c, m1). Its local record was removed;
+    /// logging in again enrols this computer as a new device.
     #[error("this device was revoked")]
     DeviceRevoked,
     /// The instance returned key material that does not verify. Either the

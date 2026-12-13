@@ -845,6 +845,14 @@ async fn a_store_of_version_7_takes_the_recreations() {
     assert_eq!(migrated.sent_since_update, 0);
     assert_eq!(migrated.continuation_of, None);
     assert_eq!(migrated.left, None);
+    // Schema 9: the other user of a DM.
+    let peer = with(&store, move |tx| {
+        put_dm_peer(tx, id, Uuid::from_u128(0xb0b))?;
+        dms_missing(tx, &[])
+    })
+    .await
+    .unwrap();
+    assert_eq!(peer, [(id, Uuid::from_u128(0xb0b))]);
 
     let mut written = migrated.clone();
     written.recreation = Some(Recreation {
@@ -888,4 +896,103 @@ async fn a_store_of_version_7_takes_the_recreations() {
     .await
     .unwrap();
     assert_eq!(lines, 1);
+}
+
+/// Task 10c: a restore's line carries the date of the backup restored at
+/// its instance generation (kept from the notice); a dead group's, none.
+#[tokio::test]
+async fn a_restore_s_line_carries_the_backup_s_date() {
+    let (_dir, store) = store();
+    let (restored, dead) = (conversation_id(1), conversation_id(2));
+    let rows = with(&store, move |tx| {
+        tx.execute(
+            "INSERT INTO client_state (name, value) VALUES ('backup_taken_at_ms:3', 1234)",
+            [],
+        )
+        .map_err(|error| super::database(&error))?;
+        put_generation_line(
+            tx,
+            restored,
+            3 << 16,
+            7,
+            Some(RecreationCause::Restore),
+            NOW_MS,
+        )?;
+        put_generation_line(tx, dead, 4, 7, Some(RecreationCause::DeadGroup), NOW_MS)?;
+        Ok((
+            messages(tx, restored, None, 10)?,
+            messages(tx, dead, None, 10)?,
+        ))
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        rows.0[0].kind,
+        MessageKind::Generation {
+            generation: 3 << 16,
+            cause: Some(RecreationCause::Restore),
+            backup_taken_at_ms: Some(1234),
+        }
+    );
+    assert_eq!(
+        rows.1[0].kind,
+        MessageKind::Generation {
+            generation: 4,
+            cause: Some(RecreationCause::DeadGroup),
+            backup_taken_at_ms: None,
+        }
+    );
+}
+
+/// Task 10c, L: a DM the list no longer has is found by its pair; the DM
+/// of that pair the list shows is linked to it as its row is made, the
+/// messages still to send moved to it with new ids and no ciphertext (M4);
+/// one continuation per DM. Listed again while its continuation is not,
+/// the earlier DM loses the link (minor 4).
+#[tokio::test]
+async fn a_missing_dm_is_continued_by_the_dm_of_its_pair() {
+    let (_dir, store) = store();
+    let (earlier, next, other) = (conversation_id(1), conversation_id(2), conversation_id(3));
+    let (bob, carol) = (Uuid::from_u128(0xb0b), Uuid::from_u128(0xca401));
+    let (moved, first_id) = with(&store, move |tx| {
+        put_conversation(
+            tx,
+            &Conversation::new(earlier, State::Joined, NOW_MS),
+            NOW_MS,
+        )?;
+        put_dm_peer(tx, earlier, bob)?;
+        put_dm_peer(tx, other, carol)?;
+        let waiting = queue_message(tx, earlier, Uuid::from_u128(0xc1), b"later", NOW_MS)?;
+        let first = outbox(tx, earlier)?[0].client_message_id;
+        assert_eq!(
+            dms_missing(tx, &[next, other])?,
+            [(earlier, bob)],
+            "the other DM is listed"
+        );
+        assert!(link_continuation(tx, next, earlier, NOW_MS)?);
+        assert!(!link_continuation(tx, next, earlier, NOW_MS)?, "once");
+        assert_eq!(continued_by(tx, earlier)?, Some(next));
+        assert_eq!(
+            conversation(tx, next)?.unwrap().continuation_of,
+            Some(earlier)
+        );
+        assert!(dms_missing(tx, &[next, other])?.is_empty(), "continued");
+        let moved = outbox(tx, next)?;
+        assert!(outbox(tx, earlier)?.is_empty());
+        assert_eq!(moved[0].id, waiting);
+        Ok((moved, first))
+    })
+    .await
+    .unwrap();
+    assert!(moved[0].ciphertext.is_none());
+    assert_ne!(moved[0].client_message_id, first_id, "a new id");
+    // The earlier DM listed again, its continuation not: the link is lost.
+    let unlinked = with(&store, move |tx| {
+        assert!(!unlink_continuation(tx, earlier, &[earlier, next])?);
+        assert!(unlink_continuation(tx, earlier, &[earlier])?);
+        continued_by(tx, earlier)
+    })
+    .await
+    .unwrap();
+    assert_eq!(unlinked, None);
 }

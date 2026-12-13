@@ -1210,6 +1210,15 @@ impl Client {
             .await
     }
 
+    /// Tests only: records `generation` as the instance generation this
+    /// device saw last (task 10c, C), as if it had seen a later backup.
+    #[cfg(feature = "test-faults")]
+    pub async fn saw_instance_generation(&self, generation: u64) -> Result<(), ClientError> {
+        key_packages::saw_generation(&self.local, generation)
+            .await
+            .map_err(Into::into)
+    }
+
     /// Tests only: [`Client::start_sync`] with queues of these sizes, the
     /// gateway's and the engine's (small, so that a replay overflows them).
     #[cfg(feature = "test-faults")]
@@ -1300,6 +1309,16 @@ impl Client {
                         continue;
                     }
                 };
+                // The instance generation, recorded and checked before
+                // anything of this connection is handed on (task 10c, C):
+                // gone back, everything stops (M2).
+                if let GatewayEvent::Connected { .. } = &event
+                    && let Some(went_back) = client.see_instance_generation(&event).await
+                {
+                    hourly.abort();
+                    let _ = events.send(went_back).await;
+                    break;
+                }
                 if let GatewayEvent::Connected { server_time_ms, .. } = &event {
                     let skew = i64::try_from(*server_time_ms)
                         .unwrap_or(i64::MAX)
@@ -1341,6 +1360,80 @@ impl Client {
             now_ms,
         );
         Ok((crate::sync::SyncEngine::new(engine, live), received))
+    }
+
+    /// The instance generation of `connected` (task 10c, C, R1 to R4),
+    /// before it is handed on: recorded, a restore handled once (R2, in one
+    /// transaction without the instance), tried again until the store takes
+    /// it. Returns the event that stops everything if the instance went
+    /// back (M2); nothing before gateway minor 7, whose instances say no
+    /// generation.
+    async fn see_instance_generation(
+        &self,
+        connected: &crate::gateway::GatewayEvent,
+    ) -> Option<crate::gateway::GatewayEvent> {
+        use crate::gateway::{GatewayEvent, SecurityNoticeKind};
+        let GatewayEvent::Connected {
+            instance_generation,
+            protocol_minor,
+            security_notices,
+            ..
+        } = connected
+        else {
+            return None;
+        };
+        if *protocol_minor < 7 {
+            return None;
+        }
+        // The restore's notice this device has not acknowledged, with the
+        // date of its backup, kept before it is.
+        let notice = security_notices
+            .iter()
+            .filter(|notice| {
+                matches!(
+                    notice.kind,
+                    SecurityNoticeKind::InstanceRestored
+                        | SecurityNoticeKind::InstanceRestoredAdmin
+                )
+            })
+            .max_by_key(|notice| notice.created_at_ms)
+            .map(|notice| notice.backup_taken_at_ms);
+        let mut wait = Duration::from_secs(1);
+        let seen = loop {
+            let result = {
+                let _one_at_a_time = self.key_packages.lock().await;
+                key_packages::see_generation(&self.local, *instance_generation, notice, now_ms())
+                    .await
+            };
+            match result {
+                Ok(seen) => break seen,
+                Err(error) => {
+                    tracing::warn!(%error, "cannot record the instance generation");
+                    tokio::time::sleep(wait).await;
+                    wait = (wait * 2).min(Duration::from_secs(60));
+                }
+            }
+        };
+        match seen {
+            key_packages::Generation::Seen { restored } => {
+                // The private parts forgotten leave the journal too.
+                if restored && let Err(error) = self.local.erase_journal().await {
+                    tracing::warn!(%error, "cannot erase the journal of the local store");
+                }
+                None
+            }
+            key_packages::Generation::WentBack { seen } => {
+                tracing::error!(
+                    seen,
+                    announced = instance_generation,
+                    "the instance went back to an earlier generation: the sync stops"
+                );
+                Some(GatewayEvent::InstanceWentBack {
+                    seen,
+                    announced: *instance_generation,
+                })
+            }
+        }
     }
 
     /// One run of the upkeep of the KeyPackages, in the background: a

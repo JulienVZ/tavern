@@ -219,6 +219,9 @@ enum GatewayView {
     SessionEnded {
         reason: &'static str,
     },
+    /// The instance went back to an earlier backup than this device saw:
+    /// the sync stopped for good (task 10c, M2).
+    InstanceWentBack,
     /// The interface fell behind and events were dropped: it reads again
     /// everything it shows, as at a connection.
     Reload,
@@ -252,6 +255,7 @@ impl GatewayView {
                 notice: notice.into(),
             },
             GatewayEvent::Disconnected => Self::Disconnected,
+            GatewayEvent::InstanceWentBack { .. } => Self::InstanceWentBack,
             GatewayEvent::SessionEnded(reason) => Self::SessionEnded {
                 reason: match reason {
                     SessionEnd::Revoked => "revoked",
@@ -303,7 +307,12 @@ async fn attach(app: &AppHandle, session: &mut Session, client: Client) -> Resul
             // The window may be closing; nothing to do about a failed emit.
             match event {
                 SyncEvent::Gateway(event) => {
-                    let ended = matches!(event, GatewayEvent::SessionEnded(_));
+                    // The sync stops with the session, and for good when the
+                    // instance went back (task 10c, M2).
+                    let ended = matches!(
+                        event,
+                        GatewayEvent::SessionEnded(_) | GatewayEvent::InstanceWentBack { .. }
+                    );
                     if let Some(view) = GatewayView::of(event) {
                         let _ = app.emit(GATEWAY_EVENT, view);
                     }
@@ -650,6 +659,11 @@ struct ConversationItem {
     /// waiting (never an alarm).
     keys_unavailable: bool,
     outgoing: Vec<OutgoingItem>,
+    /// The earlier DM of the same pair this one continues, after a
+    /// restored backup.
+    continuation_of: Option<Uuid>,
+    /// The DM that continues this one: read only, sending goes there.
+    continued_by: Option<Uuid>,
 }
 
 /// A message of this device not yet in the conversation's sequence.
@@ -715,6 +729,8 @@ impl From<ConversationView> for ConversationItem {
             creation_failed: view.creation_failed,
             stalled: view.stalled,
             keys_unavailable: view.keys_unavailable,
+            continuation_of: view.continuation_of,
+            continued_by: view.continued_by,
             outgoing: view
                 .outgoing
                 .into_iter()
@@ -1139,6 +1155,8 @@ mod tests {
             creation_failed: false,
             stalled: true,
             keys_unavailable: false,
+            continuation_of: None,
+            continued_by: Some(id),
             outgoing: vec![tavern_client_core::OutgoingView {
                 local_id: 1,
                 text: "later".to_owned(),
@@ -1149,7 +1167,7 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&item).unwrap(),
             format!(
-                r#"{{"conversationId":"{id}","state":"broken_by_alarm","readOnly":false,"instanceTooOld":true,"creationFailed":false,"stalled":true,"keysUnavailable":false,"outgoing":[{{"localId":1,"text":"later","status":"failed","createdAtMs":3}}]}}"#
+                r#"{{"conversationId":"{id}","state":"broken_by_alarm","readOnly":false,"instanceTooOld":true,"creationFailed":false,"stalled":true,"keysUnavailable":false,"outgoing":[{{"localId":1,"text":"later","status":"failed","createdAtMs":3}}],"continuationOf":null,"continuedBy":"{id}"}}"#
             )
         );
     }

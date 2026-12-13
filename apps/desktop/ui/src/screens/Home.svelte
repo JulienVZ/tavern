@@ -80,7 +80,9 @@
       {#if session.serverOutdated}
         <p class="alert warn" role="status">{t("instance.outdated")}</p>
       {/if}
-      {#if session.offline}
+      {#if session.instanceWentBack}
+        <p class="alert error" role="alert">{t("home.instance_went_back")}</p>
+      {:else if session.offline}
         <p class="alert warn" role="status">{t("home.connection.offline")}</p>
       {/if}
 

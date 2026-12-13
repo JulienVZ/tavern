@@ -495,9 +495,14 @@ pub(crate) fn put_generation_line(
 ) -> Result<(), LocalStoreError> {
     connection
         .execute(
+            // A restore's line carries the date of the backup restored at
+            // its instance generation, kept from the notice before it was
+            // acknowledged (task 10c).
             "INSERT INTO generation_lines \
                  (conversation_id, generation, seq, cause, backup_taken_at_ms, written_at_ms) \
-             VALUES (?1, ?2, ?3, ?4, NULL, ?5) \
+             VALUES (?1, ?2, ?3, ?4, \
+                 CASE WHEN ?4 = 1 THEN (SELECT value FROM client_state \
+                     WHERE name = 'backup_taken_at_ms:' || (?2 >> 16)) END, ?5) \
              ON CONFLICT (conversation_id, generation) DO NOTHING",
             params![
                 conversation.as_bytes().as_slice(),
@@ -1594,4 +1599,168 @@ pub(crate) fn unanswered_reports_to_send(
     connection
         .execute("UPDATE conversations SET report = 1 WHERE report = 2", [])
         .map_err(|error| database(&error))
+}
+
+// --- Continued DMs (task 10c, L) ---
+
+/// The name, in `client_state`, of the instance generation of a restore
+/// whose missing DMs are still to create again (L); none without a restore,
+/// when a missing DM is only logged.
+pub(crate) const MISSING_DMS_DUE: &str = "missing_dms_due";
+
+/// Whether the DMs missing from the list are to be created again (a
+/// restore handled since they were last all there); done once `none_left`.
+pub(crate) fn missing_dms_due(
+    connection: &Connection,
+    none_left: bool,
+) -> Result<bool, LocalStoreError> {
+    let due = connection
+        .query_row(
+            "SELECT value FROM client_state WHERE name = ?1",
+            [MISSING_DMS_DUE],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()
+        .map_err(|error| database(&error))?
+        .is_some();
+    if due && none_left {
+        connection
+            .execute(
+                "DELETE FROM client_state WHERE name = ?1",
+                [MISSING_DMS_DUE],
+            )
+            .map_err(|error| database(&error))?;
+    }
+    Ok(due)
+}
+
+/// Records `peer` as the other user of the DM `conversation`, from the list.
+pub(crate) fn put_dm_peer(
+    connection: &Connection,
+    conversation: Uuid,
+    peer: Uuid,
+) -> Result<(), LocalStoreError> {
+    connection
+        .execute(
+            "INSERT INTO dm_peers (conversation_id, peer) VALUES (?1, ?2) \
+             ON CONFLICT (conversation_id) DO UPDATE SET peer = excluded.peer",
+            params![
+                conversation.as_bytes().as_slice(),
+                peer.as_bytes().as_slice()
+            ],
+        )
+        .map(|_| ())
+        .map_err(|error| database(&error))
+}
+
+/// The DM that continues `conversation`, if one does.
+pub(crate) fn continued_by(
+    connection: &Connection,
+    conversation: Uuid,
+) -> Result<Option<Uuid>, LocalStoreError> {
+    connection
+        .query_row(
+            "SELECT conversation_id FROM conversations WHERE continuation_of = ?1",
+            [conversation.as_bytes().as_slice()],
+            |row| row.get::<_, Vec<u8>>(0),
+        )
+        .optional()
+        .map_err(|error| database(&error))?
+        .map(|bytes| uuid(&bytes).map_err(|error| database(&error)))
+        .transpose()
+}
+
+/// The DMs this device keeps that `listed` lacks and no other continues,
+/// with their other user: DMs the instance no longer has.
+pub(crate) fn dms_missing(
+    connection: &Connection,
+    listed: &[Uuid],
+) -> Result<Vec<(Uuid, Uuid)>, LocalStoreError> {
+    let mut statement = connection
+        .prepare(
+            "SELECT peers.conversation_id, peers.peer FROM dm_peers AS peers \
+             WHERE NOT EXISTS (SELECT 1 FROM conversations AS next \
+                 WHERE next.continuation_of = peers.conversation_id) \
+             ORDER BY peers.conversation_id",
+        )
+        .map_err(|error| database(&error))?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
+        })
+        .map_err(|error| database(&error))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| database(&error))?;
+    let mut missing = Vec::new();
+    for (conversation, peer) in rows {
+        let conversation = uuid(&conversation).map_err(|error| database(&error))?;
+        let peer = uuid(&peer).map_err(|error| database(&error))?;
+        if !listed.contains(&conversation) {
+            missing.push((conversation, peer));
+        }
+    }
+    Ok(missing)
+}
+
+/// Links the DM `next`, which this device has not kept yet, to `earlier`,
+/// the DM of the same pair it continues, before its row is made (I7): the
+/// row made here with the link, and the messages of `earlier` still to
+/// send moved to it, to be encrypted for its group (M4), with new ids (the
+/// instance's idempotence is per id). Nothing if `next` is kept already.
+pub(crate) fn link_continuation(
+    connection: &Connection,
+    next: Uuid,
+    earlier: Uuid,
+    now_ms: u64,
+) -> Result<bool, LocalStoreError> {
+    if conversation(connection, next)?.is_some() {
+        return Ok(false);
+    }
+    let mut row = Conversation::new(next, State::NoGroup, now_ms);
+    row.continuation_of = Some(earlier);
+    put_conversation(connection, &row, now_ms)?;
+    let waiting: Vec<i64> = connection
+        .prepare("SELECT id FROM outbox WHERE conversation_id = ?1 AND status = 1 ORDER BY id")
+        .map_err(|error| database(&error))?
+        .query_map([earlier.as_bytes().as_slice()], |row| row.get(0))
+        .map_err(|error| database(&error))?
+        .collect::<Result<_, _>>()
+        .map_err(|error| database(&error))?;
+    for id in waiting {
+        connection
+            .execute(
+                "UPDATE outbox SET conversation_id = ?2, client_message_id = ?3, \
+                     ciphertext = NULL, generation = NULL, epoch = NULL \
+                 WHERE id = ?1",
+                params![
+                    id,
+                    next.as_bytes().as_slice(),
+                    Uuid::new_v4().as_bytes().as_slice()
+                ],
+            )
+            .map_err(|error| database(&error))?;
+    }
+    Ok(true)
+}
+
+/// Minor 4 of the review of the plan of 10c: `earlier` is listed again
+/// while the DM that continued it is not: the link is lost.
+pub(crate) fn unlink_continuation(
+    connection: &Connection,
+    earlier: Uuid,
+    listed: &[Uuid],
+) -> Result<bool, LocalStoreError> {
+    let Some(next) = continued_by(connection, earlier)? else {
+        return Ok(false);
+    };
+    if listed.contains(&next) {
+        return Ok(false);
+    }
+    connection
+        .execute(
+            "UPDATE conversations SET continuation_of = NULL WHERE conversation_id = ?1",
+            [next.as_bytes().as_slice()],
+        )
+        .map_err(|error| database(&error))?;
+    Ok(true)
 }

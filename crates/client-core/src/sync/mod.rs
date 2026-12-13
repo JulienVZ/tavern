@@ -24,7 +24,7 @@ pub(crate) mod testing;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -180,6 +180,12 @@ pub(crate) trait Instance: Send + Sync + 'static {
     fn conversations(
         &self,
     ) -> impl Future<Output = Result<Vec<rest::Conversation>, ClientError>> + Send;
+    /// The DM with `user`, created or as it is (`POST /v1/conversations`,
+    /// one per pair).
+    fn create_dm(
+        &self,
+        user: Uuid,
+    ) -> impl Future<Output = Result<rest::Conversation, ClientError>> + Send;
     /// The identity keys of `users`, as this device trusts them, and those
     /// of them whose key the instance now serves differently from the one
     /// pinned (ADR 0019, section 10).
@@ -516,6 +522,12 @@ struct Shared<I: Instance> {
     /// conversation and user: a user served is never claimed again at the
     /// next try (review of 361a116..463d1e0, minor 3).
     claimed: Mutex<HashMap<Uuid, ClaimedByUser>>,
+    /// Missing DMs to create again after a restore (L), by the DM missing:
+    /// not before this time (ms), this device's rank.
+    missing_dms_after: Mutex<HashMap<Uuid, u64>>,
+    /// The users whose DM the instance refused to create again
+    /// (`NOT_FRIENDS`): not before their friendship changes (minor 4).
+    missing_dms_refused: Mutex<HashSet<Uuid>>,
     /// The identity keys read so far, by user.
     keys: Mutex<Keys>,
     /// The number of the last barrier sent.
@@ -530,6 +542,9 @@ struct Shared<I: Instance> {
     awaiting: Mutex<HashMap<Uuid, u64>>,
     /// The conversations whose step fails locally, again and again.
     stalled: Mutex<HashSet<Uuid>>,
+    /// The instance went back to an earlier generation (task 10c, M2):
+    /// nothing more is done, no step, no request, until the engine stops.
+    went_back: AtomicBool,
     /// The conversations with a participant whose identity key this device
     /// has no trust for: they wait.
     keys_unavailable: Mutex<HashSet<Uuid>>,
@@ -588,6 +603,8 @@ impl<I: Instance> Engine<I> {
             listed: Mutex::new(HashMap::new()),
             claims_after: Mutex::new(HashMap::new()),
             claimed: Mutex::new(HashMap::new()),
+            missing_dms_after: Mutex::new(HashMap::new()),
+            missing_dms_refused: Mutex::new(HashSet::new()),
             reserved_early: Mutex::new(HashSet::new()),
             keys: Mutex::new(Keys::default()),
             barriers: AtomicU64::new(0),
@@ -595,6 +612,7 @@ impl<I: Instance> Engine<I> {
             welcomes_replay_asked: std::sync::atomic::AtomicBool::new(false),
             awaiting: Mutex::new(HashMap::new()),
             stalled: Mutex::new(HashSet::new()),
+            went_back: AtomicBool::new(false),
             keys_unavailable: Mutex::new(HashSet::new()),
             outgoing: Mutex::new(Outgoing::default()),
             outgoing_ready: tokio::sync::Notify::new(),
@@ -762,15 +780,22 @@ impl<I: Instance> Engine<I> {
         body: Vec<u8>,
     ) -> Result<i64, Failure> {
         let now_ms = (self.shared.now)();
-        let id = self
+        let (id, target) = self
             .shared
             .store
             .transaction(move |transaction| {
-                kept::queue_message(transaction, conversation, Uuid::new_v4(), &body, now_ms)
+                // A DM continued after a restore: its continuation sends it
+                // (M4).
+                let target = kept::continued_by(transaction, conversation)?.unwrap_or(conversation);
+                let id = kept::queue_message(transaction, target, Uuid::new_v4(), &body, now_ms)?;
+                Ok::<_, LocalStoreError>((id, target))
             })
             .await?;
         self.shared.tell(SyncEvent::Conversation(conversation));
-        self.shared.send(conversation, Input::Flush);
+        if target != conversation {
+            self.shared.tell(SyncEvent::Conversation(target));
+        }
+        self.shared.send(target, Input::Flush);
         Ok(id)
     }
 
@@ -790,18 +815,23 @@ impl<I: Instance> Engine<I> {
             .await?)
     }
 
-    /// The conversation as this device keeps it, and its messages not yet
-    /// in the sequence (waiting, failed or past the retention).
+    /// The conversation as this device keeps it, its messages not yet in
+    /// the sequence (waiting, failed or past the retention), and the DM
+    /// that continues it after a restore, if one does.
     pub(crate) async fn conversation(
         &self,
         conversation: Uuid,
-    ) -> Result<Option<(Conversation, Vec<OutboxEntry>)>, Failure> {
+    ) -> Result<Option<(Conversation, Vec<OutboxEntry>, Option<Uuid>)>, Failure> {
         Ok(self
             .shared
             .store
             .transaction(move |transaction| {
                 Ok::<_, LocalStoreError>(match kept::conversation(transaction, conversation)? {
-                    Some(found) => Some((found, kept::outbox(transaction, conversation)?)),
+                    Some(found) => Some((
+                        found,
+                        kept::outbox(transaction, conversation)?,
+                        kept::continued_by(transaction, conversation)?,
+                    )),
                     None => None,
                 })
             })
@@ -1026,7 +1056,7 @@ fn load_group(
 
 impl<I: Instance> Shared<I> {
     fn stopped(&self) -> bool {
-        *self.stop.borrow()
+        *self.stop.borrow() || self.went_back.load(Ordering::Acquire)
     }
 
     /// Tests (`test-faults`): at the point armed, the engine stops at once
@@ -1082,7 +1112,7 @@ impl<I: Instance> Shared<I> {
         priority: Priority,
         payload: ClientPayload,
     ) -> Result<ServerPayload, RequestError> {
-        if !self.instance.is_connected() {
+        if !self.instance.is_connected() || self.went_back.load(Ordering::Acquire) {
             return Err(RequestError::NotSent);
         }
         self.pace.turn(priority).await;
@@ -1596,6 +1626,8 @@ async fn handle_events<I: Instance>(
                 // lifted.
                 lock(&shared.keys).0.remove(user_id.as_bytes());
                 *lock(&shared.own_devices) = None;
+                // A missing DM refused with them is created again.
+                lock(&shared.missing_dms_refused).remove(&user_id);
                 // Its devices may have changed: its packages kept are
                 // claimed again.
                 for kept in lock(&shared.claimed).values_mut() {
@@ -1616,6 +1648,12 @@ async fn handle_events<I: Instance>(
                     }
                 }
                 shared.tell(SyncEvent::Gateway(event));
+            }
+            // Nothing more of this instance is taken in (task 10c, M2).
+            GatewayEvent::InstanceWentBack { .. } => {
+                shared.went_back.store(true, Ordering::Release);
+                shared.tell(SyncEvent::Gateway(event));
+                return false;
             }
             GatewayEvent::SessionEnded(_) => {
                 shared.tell(SyncEvent::Gateway(event));
@@ -1659,6 +1697,28 @@ async fn list<I: Instance>(shared: &Arc<Shared<I>>) -> bool {
             return false;
         }
     };
+    // The continuations of DMs, linked before the rows of unknown
+    // conversations are made (L).
+    let me = shared.instance.user();
+    let pairs: Vec<(Uuid, Option<Uuid>)> = conversations
+        .iter()
+        .map(|listed| {
+            let peer = listed.members.iter().find(|user| **user != me).copied();
+            (listed.conversation_id, peer)
+        })
+        .collect();
+    let now_ms = (shared.now)();
+    let missing = match shared
+        .store
+        .transaction(move |transaction| link_dms(transaction, &pairs, now_ms))
+        .await
+    {
+        Ok(missing) => missing,
+        Err(error) => {
+            tracing::warn!(%error, "cannot link the continued DMs");
+            None
+        }
+    };
     for listed in conversations {
         let members = Members(listed.members.iter().map(|user| *user.as_bytes()).collect());
         lock(&shared.members).insert(listed.conversation_id, members.clone());
@@ -1674,7 +1734,143 @@ async fn list<I: Instance>(shared: &Arc<Shared<I>>) -> bool {
         lock(&shared.listed).insert(listed.conversation_id, row);
         shared.send(listed.conversation_id, Input::Listed(row, members));
     }
+    if let Some(missing) = missing
+        && !missing.is_empty()
+    {
+        let again = Arc::clone(shared);
+        spawn(shared, async move {
+            create_missing_dms(&again, missing).await;
+        });
+    }
     true
+}
+
+/// The DMs of the list, `pairs` (each with its other user), and this
+/// device's: each DM's other user kept; a DM listed again whose
+/// continuation is not loses its link (minor 4); an unknown DM of a pair
+/// whose earlier DM is missing from the list linked to it (L). Returns the
+/// DMs still missing, with their other user, when they are to be created
+/// again (after a restore; `None` otherwise: each is only logged).
+fn link_dms(
+    transaction: &rusqlite::Transaction<'_>,
+    pairs: &[(Uuid, Option<Uuid>)],
+    now_ms: u64,
+) -> Result<Option<Vec<(Uuid, Uuid)>>, LocalStoreError> {
+    let listed: Vec<Uuid> = pairs.iter().map(|(id, _)| *id).collect();
+    for (id, peer) in pairs {
+        if let Some(peer) = peer {
+            kept::put_dm_peer(transaction, *id, *peer)?;
+        }
+        kept::unlink_continuation(transaction, *id, &listed)?;
+    }
+    for (id, peer) in pairs {
+        let missing = kept::dms_missing(transaction, &listed)?;
+        if let Some(peer) = peer
+            && let Some((earlier, _)) = missing.iter().find(|(_, of)| of == peer)
+        {
+            kept::link_continuation(transaction, *id, *earlier, now_ms)?;
+        }
+    }
+    let missing = kept::dms_missing(transaction, &listed)?;
+    if !kept::missing_dms_due(transaction, missing.is_empty())? {
+        for (id, _) in &missing {
+            tracing::info!(conversation = %id, "a DM the instance no longer lists");
+        }
+        return Ok(None);
+    }
+    Ok(Some(missing))
+}
+
+/// After a restore, creates again each DM the instance no longer has (L),
+/// at this device's turn (rule D, among the pair's users and its account's
+/// active devices): `POST /v1/conversations`, which gives the same DM to
+/// every device of the pair; linked at once, then its group created. A
+/// refusal `NOT_FRIENDS` waits for the friendship to change, never in a
+/// loop (minor 4); any other failure tries again later.
+async fn create_missing_dms<I: Instance>(shared: &Arc<Shared<I>>, missing: Vec<(Uuid, Uuid)>) {
+    let me = shared.instance.user();
+    let device = *shared.device.as_bytes();
+    for (earlier, peer) in missing {
+        if lock(&shared.missing_dms_refused).contains(&peer) {
+            continue;
+        }
+        let now_ms = (shared.now)();
+        let known = lock(&shared.missing_dms_after).get(&earlier).copied();
+        let after = match known {
+            Some(after) => after,
+            None => {
+                let own = own_active_devices(shared).await;
+                let rank = rank_without_group(
+                    earlier,
+                    (*me.as_bytes(), device),
+                    &[*me.as_bytes(), *peer.as_bytes()],
+                    own,
+                    false,
+                );
+                let step = RECREATION_RANK_MS
+                    + u64::from(Uuid::new_v4().as_u128() as u16) % RECREATION_JITTER_MS;
+                let after = now_ms.saturating_add(rank.saturating_mul(step));
+                lock(&shared.missing_dms_after).insert(earlier, after);
+                after
+            }
+        };
+        if now_ms < after {
+            list_later(shared, Duration::from_millis(after - now_ms));
+            continue;
+        }
+        match shared.instance.create_dm(peer).await {
+            Ok(created) => {
+                let next = created.conversation_id;
+                let linked = shared
+                    .store
+                    .transaction(move |transaction| {
+                        kept::link_continuation(transaction, next, earlier, now_ms)
+                    })
+                    .await;
+                if let Err(error) = linked {
+                    tracing::warn!(%error, "cannot link a DM created again");
+                }
+                lock(&shared.members).insert(
+                    next,
+                    Members(
+                        created
+                            .members
+                            .iter()
+                            .map(|user| *user.as_bytes())
+                            .collect(),
+                    ),
+                );
+                if created.epoch.is_none() {
+                    shared.send(next, Input::Trigger(Trigger::Reserved));
+                }
+                shared.tell(SyncEvent::Conversation(earlier));
+                shared.tell(SyncEvent::Conversation(next));
+            }
+            Err(ClientError::Api {
+                code: rest::ErrorCode::NotFriends | rest::ErrorCode::Blocked,
+                ..
+            }) => {
+                lock(&shared.missing_dms_refused).insert(peer);
+            }
+            Err(error) => {
+                tracing::warn!(%error, "cannot create a missing DM again");
+                if shared.instance.is_connected() {
+                    list_later(shared, RETRY_MAX);
+                }
+            }
+        }
+    }
+}
+
+/// Reads the list again after `wait`.
+fn list_later<I: Instance>(shared: &Arc<Shared<I>>, wait: Duration) {
+    let again = Arc::clone(shared);
+    spawn(shared, async move {
+        tokio::time::sleep(wait).await;
+        let listing: std::pin::Pin<Box<dyn Future<Output = bool> + Send + '_>> =
+            Box::pin(list(&again));
+        listing.await;
+    });
 }
 
 /// The actor of one conversation: its inputs one at a time, each step in
@@ -1777,6 +1973,9 @@ async fn handle<I: Instance>(
     id: Uuid,
     input: &Input,
 ) -> Result<(), Failure> {
+    if shared.went_back.load(Ordering::Acquire) {
+        return Ok(());
+    }
     tracing::debug!(conversation = %id, step = input.name(), "sync step");
     match input {
         Input::Listed(listed, members) => {
@@ -4038,3 +4237,7 @@ mod join_tests;
 #[cfg(test)]
 #[path = "recreate_tests.rs"]
 mod recreate_tests;
+
+#[cfg(test)]
+#[path = "restore_tests.rs"]
+mod restore_tests;
