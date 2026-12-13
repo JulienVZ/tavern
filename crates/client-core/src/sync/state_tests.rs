@@ -309,6 +309,11 @@ fn creating_the_group() {
             vec![MergePendingCommit { seq: 1 }, UpdateDue]
         )
     );
+    // Created by another device without this one: the list tells it so.
+    assert_eq!(
+        after(&in_state(State::NoGroup), None, Trigger::JoinConversation),
+        (State::NoGroup, vec![ReadList])
+    );
     // Its own commit with a path merged: the leaf's age and count start
     // (task 10c, decision 3, m4).
     let mut counted = conversation.clone();
@@ -1733,4 +1738,24 @@ fn a_later_generation_is_entered_on_every_path() {
         },
     );
     assert_eq!(first.actions, [Read, UpdateDue]);
+}
+
+/// Found by the end-to-end test of a restore: a list read before this
+/// device's recreation was recorded still asks for it, at the generation
+/// the device now holds: nothing, never a recreation again.
+#[test]
+fn a_stale_list_never_asks_for_a_generation_held() {
+    let mut joined = in_state(State::Joined);
+    joined.generation = 1 << 16;
+    let stale = Listed {
+        needs_recreation: true,
+        ..listed(Some((0, 3)), true)
+    };
+    let context = Context {
+        instance_generation: 1,
+        ..context()
+    };
+    let after = step(&joined, None, context, Trigger::Listed(stale));
+    assert_eq!(after.conversation.state, State::Joined);
+    assert!(after.actions.is_empty(), "{:?}", after.actions);
 }

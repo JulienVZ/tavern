@@ -1272,3 +1272,142 @@ async fn an_instance_gone_back_stops_the_sync() {
     sync.stop().await;
     bob_sync.stop().await;
 }
+
+/// Makes the group of `conversation` dead on the server: every leaf near
+/// the end of its KeyPackage's lifetime, never updated as the server sees
+/// it, all removed, none left to commit.
+async fn kill_group(server: &Server, conversation: Uuid) {
+    sqlx::query(
+        "UPDATE conversation_devices SET leaf_expires_at = now() WHERE conversation_id = $1",
+    )
+    .bind(conversation)
+    .execute(&server.state.db)
+    .await
+    .unwrap();
+    removals::check(&server.state, conversation).await.unwrap();
+}
+
+/// How many groups of `generation` the server holds for `conversation`.
+async fn groups_at(server: &Server, conversation: Uuid, generation: i64) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM mls_groups WHERE conversation_id = $1 AND generation = $2",
+    )
+    .bind(conversation)
+    .bind(generation)
+    .fetch_one(&server.state.db)
+    .await
+    .unwrap()
+}
+
+/// Whether `running` holds the line of `generation` in `conversation`.
+async fn has_line(running: &Running, conversation: Uuid, generation: u64) -> bool {
+    running
+        .sync
+        .messages(conversation, None, 10_000)
+        .await
+        .unwrap()
+        .iter()
+        .any(|row| {
+            matches!(
+                row.content,
+                MessageContent::Generation { generation: at, .. } if at == generation
+            )
+        })
+}
+
+/// Plan v2 of 10c, test 2: three devices, Alice's two and Bob's, the group
+/// dead. One recreation on the server; every device in the new group with
+/// its line; messages go on between all three.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL"]
+async fn a_dead_group_of_three_devices_is_recreated_once() {
+    let server = Server::spawn().await;
+    let (alice, _bob, alice_sync, bob_sync, conversation) = joined_dm(&server).await;
+    let store = Arc::new(tavern_client_core::MemoryStore::default());
+    let computer = server.computer(&store, None);
+    let client = sign_in(&computer, &alice.handle).await;
+    let laptop = Person {
+        client,
+        handle: alice.handle.clone(),
+        store,
+        computer,
+    };
+    let laptop_sync = start(&laptop).await;
+    laptop_sync
+        .reaches(conversation, ConversationState::Joined)
+        .await;
+    settled(&alice_sync, &bob_sync, conversation).await;
+    kill_group(&server, conversation).await;
+    until("recreated", Duration::from_secs(180), || async {
+        groups_at(&server, conversation, 1).await == 1
+    })
+    .await;
+    for running in [&alice_sync, &laptop_sync, &bob_sync] {
+        until("in the new group", Duration::from_secs(180), || async {
+            has_line(running, conversation, 1).await
+                && running.state(conversation).await == Some(ConversationState::Joined)
+        })
+        .await;
+    }
+    alice_sync
+        .sync
+        .send_text(conversation, "to both of you")
+        .await
+        .unwrap();
+    bob_sync.reads(conversation, "to both of you").await;
+    laptop_sync.reads(conversation, "to both of you").await;
+    assert_eq!(
+        groups_at(&server, conversation, 1).await,
+        1,
+        "one recreation"
+    );
+    assert_eq!(groups_at(&server, conversation, 2).await, 0);
+    alice_sync.stop().await;
+    laptop_sync.stop().await;
+    bob_sync.stop().await;
+}
+
+/// Plan v2 of 10c, test 6: the DM of users no longer friends dies. Its
+/// recreation's claim is refused: read only, never claimed again in a loop
+/// (no recreation for a minute); friends again, it is recreated.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL"]
+async fn a_dead_dm_between_former_friends_waits_for_the_friendship() {
+    let server = Server::spawn().await;
+    let (alice, bob, alice_sync, bob_sync, conversation) = joined_dm(&server).await;
+    alice.client.remove_friend(bob.user_id()).await.unwrap();
+    kill_group(&server, conversation).await;
+    // Each claim refused: read only, waiting for the friendship.
+    for running in [&alice_sync, &bob_sync] {
+        until("refused, read only", Duration::from_secs(120), || async {
+            running
+                .sync
+                .conversation(conversation)
+                .await
+                .unwrap()
+                .is_some_and(|view| {
+                    view.state == ConversationState::NeedsRecreation && view.read_only
+                })
+        })
+        .await;
+    }
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert_eq!(
+        groups_at(&server, conversation, 1).await,
+        0,
+        "no recreation"
+    );
+    befriend(&alice, &bob).await;
+    until("recreated", Duration::from_secs(180), || async {
+        groups_at(&server, conversation, 1).await == 1
+    })
+    .await;
+    for running in [&alice_sync, &bob_sync] {
+        running
+            .reaches(conversation, ConversationState::Joined)
+            .await;
+    }
+    settled(&alice_sync, &bob_sync, conversation).await;
+    alice_sync.stop().await;
+    bob_sync.stop().await;
+}

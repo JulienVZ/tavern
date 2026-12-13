@@ -479,6 +479,12 @@ fn needs_recreation(
     ) else {
         return Step::stay(&next);
     };
+    // A target this device holds already, or one before it: a list read
+    // before its recreation (or another's) was recorded; the next reading
+    // tells (found by the end-to-end test of a restore).
+    if target <= conversation.generation {
+        return Step::stay(&next);
+    }
     let same = conversation
         .recreation
         .is_some_and(|recreation| recreation.target == target);
@@ -887,6 +893,10 @@ pub(crate) fn step(
             }
         },
         (State::NoGroup, Trigger::Welcome) => Step::to(conversation, state, &[JoinByWelcome]),
+        // Created without this device (it had no KeyPackage then, after a
+        // restore for one): the list shows the group, and the device joins
+        // by itself (found by the end-to-end test of a restore, task 10c).
+        (State::NoGroup, Trigger::JoinConversation) => Step::to(conversation, state, &[ReadList]),
         // A creation that could not be made (review of a19dd6d..a8b802d, 6):
         // tried again after a change of circumstances, at most once a day,
         // or when the user asks.

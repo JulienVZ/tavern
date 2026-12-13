@@ -20,12 +20,13 @@ use std::time::Duration;
 use tavern_client_core::local::ProfileLock;
 use tavern_client_core::{
     ConversationState, CrashPoint, FaultCommit, InstanceClient, InstanceUrl, MemoryStore,
-    SyncEngine,
+    MessageContent, SyncEngine,
 };
 use tavern_e2e_tests::Server;
 use tavern_e2e_tests::messaging::{
     Person, Running, befriend, dm, person, sign_in, start, start_with, until,
 };
+use tavern_server::removals;
 use uuid::Uuid;
 
 const LIMIT: Duration = Duration::from_secs(120);
@@ -647,6 +648,221 @@ async fn row_10_killed_after_a_member_s_commit_accepted() {
     .await
     .unwrap();
     assert_eq!(stored, 1, "her update, once, at {commit_seq}");
+    alice_sync.stop().await;
+    bob_sync.stop().await;
+}
+
+// --- Task 10c: a recreation ----------------------------------------------------
+
+/// Makes the group of `conversation` dead on the server: every leaf near
+/// the end of its KeyPackage's lifetime, never updated as the server sees
+/// it, all removed, none left to commit.
+async fn kill_group(server: &Server, conversation: Uuid) {
+    sqlx::query(
+        "UPDATE conversation_devices SET leaf_expires_at = now() WHERE conversation_id = $1",
+    )
+    .bind(conversation)
+    .execute(&server.state.db)
+    .await
+    .unwrap();
+    removals::check(&server.state, conversation).await.unwrap();
+}
+
+/// How many groups of `generation` the server holds for `conversation`.
+async fn groups_at(server: &Server, conversation: Uuid, generation: i64) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM mls_groups WHERE conversation_id = $1 AND generation = $2",
+    )
+    .bind(conversation)
+    .bind(generation)
+    .fetch_one(&server.state.db)
+    .await
+    .unwrap()
+}
+
+/// The generation lines of `conversation` on `running`'s device.
+async fn generation_lines(running: &Running, conversation: Uuid) -> usize {
+    running
+        .sync
+        .messages(conversation, None, 10_000)
+        .await
+        .unwrap()
+        .iter()
+        .filter(|row| matches!(row.content, MessageContent::Generation { .. }))
+        .count()
+}
+
+/// After a recreation crashed and Alice's engine started again: her
+/// recreation sent again as the same bytes and accepted once (its
+/// original acknowledgement when it was accepted before), the generation
+/// held, one line; Bob, back, joins by its Welcome; messages go on.
+async fn recreated_once(
+    server: &Server,
+    bob: &Person,
+    alice_sync: &Running,
+    conversation: Uuid,
+) -> Running {
+    until("recreated", LIMIT, || async {
+        groups_at(server, conversation, 1).await == 1
+    })
+    .await;
+    alice_sync
+        .reaches(conversation, ConversationState::Joined)
+        .await;
+    let creations: Vec<String> = alice_sync
+        .sync
+        .commits_sent()
+        .into_iter()
+        .filter(|sent| sent.kind == FaultCommit::Creation)
+        .map(|sent| sent.outcome)
+        .collect();
+    assert_eq!(creations, ["accepted"], "the same bytes, once");
+    assert_eq!(generation_lines(alice_sync, conversation).await, 1);
+    let bob_sync = start(bob).await;
+    bob_sync
+        .reaches(conversation, ConversationState::Joined)
+        .await;
+    settled(alice_sync, &bob_sync, conversation).await;
+    assert_eq!(
+        groups_at(server, conversation, 1).await,
+        1,
+        "one recreation"
+    );
+    bob_sync
+}
+
+/// Plan v2 of 10c, section 7: a recreation kept (the old group deleted),
+/// not sent. At the restart the same bytes are sent, accepted once; no
+/// claim again.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL"]
+async fn row_14_a_recreation_kept_and_not_sent() {
+    let server = Server::spawn().await;
+    let (alice, bob, alice_sync, bob_sync, conversation) = joined(&server).await;
+    // Bob away: Alice alone recreates.
+    bob_sync.stop().await;
+    alice_sync
+        .sync
+        .crash_at(CrashPoint::CommitKept(FaultCommit::Creation));
+    kill_group(&server, conversation).await;
+    let alice_sync = crash_and_restart(&alice, alice_sync).await;
+    let bob_sync = recreated_once(&server, &bob, &alice_sync, conversation).await;
+    alice_sync.stop().await;
+    bob_sync.stop().await;
+}
+
+/// The environment variable that makes [`child_recreation`] play its part.
+const CHILD_RECREATION: &str = "TAVERN_E2E_CRASH_CHILD_RECREATION";
+
+/// The child process's part (nothing without [`CHILD_RECREATION`]): Alice
+/// signed in again from her secrets; once connected, she says so; her
+/// recreation of the dead group accepted, she stops before writing its
+/// acknowledgement. The parent then kills the process.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL"]
+async fn child_recreation() {
+    let Ok(path) = std::env::var(CHILD_RECREATION) else {
+        return;
+    };
+    let (addr, data, entries) = parse_config(&std::fs::read_to_string(path).unwrap());
+    let store = Arc::new(MemoryStore::from_entries(entries));
+    let url = InstanceUrl::parse(&format!("http://{addr}")).unwrap();
+    let lock = Arc::new(ProfileLock::acquire(&data, None).unwrap());
+    let computer = InstanceClient::new(url, store, lock).unwrap();
+    let client = computer.resume().await.unwrap().unwrap().client;
+    let (sync, mut events) = client.start_sync().await.unwrap();
+    sync.crash_at(CrashPoint::CommitAccepted(FaultCommit::Creation));
+    tokio::spawn(async move { while events.recv().await.is_some() {} });
+    tokio::time::timeout(LIMIT, async {
+        while !sync.gateway().is_connected() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    writeln!(std::io::stdout(), "CHILD CONNECTED").unwrap();
+    std::io::stdout().flush().unwrap();
+    tokio::time::timeout(LIMIT, async {
+        while sync.crashed().await != CrashPoint::CommitAccepted(FaultCommit::Creation) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    writeln!(std::io::stdout(), "CHILD CRASHED").unwrap();
+    std::io::stdout().flush().unwrap();
+    // Killed here.
+    std::future::pending::<()>().await;
+}
+
+/// Plan v2 of 10c, section 7, a real `kill -9`: Alice's recreation of the
+/// dead group accepted, the process killed before it wrote the
+/// acknowledgement. At the restart the same bytes get the original
+/// acknowledgement: merged, one recreation, one line.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL"]
+async fn row_15_killed_after_a_recreation_accepted() {
+    let server = Server::spawn().await;
+    let (alice, bob, alice_sync, bob_sync, conversation) = joined(&server).await;
+    bob_sync.stop().await;
+    alice_sync.stop().await;
+    // Alice's computer handed to the child process.
+    let data = server.local_data(&alice.store);
+    let config = child_config(server.addr, &data, &alice.store);
+    let handle = alice.handle.clone();
+    let entries = alice.store.entries();
+    server.release(&alice.store, None);
+    drop(alice);
+    let config_file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(config_file.path(), config).unwrap();
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            "child_recreation",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(CHILD_RECREATION, config_file.path())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines();
+    let next = move |lines: &mut std::io::Lines<std::io::BufReader<std::process::ChildStdout>>,
+                     marker: &'static str| {
+        for line in lines.by_ref() {
+            if line.unwrap().contains(marker) {
+                return;
+            }
+        }
+        panic!("the child ended before {marker}");
+    };
+    let mut lines = tokio::task::spawn_blocking(move || {
+        next(&mut lines, "CHILD CONNECTED");
+        lines
+    })
+    .await
+    .unwrap();
+    kill_group(&server, conversation).await;
+    tokio::task::spawn_blocking(move || next(&mut lines, "CHILD CRASHED"))
+        .await
+        .unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert_eq!(groups_at(&server, conversation, 1).await, 1, "accepted");
+
+    // Alice's computer again, here, on what the killed process left.
+    let store = Arc::new(MemoryStore::from_entries(entries));
+    let computer = server.computer_in(&store, &data);
+    let client = computer.resume().await.unwrap().unwrap().client;
+    let alice = Person {
+        client,
+        handle,
+        store,
+        computer,
+    };
+    let alice_sync = start(&alice).await;
+    let bob_sync = recreated_once(&server, &bob, &alice_sync, conversation).await;
     alice_sync.stop().await;
     bob_sync.stop().await;
 }
