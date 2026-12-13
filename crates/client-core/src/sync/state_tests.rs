@@ -309,6 +309,17 @@ fn creating_the_group() {
             vec![MergePendingCommit { seq: 1 }, UpdateDue]
         )
     );
+    // Its own commit with a path merged: the leaf's age and count start
+    // (task 10c, decision 3, m4).
+    let mut counted = conversation.clone();
+    counted.sent_since_update = 7;
+    let won = step_of(
+        &counted,
+        pending,
+        Trigger::CommitAnswered(Answer::Accepted { seq: 1 }),
+    );
+    assert_eq!(won.conversation.leaf_updated_at_ms, Some(NOW_MS));
+    assert_eq!(won.conversation.sent_since_update, 0);
     // Review of v2, d: won, the Welcome that waited is dropped by the rules
     // of the inbox.
     assert_eq!(
@@ -1376,6 +1387,7 @@ fn its_own_recreation_answered() {
     assert_eq!(won.conversation.generation, 1);
     assert_eq!(won.conversation.cursor, 70);
     assert_eq!(won.conversation.recreation, None);
+    assert_eq!(won.conversation.leaf_updated_at_ms, Some(NOW_MS));
     assert_eq!(
         won.actions,
         [

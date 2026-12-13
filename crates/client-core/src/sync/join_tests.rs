@@ -962,3 +962,41 @@ async fn a_refused_reading_of_the_old_sequence_is_tried_again() {
     );
     stop(running.engine).await;
 }
+
+/// The CI failure of `row_2_a_welcome_kept_and_not_acknowledged` (commit 5
+/// of task 10c): at a connection, the Welcome the instance replays is
+/// written before the pass's list is read, and this engine does not know
+/// the conversation's members yet. It waits for them (the pass then hands
+/// the Welcome to the rules of the inbox): never joined against an empty
+/// roster, which would make every leaf an unexpected participant, an
+/// alarm.
+#[tokio::test(start_paused = true)]
+async fn a_welcome_before_the_list_waits_for_the_members() {
+    let dm = Dm::new().await;
+    let welcome = dm.welcome_from_bob_at(OTHER, 0, true).await;
+    let instance = FakeInstance::of(&dm);
+    instance.takes_commits.store(true, Ordering::Release);
+    *instance.conversations.lock().unwrap() = vec![dm.listed_other(OTHER).await];
+    *instance.list_delay.lock().unwrap() = Duration::from_secs(5);
+    instance.sequenced(
+        OTHER.as_bytes(),
+        0,
+        proto::MessageKind::Commit,
+        b"the creation",
+    );
+    let running = start(&dm, &instance);
+    running.gateway.send(connected(9)).await.unwrap();
+    running
+        .gateway
+        .send(welcome_event(OTHER, welcome, 1))
+        .await
+        .unwrap();
+    until("joined", || async {
+        kept_other(&dm, OTHER)
+            .await
+            .is_some_and(|other| other.state == State::Joined)
+    })
+    .await;
+    assert!(alarms_of(&dm, OTHER).await.is_empty());
+    stop(running.engine).await;
+}

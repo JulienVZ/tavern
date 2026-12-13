@@ -631,6 +631,8 @@ pub(crate) struct FakeInstance {
     /// How many reads of the account's devices fail next, and how many
     /// were made.
     pub(crate) own_devices_failing: AtomicUsize,
+    /// How long each reading of the list takes.
+    pub(crate) list_delay: Mutex<std::time::Duration>,
     /// The DM `POST /v1/conversations` gives, listed once created; the
     /// errors it gets first, in turn; and each call, with its user.
     pub(crate) created_dm: Mutex<Option<rest::Conversation>>,
@@ -869,6 +871,10 @@ impl Instance for FakeInstance {
     }
 
     async fn conversations(&self) -> Result<Vec<rest::Conversation>, ClientError> {
+        let delay = *self.list_delay.lock().unwrap();
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
         let sent = self.requests.lock().unwrap().len();
         self.lists.lock().unwrap().push(sent);
         if let Some((from, list)) = self.list_from.lock().unwrap().clone()

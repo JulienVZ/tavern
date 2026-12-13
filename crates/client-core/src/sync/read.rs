@@ -49,6 +49,9 @@ pub(crate) struct Read {
     /// In neutral mode, a message of a later generation of the conversation
     /// was found: the old sequence ends before it.
     pub(crate) ended: bool,
+    /// Messages of this device found in the sequence, their
+    /// acknowledgement lost: sent (decision 3 of task 10c counts them).
+    pub(crate) delivered: u32,
 }
 
 /// Who is reading, and the group it expects.
@@ -86,6 +89,7 @@ pub(crate) fn read_batch<R: Roster>(
         superseded_pending: false,
         removal_proposed: false,
         ended: false,
+        delivered: 0,
     };
     // A device being removed reads up to its removal, no further (the old
     // sequence is read to its end).
@@ -189,6 +193,7 @@ pub(crate) fn read_batch<R: Roster>(
                         reader.device,
                         message.server_time_ms,
                     )?;
+                    read.delivered += 1;
                 }
             }
             proto::MessageKind::Application => {

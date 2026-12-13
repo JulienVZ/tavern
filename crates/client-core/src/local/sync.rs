@@ -1601,6 +1601,23 @@ pub(crate) fn unanswered_reports_to_send(
         .map_err(|error| database(&error))
 }
 
+/// This device's own commit with a path merged in `conversation`: its
+/// leaf is new (decision 3 of task 10c, m4).
+pub(crate) fn leaf_updated(
+    connection: &Connection,
+    conversation: Uuid,
+    now_ms: u64,
+) -> Result<(), LocalStoreError> {
+    connection
+        .execute(
+            "UPDATE conversations SET leaf_updated_at_ms = ?2, sent_since_update = 0 \
+             WHERE conversation_id = ?1",
+            params![conversation.as_bytes().as_slice(), int(now_ms)],
+        )
+        .map(|_| ())
+        .map_err(|error| database(&error))
+}
+
 // --- Continued DMs (task 10c, L) ---
 
 /// The name, in `client_state`, of the instance generation of a restore

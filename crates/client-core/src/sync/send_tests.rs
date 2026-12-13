@@ -1006,3 +1006,73 @@ async fn an_acknowledged_commit_is_never_sent_again() {
     assert_eq!(instance.submitted.lock().unwrap().len(), 1, "sent once");
     stop(running.engine).await;
 }
+
+/// Alice's conversation, her leaf updated `age` ago and `sent` messages
+/// sent since.
+async fn leaf_aged(dm: &mut Dm, age: u64, sent: u32) {
+    updated(dm).await;
+    let mut conversation = kept_conversation(dm).await.unwrap();
+    conversation.leaf_updated_at_ms = Some(NOW_MS - age);
+    conversation.sent_since_update = sent;
+    dm.alice
+        .store
+        .transaction(move |transaction| kept::put_conversation(transaction, &conversation, NOW_MS))
+        .await
+        .unwrap();
+}
+
+/// Its update merged: the leaf's age and count start again (m4).
+async fn leaf_renewed(dm: &Dm, instance: &FakeInstance) {
+    until("updated and merged", || async {
+        kept_conversation(dm).await.is_some_and(|kept| {
+            kept.leaf_updated_at_ms.is_some_and(|at| at >= NOW_MS)
+                && kept.sent_since_update == 0
+                && kept.cursor == instance.sequence.lock().unwrap().len() as u64
+        })
+    })
+    .await;
+    assert_eq!(instance.submitted.lock().unwrap().len(), 1, "one update");
+}
+
+/// Task 10c, decision 3: a leaf updated 7 days ago is updated at the next
+/// connection's pass.
+#[tokio::test(start_paused = true)]
+async fn a_leaf_seven_days_old_is_updated() {
+    let mut dm = Dm::new().await;
+    leaf_aged(&mut dm, state::LEAF_PERIOD_MS, 0).await;
+    let (running, instance) = running(&dm).await;
+    leaf_renewed(&dm, &instance).await;
+    stop(running.engine).await;
+}
+
+/// Decision 3: checked every 24 hours too, connected or not: younger than
+/// 7 days at the pass, due a day later.
+#[tokio::test(start_paused = true)]
+async fn a_leaf_is_checked_every_day() {
+    let mut dm = Dm::new().await;
+    leaf_aged(&mut dm, state::LEAF_PERIOD_MS - 12 * 3_600_000, 0).await;
+    let (running, instance) = running(&dm).await;
+    tokio::time::sleep(Duration::from_secs(3600)).await;
+    assert!(instance.submitted.lock().unwrap().is_empty(), "not yet");
+    tokio::time::sleep(Duration::from_secs(24 * 3600)).await;
+    leaf_renewed(&dm, &instance).await;
+    stop(running.engine).await;
+}
+
+/// Decision 3: the hundredth message this device sent makes the update
+/// due; the count starts again once it is merged.
+#[tokio::test(start_paused = true)]
+async fn a_leaf_is_updated_after_a_hundred_messages() {
+    let mut dm = Dm::new().await;
+    leaf_aged(&mut dm, 0, state::MESSAGES_PER_UPDATE - 1).await;
+    let (running, instance) = running(&dm).await;
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert!(instance.submitted.lock().unwrap().is_empty(), "not yet");
+    running
+        .engine
+        .send_text(CONVERSATION, b"the hundredth".to_vec())
+        .await
+        .unwrap();
+    leaf_renewed(&dm, &instance).await;
+    stop(running.engine).await;
+}

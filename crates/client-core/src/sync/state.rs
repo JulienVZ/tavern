@@ -250,16 +250,8 @@ pub(crate) enum Trigger {
     AlarmLifted,
     /// The time to check the leaf's age has come (every 24 hours, and at
     /// each `Connected`).
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "produced from commit 5 of task 10c")
-    )]
     LeafCheck,
     /// The instance accepted a message this device sent.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "produced from commit 5 of task 10c")
-    )]
     MessageSent,
 }
 
@@ -393,6 +385,16 @@ impl Step {
             actions: actions.to_vec(),
         }
     }
+}
+
+/// Whether this device's leaf is due for an update (decision 3 of task
+/// 10c): never updated as far as it knows, updated 7 days ago or more, or
+/// 100 messages sent since.
+pub(crate) fn leaf_due(conversation: &Conversation, now_ms: u64) -> bool {
+    conversation
+        .leaf_updated_at_ms
+        .is_none_or(|at| now_ms >= at.saturating_add(LEAF_PERIOD_MS))
+        || conversation.sent_since_update >= MESSAGES_PER_UPDATE
 }
 
 /// The epoch of the group the list shows, if any.
@@ -924,6 +926,9 @@ pub(crate) fn step(
             next.recreation = None;
             next.left = None;
             next.creations_refused = 0;
+            // Its own commit with a path, merged (decision 3, m4).
+            next.leaf_updated_at_ms = Some(context.now_ms);
+            next.sent_since_update = 0;
             next.cursor = seq;
             next.acked_seq = next.acked_seq.min(seq);
             Step::to(
@@ -1027,6 +1032,9 @@ pub(crate) fn step(
             // Its creation won: a Welcome that waited for it is dropped.
             let mut next = conversation.clone();
             next.creations_refused = 0;
+            // Its own commit with a path, merged (decision 3, m4).
+            next.leaf_updated_at_ms = Some(context.now_ms);
+            next.sent_since_update = 0;
             next.cursor = seq;
             next.acked_seq = next.acked_seq.min(seq);
             Step::to(
@@ -1182,10 +1190,7 @@ pub(crate) fn step(
         // The leaf at least every 7 days, and after 100 messages this device
         // sent (decision 3 of task 10c).
         (State::Joined, Trigger::LeafCheck) => {
-            if conversation
-                .leaf_updated_at_ms
-                .is_none_or(|at| context.now_ms >= at.saturating_add(LEAF_PERIOD_MS))
-            {
+            if leaf_due(conversation, context.now_ms) {
                 Step::to(conversation, state, &[UpdateDue])
             } else {
                 Step::stay(conversation)

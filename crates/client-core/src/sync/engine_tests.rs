@@ -40,6 +40,9 @@ pub(super) async fn joined(dm: &Dm) {
     let mut conversation = Conversation::new(CONVERSATION, State::Joined, NOW_MS);
     conversation.cursor = 1;
     conversation.acked_seq = 1;
+    // Its leaf updated as it joined: not due before 7 days (task 10c,
+    // decision 3).
+    conversation.leaf_updated_at_ms = Some(NOW_MS);
     dm.alice
         .store
         .transaction(move |transaction| kept::put_conversation(transaction, &conversation, NOW_MS))

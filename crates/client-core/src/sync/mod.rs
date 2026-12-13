@@ -459,6 +459,12 @@ enum Keyring {
     /// They could not be read now (the instance or the store failed): to
     /// try again.
     Unreadable,
+    /// The conversation's members are not known yet (no list read since
+    /// the engine started): it waits for the pass, which reads the list
+    /// then hands the conversation its readings and what waits (the CI
+    /// failure of `row_2_a_welcome_kept_and_not_acknowledged`). Never an
+    /// empty roster, against which every leaf would be foreign: an alarm.
+    MembersUnknown,
 }
 
 /// What is tried again later and later while the gateway stays connected,
@@ -638,6 +644,7 @@ impl<I: Instance> Engine<I> {
             read_events(Arc::clone(&shared), gateway_events, answered),
         );
         spawn(&shared, acknowledge(Arc::clone(&shared)));
+        spawn(&shared, leaf_timer(Arc::clone(&shared)));
         spawn(&shared, relay(Arc::clone(&shared), events));
         (Self { shared, stop }, received)
     }
@@ -1204,7 +1211,7 @@ impl<I: Instance> Shared<I> {
     ) -> Option<Keys> {
         match self.roster(id, members).await {
             Keyring::Keys(keys) => Some(keys),
-            Keyring::Unavailable => None,
+            Keyring::Unavailable | Keyring::MembersUnknown => None,
             Keyring::Unreadable => {
                 self.retry(id, kind, again);
                 None
@@ -1212,8 +1219,12 @@ impl<I: Instance> Shared<I> {
         }
     }
 
-    /// The identity keys of `members`, read once.
+    /// The identity keys of `members`, read once; none while the
+    /// conversation's members are not known.
     async fn roster(self: &Arc<Self>, id: Uuid, members: &Members) -> Keyring {
+        if !lock(&self.members).contains_key(&id) {
+            return Keyring::MembersUnknown;
+        }
         let missing: Vec<Uuid> = {
             let keys = lock(&self.keys);
             members
@@ -1862,6 +1873,44 @@ async fn create_missing_dms<I: Instance>(shared: &Arc<Shared<I>>, missing: Vec<(
     }
 }
 
+/// How often each leaf's age is checked, whatever the connection.
+const LEAF_CHECK_INTERVAL: Duration = Duration::from_secs(24 * 3600);
+
+/// Checks each leaf's age every 24 hours, the first a day from now: due,
+/// its update is built, and sent once connected (decision 3 of task 10c).
+/// Each connection checks it too: the pass's `Flush` builds a member's
+/// commit, an update when the leaf is due (`build`).
+async fn leaf_timer<I: Instance>(shared: Arc<Shared<I>>) {
+    let mut ticks = tokio::time::interval_at(
+        tokio::time::Instant::now() + LEAF_CHECK_INTERVAL,
+        LEAF_CHECK_INTERVAL,
+    );
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        ticks.tick().await;
+        check_leaves(&shared).await;
+    }
+}
+
+/// Each conversation where this device is a member checks its leaf's age:
+/// due, its update is built (sent once connected).
+async fn check_leaves<I: Instance>(shared: &Arc<Shared<I>>) {
+    let joined = shared
+        .store
+        .transaction(|transaction| kept::conversations(transaction))
+        .await;
+    match joined {
+        Ok(conversations) => {
+            for conversation in conversations {
+                if conversation.state == State::Joined {
+                    shared.send(conversation.id, Input::Trigger(Trigger::LeafCheck));
+                }
+            }
+        }
+        Err(error) => tracing::warn!(%error, "cannot read the conversations to check the leaves"),
+    }
+}
+
 /// Reads the list again after `wait`.
 fn list_later<I: Instance>(shared: &Arc<Shared<I>>, wait: Duration) {
     let again = Arc::clone(shared);
@@ -2223,13 +2272,14 @@ async fn read_messages<I: Instance>(
     let members = lock(&shared.members).get(&id).cloned().unwrap_or_default();
     let roster = match shared.roster(id, &members).await {
         Keyring::Keys(keys) => keys,
-        Keyring::Unavailable => return Ok(Batch::KeyUnavailable),
+        // Both wait for the next pass, which reads the list first.
+        Keyring::Unavailable | Keyring::MembersUnknown => return Ok(Batch::KeyUnavailable),
         Keyring::Unreadable => return Ok(Batch::KeysUnreadable),
     };
     let before = current.cursor;
     let (current, messages) = (current.clone(), messages.to_vec());
     let (device, now_ms, minor) = (shared.device, (shared.now)(), shared.known());
-    let (read, transitioned) = shared
+    let (read, sent, transitioned) = shared
         .store
         .transaction(move |transaction| {
             let pending = kept::pending_commit(transaction, id)?;
@@ -2248,6 +2298,25 @@ async fn read_messages<I: Instance>(
             if read.merged_pending || read.superseded_pending {
                 kept::drop_pending_commit(transaction, id)?;
             }
+            // Its own commit merged: a commit with a path (an update, or
+            // the server's removals), its leaf new (decision 3, m4).
+            if read.merged_pending {
+                kept::leaf_updated(transaction, id, now_ms)?;
+            }
+            // Its messages found in the sequence, their acknowledgement
+            // lost: sent, counted (decision 3).
+            let mut sent = Vec::new();
+            if !neutral {
+                for _ in 0..read.delivered {
+                    sent.push(transition(
+                        transaction,
+                        id,
+                        Trigger::MessageSent,
+                        minor,
+                        now_ms,
+                    )?);
+                }
+            }
             // What stops the batch, or a commit to build again once the
             // batch is read (never in neutral mode), in its transaction.
             let trigger = read
@@ -2257,10 +2326,13 @@ async fn read_messages<I: Instance>(
                 Some(trigger) => Some(transition(transaction, id, trigger, minor, now_ms)?),
                 None => None,
             };
-            Ok::<_, Failure>((read, transitioned))
+            Ok::<_, Failure>((read, sent, transitioned))
         })
         .await?;
     shared.crash_point(CrashPoint::BatchRead).await;
+    for (before, step) in sent {
+        perform(shared, id, &before, step);
+    }
     if read.written > 0 || read.cursor > before {
         shared.tell(SyncEvent::Conversation(id));
         shared.acks.notify_one();
@@ -3151,11 +3223,14 @@ async fn build<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid) -> Result<bool, F
                     return Ok(Built::Nothing);
                 }
                 let epoch = group.epoch();
-                let commit = if group.own_leaf_from_key_package() {
-                    group.self_update(provider, signer, &roster).map(Some)
-                } else {
-                    group.commit_pending_proposals(provider, signer, &roster)
-                };
+                // A leaf made from a KeyPackage, or due (decision 3 of
+                // task 10c): updated, with the removals that wait.
+                let commit =
+                    if group.own_leaf_from_key_package() || state::leaf_due(&current, now_ms) {
+                        group.self_update(provider, signer, &roster).map(Some)
+                    } else {
+                        group.commit_pending_proposals(provider, signer, &roster)
+                    };
                 match commit {
                     Ok(Some(commit)) => Ok(Built::Commit(epoch, commit)),
                     Ok(None) | Err(MlsError::BeingRemoved) => Ok(Built::Nothing),
@@ -3562,22 +3637,29 @@ async fn sent<I: Instance>(
         Ok(ServerPayload::SendMessageAck(ack)) => {
             shared.crash_point(CrashPoint::MessageAccepted).await;
             let local = entry.id;
-            shared
+            let (now_ms, minor) = ((shared.now)(), shared.known());
+            let sent = shared
                 .store
                 .transaction(move |transaction| {
-                    // Found in the sequence meanwhile, it is there already.
-                    if kept::outbox_entry(transaction, local)?.is_some() {
-                        kept::deliver_outbox(
-                            transaction,
-                            local,
-                            ack.seq,
-                            device,
-                            ack.server_time_ms,
-                        )?;
+                    // Found in the sequence meanwhile, it is there already
+                    // (and counted then).
+                    if kept::outbox_entry(transaction, local)?.is_none() {
+                        return Ok(None);
                     }
-                    Ok::<_, LocalStoreError>(())
+                    kept::deliver_outbox(transaction, local, ack.seq, device, ack.server_time_ms)?;
+                    // Counted for the leaf's update (decision 3).
+                    Ok::<_, Failure>(Some(transition(
+                        transaction,
+                        id,
+                        Trigger::MessageSent,
+                        minor,
+                        now_ms,
+                    )?))
                 })
                 .await?;
+            if let Some((before, step)) = sent {
+                perform(shared, id, &before, step);
+            }
             shared.tell(SyncEvent::Conversation(id));
             Ok(true)
         }
