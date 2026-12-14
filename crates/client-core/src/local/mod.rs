@@ -549,7 +549,7 @@ impl LocalStore {
 
 /// Tests only (`test-faults`): SQL on the store, to set up what a test
 /// needs (a state rolled back, a date moved) and to read what it checks.
-#[cfg(feature = "test-faults")]
+#[cfg(any(test, feature = "test-faults"))]
 impl LocalStore {
     /// Runs `sql` in one transaction.
     pub async fn execute_for_tests(&self, sql: &str) -> Result<(), LocalStoreError> {
