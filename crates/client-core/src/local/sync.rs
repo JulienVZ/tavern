@@ -225,6 +225,22 @@ pub(crate) struct Conversation {
     /// The generation this device left for a later one, and why if known:
     /// until the line of the new generation is written.
     pub(crate) left: Option<(u64, Option<RecreationCause>)>,
+    /// A certificate of a later version than this client reads stops it
+    /// (issue #13): it waits for an update of the client.
+    pub(crate) client_outdated: Option<Outdated>,
+    /// The user kept the pinned keys while this device held this generation
+    /// (task 11, C1): no generation up to it is joined again; a recreation
+    /// with the pinned keys, or a later generation, follows.
+    pub(crate) recreate_pinned: Option<u64>,
+}
+
+/// Since when a conversation waits for an update of the client (issue #13).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Outdated {
+    pub(crate) since_ms: u64,
+    /// When the first message this device cannot read was sent, or its
+    /// Welcome received: the instance keeps it for the retention from then.
+    pub(crate) from_ms: Option<u64>,
 }
 
 impl Conversation {
@@ -251,6 +267,8 @@ impl Conversation {
             sent_since_update: 0,
             continuation_of: None,
             left: None,
+            client_outdated: None,
+            recreate_pinned: None,
         }
     }
 }
@@ -276,7 +294,8 @@ const CONVERSATION_COLUMNS: &str = "conversation_id, state, removal_seq, broken_
     creations_refused, leaf_updated_at_ms, report, report_sends, report_retry_at_ms, \
     created_at_ms, recreation_requested, creations_reset_at_ms, recreation_target, \
     recreation_cause, recreation_not_before_ms, recreation_old_read, resync_retry, \
-    sent_since_update, continuation_of, left_generation, left_cause";
+    sent_since_update, continuation_of, left_generation, left_cause, \
+    client_outdated_since_ms, client_outdated_from_ms, recreate_pinned, alarm_generation";
 
 fn conversation_row(row: &Row<'_>) -> rusqlite::Result<Conversation> {
     let id: Vec<u8> = row.get(0)?;
@@ -346,6 +365,18 @@ fn conversation_row(row: &Row<'_>) -> rusqlite::Result<Conversation> {
             )),
             None => None,
         },
+        client_outdated: match row.get::<_, Option<i64>>(28)? {
+            Some(since) => Some(Outdated {
+                since_ms: unsigned(since)?,
+                from_ms: row.get::<_, Option<i64>>(29)?.map(unsigned).transpose()?,
+            }),
+            None => None,
+        },
+        recreate_pinned: match (row.get::<_, bool>(30)?, row.get::<_, Option<i64>>(31)?) {
+            (true, Some(generation)) => Some(unsigned(generation)?),
+            (false, None) => None,
+            _ => return Err(rusqlite::Error::InvalidQuery),
+        },
     })
 }
 
@@ -404,7 +435,8 @@ pub(crate) fn put_conversation(
             &format!(
                 "INSERT INTO conversations ({CONVERSATION_COLUMNS}, updated_at_ms) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, \
-                         ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29) \
+                         ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, \
+                         ?30, ?31, ?32, ?33) \
                  ON CONFLICT (conversation_id) DO UPDATE SET \
                      state = excluded.state, removal_seq = excluded.removal_seq, \
                      broken_cause = excluded.broken_cause, generation = excluded.generation, \
@@ -427,6 +459,10 @@ pub(crate) fn put_conversation(
                      continuation_of = excluded.continuation_of, \
                      left_generation = excluded.left_generation, \
                      left_cause = excluded.left_cause, \
+                     client_outdated_since_ms = excluded.client_outdated_since_ms, \
+                     client_outdated_from_ms = excluded.client_outdated_from_ms, \
+                     recreate_pinned = excluded.recreate_pinned, \
+                     alarm_generation = excluded.alarm_generation, \
                      updated_at_ms = excluded.updated_at_ms"
             ),
             params![
@@ -476,6 +512,15 @@ pub(crate) fn put_conversation(
                     .left
                     .and_then(|(_, cause)| cause)
                     .map(RecreationCause::code),
+                conversation
+                    .client_outdated
+                    .map(|outdated| int(outdated.since_ms)),
+                conversation
+                    .client_outdated
+                    .and_then(|outdated| outdated.from_ms)
+                    .map(int),
+                conversation.recreate_pinned.is_some(),
+                conversation.recreate_pinned.map(int),
                 int(now_ms),
             ],
         )
@@ -1337,6 +1382,15 @@ pub(crate) enum AlarmCause {
     UnknownProposal,
     /// A commit the server should have refused.
     InvalidCommit,
+    /// A device seen before shows up with another key (task 11, P).
+    DeviceChanged,
+    /// A user's identity key is served differently from the one pinned, or
+    /// a leaf is certified by such a key (task 11, I).
+    IdentityChanged,
+    /// This account's own identity key is served differently from the one
+    /// pinned at the unlock of the root secret (task 11, S): an alarm of the
+    /// account, never of a conversation.
+    OwnIdentityChanged,
 }
 
 impl AlarmCause {
@@ -1346,19 +1400,26 @@ impl AlarmCause {
             Self::Policy => 2,
             Self::UnknownProposal => 3,
             Self::InvalidCommit => 4,
+            Self::DeviceChanged => 5,
+            Self::IdentityChanged => 6,
+            Self::OwnIdentityChanged => 7,
         }
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "read by the alarm's screen, task 11 of M2")
-    )]
+    /// Whether only keeping the pinned key lifts it (task 11, D3').
+    pub(crate) fn kept_only(self) -> bool {
+        matches!(self, Self::DeviceChanged | Self::IdentityChanged)
+    }
+
     fn from_code(code: i64) -> Option<Self> {
         Some(match code {
             1 => Self::Leaf,
             2 => Self::Policy,
             3 => Self::UnknownProposal,
             4 => Self::InvalidCommit,
+            5 => Self::DeviceChanged,
+            6 => Self::IdentityChanged,
+            7 => Self::OwnIdentityChanged,
             _ => return None,
         })
     }
@@ -1377,28 +1438,157 @@ pub(crate) struct AlarmRecord {
     pub(crate) lifted: bool,
 }
 
-/// Records an alarm of `conversation`, in the transaction of the
-/// transition it causes.
+/// Records an alarm of `conversation` (`None`: of the account), in the
+/// transaction of the transition it causes, unless one of the same cause,
+/// user and device is open there already (task 11, I1 and Im3). An alarm
+/// about an identity key names no device. Returns whether it is new.
 pub(crate) fn record_alarm(
     connection: &Connection,
-    conversation: Uuid,
+    conversation: Option<Uuid>,
     alarm: &AlarmRecord,
-) -> Result<(), LocalStoreError> {
+) -> Result<bool, LocalStoreError> {
+    let device = match alarm.cause {
+        AlarmCause::IdentityChanged | AlarmCause::OwnIdentityChanged => None,
+        _ => alarm.device,
+    };
     connection
         .execute(
             "INSERT INTO alarms (conversation_id, cause, device_id, user_id, at_ms, lifted) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+             VALUES (?1, ?2, ?3, ?4, ?5, 0) ON CONFLICT DO NOTHING",
             params![
-                conversation.as_bytes().as_slice(),
+                conversation.map(|id| id.as_bytes().to_vec()),
                 alarm.cause.code(),
-                alarm.device.map(|device| device.as_bytes().to_vec()),
+                device.map(|device| device.as_bytes().to_vec()),
                 alarm.user.map(|user| user.as_bytes().to_vec()),
                 int(alarm.at_ms),
-                alarm.lifted,
+            ],
+        )
+        .map(|inserted| inserted == 1)
+        .map_err(|error| database(&error))
+}
+
+/// The cause and user of each alarm of `conversation` not lifted.
+pub(crate) fn open_alarms(
+    connection: &Connection,
+    conversation: Uuid,
+) -> Result<Vec<(AlarmCause, Option<Uuid>)>, LocalStoreError> {
+    let mut statement = connection
+        .prepare("SELECT cause, user_id FROM alarms WHERE conversation_id = ?1 AND lifted = 0")
+        .map_err(|error| database(&error))?;
+    statement
+        .query_map([conversation.as_bytes().as_slice()], |row| {
+            let user: Option<Vec<u8>> = row.get(1)?;
+            Ok((
+                AlarmCause::from_code(row.get(0)?).ok_or(rusqlite::Error::InvalidQuery)?,
+                user.as_deref().map(uuid).transpose()?,
+            ))
+        })
+        .map_err(|error| database(&error))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| database(&error))
+}
+
+/// Lifts the alarms of `conversation` that a plain lifting lifts (task 11,
+/// D3'): every one not lifted whose cause is not lifted by keeping the
+/// pinned key alone. Returns their ids.
+pub(crate) fn lift_alarms(
+    connection: &Connection,
+    conversation: Uuid,
+    now_ms: u64,
+) -> Result<Vec<i64>, LocalStoreError> {
+    let mut statement = connection
+        .prepare(
+            "UPDATE alarms SET lifted = 1, lifted_at_ms = ?2 \
+             WHERE conversation_id = ?1 AND lifted = 0 AND cause IN (1, 2, 3, 4) RETURNING id",
+        )
+        .map_err(|error| database(&error))?;
+    statement
+        .query_map(
+            params![conversation.as_bytes().as_slice(), int(now_ms)],
+            |row| row.get(0),
+        )
+        .map_err(|error| database(&error))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| database(&error))
+}
+
+/// The user keeps the pinned key of `user` for `cause` (task 11, C1;
+/// review of plan v2, Im3): every change of that user's keys for that
+/// cause not kept yet is kept (its identity key, or the keys of all its
+/// devices), and the alarms of that user and cause in `conversation` are
+/// lifted.
+pub(crate) fn keep_pinned(
+    connection: &Connection,
+    conversation: Uuid,
+    user: Uuid,
+    cause: AlarmCause,
+    now_ms: u64,
+) -> Result<(), LocalStoreError> {
+    let changes = match cause {
+        AlarmCause::IdentityChanged => {
+            "UPDATE identity_key_changes SET kept_at_ms = ?2 \
+             WHERE user_id = ?1 AND kept_at_ms IS NULL"
+        }
+        AlarmCause::DeviceChanged => {
+            "UPDATE device_key_changes SET kept_at_ms = ?2 \
+             WHERE user_id = ?1 AND kept_at_ms IS NULL"
+        }
+        _ => return Ok(()),
+    };
+    connection
+        .execute(changes, params![user.as_bytes().as_slice(), int(now_ms)])
+        .map_err(|error| database(&error))?;
+    connection
+        .execute(
+            "UPDATE alarms SET lifted = 1, lifted_at_ms = ?4 \
+             WHERE conversation_id = ?1 AND user_id = ?2 AND cause = ?3 AND lifted = 0",
+            params![
+                conversation.as_bytes().as_slice(),
+                user.as_bytes().as_slice(),
+                cause.code(),
+                int(now_ms),
             ],
         )
         .map(|_| ())
         .map_err(|error| database(&error))
+}
+
+/// The name, in `client_state`, of when this device's store last replaced
+/// one it had (task 11, T).
+const STORE_RESET_AT: &str = "store_reset_at_ms";
+
+/// Records that this store replaced one this device had: erased (a key
+/// that no longer opened it), gone, or set aside unreadable.
+pub(crate) fn mark_store_reset(
+    connection: &Connection,
+    now_ms: u64,
+) -> Result<(), LocalStoreError> {
+    connection
+        .execute(
+            "INSERT INTO client_state (name, value) VALUES (?1, ?2) \
+             ON CONFLICT (name) DO UPDATE SET value = excluded.value",
+            params![STORE_RESET_AT, int(now_ms)],
+        )
+        .map(|_| ())
+        .map_err(|error| database(&error))
+}
+
+/// When this device's store last replaced one it had, if ever.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "read by the trust state, task 11, commit 4")
+)]
+pub(crate) fn store_reset_at(connection: &Connection) -> Result<Option<u64>, LocalStoreError> {
+    connection
+        .query_row(
+            "SELECT value FROM client_state WHERE name = ?1",
+            [STORE_RESET_AT],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()
+        .map_err(|error| database(&error))?
+        .map(|value| unsigned(value).map_err(|error| database(&error)))
+        .transpose()
 }
 
 /// The alarms of `conversation`, oldest first.

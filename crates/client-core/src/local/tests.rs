@@ -507,6 +507,7 @@ fn a_fresh_key_replaces_whatever_was_there() {
         .open(&key(1), binding(), true, false, NOW_MS, super::test_lock())
         .unwrap();
     assert!(!first.reset);
+    assert_eq!(reset_at(&first.store), None, "a new device");
     first.store.close();
 
     // New device or lost key: the old file can never be read again.
@@ -517,6 +518,9 @@ fn a_fresh_key_replaces_whatever_was_there() {
         !fresh.reset,
         "a new device is announced as such, not as a reset"
     );
+    // A key that no longer opened the store this device had: its pinned keys
+    // went with it (task 11, T).
+    assert_eq!(reset_at(&fresh.store), Some(NOW_MS));
     fresh.store.close();
     assert!(!directory.0.join(UNREADABLE_FILE).exists());
 }
@@ -537,7 +541,14 @@ fn a_store_that_vanished_is_reported() {
         .open(&key(1), binding(), false, true, NOW_MS, super::test_lock())
         .unwrap();
     assert!(again.reset);
+    assert_eq!(reset_at(&again.store), Some(NOW_MS));
     again.store.close();
+}
+
+/// When the store replaced one this device had (task 11, T).
+fn reset_at(store: &LocalStore) -> Option<u64> {
+    let guard = store.lock();
+    super::sync::store_reset_at(guard.as_ref().unwrap()).unwrap()
 }
 
 #[test]
@@ -555,9 +566,18 @@ fn a_store_that_does_not_open_is_set_aside_and_reported() {
     std::fs::write(&database, &damaged).unwrap();
 
     let opened = directory
-        .open(&key(1), binding(), false, true, NOW_MS, super::test_lock())
+        .open(
+            &key(1),
+            binding(),
+            false,
+            true,
+            NOW_MS + 1,
+            super::test_lock(),
+        )
         .unwrap();
     assert!(opened.reset);
+    // Set aside unreadable: a reset too (task 11, T).
+    assert_eq!(reset_at(&opened.store), Some(NOW_MS + 1));
     opened.store.close();
     assert_eq!(
         std::fs::read(directory.0.join(UNREADABLE_FILE)).unwrap(),

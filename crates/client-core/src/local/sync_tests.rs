@@ -684,23 +684,402 @@ async fn alarms_are_kept_apart() {
         device: None,
         user: Some(user),
         at_ms: NOW_MS + 1,
-        lifted: true,
+        lifted: false,
     };
     let mut conversation = Conversation::new(id, State::Broken(BrokenCause::Alarm), NOW_MS);
     conversation.recreation_requested = true;
     conversation.creations_reset_at_ms = Some(NOW_MS - 5);
+    // Task 11: the new values of a conversation, kept as written.
+    conversation.client_outdated = Some(Outdated {
+        since_ms: NOW_MS - 3,
+        from_ms: Some(NOW_MS - 9),
+    });
+    conversation.recreate_pinned = Some(1 << 16);
     let row = conversation.clone();
-    let (alarms, read) = with(&store, move |tx| {
+    let (new, again, alarms, read) = with(&store, move |tx| {
         put_conversation(tx, &row, NOW_MS)?;
-        record_alarm(tx, id, &first)?;
-        record_alarm(tx, id, &second)?;
-        record_alarm(tx, conversation_id(2), &first)?;
-        Ok::<_, LocalStoreError>((alarms(tx, id)?, super::sync::conversation(tx, id)?))
+        let new = record_alarm(tx, Some(id), &first)?;
+        record_alarm(tx, Some(id), &second)?;
+        record_alarm(tx, Some(conversation_id(2)), &first)?;
+        // Raised again while open: the same alarm (task 11, I1).
+        let again = record_alarm(tx, Some(id), &first)?;
+        Ok::<_, LocalStoreError>((
+            new,
+            again,
+            alarms(tx, id)?,
+            super::sync::conversation(tx, id)?,
+        ))
     })
     .await
     .unwrap();
+    assert!(new && !again);
     assert_eq!(alarms, [first, second]);
     assert_eq!(read, Some(conversation));
+}
+
+/// Task 11 (review of plan v2, Im3): one alarm not lifted by conversation,
+/// cause, user and device, NULL included: two alarms of the account, two
+/// `Policy` alarms without a user, are one each; two devices of Bob whose
+/// keys changed, two; an alarm about an identity key names no device. A
+/// lifted alarm leaves room for a new one.
+#[tokio::test]
+async fn one_open_alarm_by_cause_user_and_device() {
+    let (_dir, store) = store();
+    let (me, bob) = (Uuid::from_u128(1), Uuid::from_u128(2));
+    let id = conversation_id(1);
+    let alarm = |cause, device: Option<u128>, user: Option<Uuid>| AlarmRecord {
+        cause,
+        device: device.map(Uuid::from_u128),
+        user,
+        at_ms: NOW_MS,
+        lifted: false,
+    };
+    let recorded = with(&store, move |tx| {
+        let mut recorded = Vec::new();
+        for (conversation, record) in [
+            (None, alarm(AlarmCause::OwnIdentityChanged, None, Some(me))),
+            (None, alarm(AlarmCause::OwnIdentityChanged, None, Some(me))),
+            (Some(id), alarm(AlarmCause::Policy, Some(7), None)),
+            (Some(id), alarm(AlarmCause::Policy, Some(7), None)),
+            (
+                Some(id),
+                alarm(AlarmCause::DeviceChanged, Some(21), Some(bob)),
+            ),
+            (
+                Some(id),
+                alarm(AlarmCause::DeviceChanged, Some(22), Some(bob)),
+            ),
+            (
+                Some(id),
+                alarm(AlarmCause::DeviceChanged, Some(22), Some(bob)),
+            ),
+            (
+                Some(id),
+                alarm(AlarmCause::IdentityChanged, Some(21), Some(bob)),
+            ),
+            (
+                Some(id),
+                alarm(AlarmCause::IdentityChanged, Some(22), Some(bob)),
+            ),
+            (
+                Some(id),
+                alarm(AlarmCause::IdentityChanged, None, Some(bob)),
+            ),
+        ] {
+            recorded.push(record_alarm(tx, conversation, &record)?);
+        }
+        // Lifted, the account's alarm may be raised again.
+        tx.execute(
+            "UPDATE alarms SET lifted = 1, lifted_at_ms = 5 WHERE conversation_id IS NULL",
+            [],
+        )
+        .map_err(|error| super::database(&error))?;
+        recorded.push(record_alarm(
+            tx,
+            None,
+            &alarm(AlarmCause::OwnIdentityChanged, None, Some(me)),
+        )?);
+        Ok::<_, LocalStoreError>(recorded)
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        recorded,
+        [
+            true, false, true, false, true, true, false, true, false, false, true
+        ]
+    );
+    let devices = store
+        .blobs_for_tests("SELECT ifnull(device_id, x'') FROM alarms WHERE cause = 6")
+        .await
+        .unwrap();
+    assert_eq!(devices, [Vec::<u8>::new()], "about a user, no device");
+}
+
+/// Task 11 (D3', C1; review of plan v2, Im3): a plain lifting lifts the
+/// alarms of the other causes only, and says which; keeping the pinned key
+/// keeps every change of that user for that cause not kept yet, every
+/// device of theirs included, and lifts that user's alarms of that cause in
+/// the conversation, nothing else.
+#[tokio::test]
+async fn lifting_and_keeping_the_pinned_key() {
+    let (_dir, store) = store();
+    let (bob, carol) = (Uuid::from_u128(2), Uuid::from_u128(3));
+    let (id, other) = (conversation_id(1), conversation_id(2));
+    let alarm = |cause, device: Option<u128>, user: Uuid| AlarmRecord {
+        cause,
+        device: device.map(Uuid::from_u128),
+        user: Some(user),
+        at_ms: NOW_MS,
+        lifted: false,
+    };
+    let (lifted, open, others) = with(&store, move |tx| {
+        for (conversation, record) in [
+            (id, alarm(AlarmCause::Policy, Some(7), carol)),
+            (id, alarm(AlarmCause::DeviceChanged, Some(21), bob)),
+            (id, alarm(AlarmCause::DeviceChanged, Some(22), bob)),
+            (id, alarm(AlarmCause::IdentityChanged, None, bob)),
+            (other, alarm(AlarmCause::DeviceChanged, Some(21), bob)),
+        ] {
+            record_alarm(tx, Some(conversation), &record)?;
+        }
+        for (device, key) in [(21_u128, 1_u8), (22, 2), (22, 3)] {
+            tx.execute(
+                "INSERT INTO device_key_changes (user_id, device_id, served_key, seen_at_ms) \
+                 VALUES (?1, ?2, ?3, 1)",
+                rusqlite::params![
+                    bob.as_bytes().as_slice(),
+                    Uuid::from_u128(device).as_bytes().as_slice(),
+                    [key; 32].as_slice()
+                ],
+            )
+            .map_err(|error| super::database(&error))?;
+        }
+        tx.execute(
+            "INSERT INTO identity_key_changes (user_id, served_key, seen_at_ms) VALUES (?1, ?2, 1)",
+            rusqlite::params![bob.as_bytes().as_slice(), [9_u8; 32].as_slice()],
+        )
+        .map_err(|error| super::database(&error))?;
+        let lifted = lift_alarms(tx, id, NOW_MS)?;
+        keep_pinned(tx, id, bob, AlarmCause::DeviceChanged, NOW_MS)?;
+        Ok::<_, LocalStoreError>((lifted, open_alarms(tx, id)?, open_alarms(tx, other)?))
+    })
+    .await
+    .unwrap();
+    assert_eq!(lifted, [1], "the Policy alarm alone");
+    assert_eq!(open, [(AlarmCause::IdentityChanged, Some(bob))]);
+    assert_eq!(others, [(AlarmCause::DeviceChanged, Some(bob))]);
+    let kept = store
+        .integers_for_tests("SELECT count(*) FROM device_key_changes WHERE kept_at_ms IS NOT NULL")
+        .await
+        .unwrap();
+    assert_eq!(kept, [3], "every device of Bob");
+    let identity = store
+        .integers_for_tests("SELECT count(*) FROM identity_key_changes WHERE kept_at_ms IS NULL")
+        .await
+        .unwrap();
+    assert_eq!(identity, [1], "another cause, not kept");
+}
+
+/// Task 11 (I6; review of plan v2, m1): nothing deletes an alarm, a change
+/// of key or a pinned key, nothing replaces them (`REPLACE` included, by
+/// the triggers `recursive_triggers` fires), and each changes only by its
+/// lifting, by keeping the pinned key, or (a pinned key) by what was served
+/// and verified.
+#[tokio::test]
+async fn alarms_changes_and_pins_are_never_lost() {
+    let (_dir, store) = store();
+    let setup = "
+        INSERT INTO alarms (conversation_id, cause, user_id, at_ms, lifted)
+            VALUES (x'00000000000000000000000000000001', 2, NULL, 1, 0);
+        INSERT INTO identity_key_changes (user_id, served_key, seen_at_ms)
+            VALUES (x'00000000000000000000000000000002', zeroblob(32), 1);
+        INSERT INTO device_key_changes (user_id, device_id, served_key, seen_at_ms)
+            VALUES (x'00000000000000000000000000000002', x'00000000000000000000000000000021',
+                    zeroblob(32), 1);
+        INSERT INTO identity_keys (user_id, identity_key, pinned_at_ms)
+            VALUES (x'00000000000000000000000000000002', zeroblob(32), 1);
+        INSERT INTO device_keys (user_id, device_id, signature_key, pinned_at_ms)
+            VALUES (x'00000000000000000000000000000002', x'00000000000000000000000000000021',
+                    zeroblob(32), 1);
+    ";
+    store.execute_for_tests(setup).await.unwrap();
+    for refused in [
+        "DELETE FROM alarms",
+        "INSERT OR REPLACE INTO alarms (id, conversation_id, cause, at_ms, lifted)
+             VALUES (1, x'00000000000000000000000000000001', 3, 1, 0)",
+        "REPLACE INTO alarms (id, conversation_id, cause, at_ms, lifted)
+             VALUES (1, x'00000000000000000000000000000001', 3, 1, 0)",
+        "UPDATE alarms SET cause = 3",
+        "UPDATE alarms SET lifted = 1",
+        "DELETE FROM identity_key_changes",
+        "INSERT OR REPLACE INTO identity_key_changes (user_id, served_key, seen_at_ms)
+             VALUES (x'00000000000000000000000000000002', zeroblob(32), 2)",
+        "UPDATE identity_key_changes SET seen_at_ms = 2",
+        "DELETE FROM device_key_changes",
+        "INSERT OR REPLACE INTO device_key_changes (user_id, device_id, served_key, seen_at_ms)
+             VALUES (x'00000000000000000000000000000002', x'00000000000000000000000000000021',
+                     zeroblob(32), 2)",
+        "UPDATE device_key_changes SET served_key = randomblob(32)",
+        "DELETE FROM identity_keys",
+        "INSERT OR REPLACE INTO identity_keys (user_id, identity_key, pinned_at_ms)
+             VALUES (x'00000000000000000000000000000002', randomblob(32), 2)",
+        "UPDATE identity_keys SET identity_key = randomblob(32)",
+        "UPDATE identity_keys SET pinned_at_ms = 2",
+        "DELETE FROM device_keys",
+        "INSERT OR REPLACE INTO device_keys (user_id, device_id, signature_key, pinned_at_ms)
+             VALUES (x'00000000000000000000000000000002', x'00000000000000000000000000000021',
+                     randomblob(32), 2)",
+        "UPDATE device_keys SET signature_key = randomblob(32)",
+    ] {
+        assert!(
+            store.execute_for_tests(refused).await.is_err(),
+            "refused: {refused}"
+        );
+    }
+    for allowed in [
+        "UPDATE alarms SET lifted = 1, lifted_at_ms = 5",
+        "UPDATE identity_key_changes SET kept_at_ms = 5",
+        "UPDATE device_key_changes SET kept_at_ms = 5",
+        "UPDATE identity_keys SET served_key = randomblob(32), served_at_ms = 5",
+        "UPDATE identity_keys SET verified_key = zeroblob(32), verified_at_ms = 5",
+    ] {
+        store.execute_for_tests(allowed).await.unwrap();
+    }
+    for refused in [
+        "UPDATE alarms SET lifted = 0, lifted_at_ms = NULL",
+        "UPDATE alarms SET lifted_at_ms = 6",
+        "UPDATE identity_key_changes SET kept_at_ms = NULL",
+        "UPDATE device_key_changes SET kept_at_ms = 6",
+    ] {
+        assert!(
+            store.execute_for_tests(refused).await.is_err(),
+            "refused: {refused}"
+        );
+    }
+    let counts = store
+        .integers_for_tests(
+            "SELECT (SELECT count(*) FROM alarms) + (SELECT count(*) FROM identity_key_changes) \
+             + (SELECT count(*) FROM device_key_changes) + (SELECT count(*) FROM identity_keys) \
+             + (SELECT count(*) FROM device_keys)",
+        )
+        .await
+        .unwrap();
+    assert_eq!(counts, [5], "nothing lost");
+}
+
+/// Task 11 (review of plan v2, m5): `recursive_triggers` is set on every
+/// connection the store opens, the tests' included.
+#[tokio::test]
+async fn recursive_triggers_are_on() {
+    let (_dir, store) = store();
+    let on = store
+        .integers_for_tests("SELECT * FROM pragma_recursive_triggers")
+        .await
+        .unwrap();
+    assert_eq!(on, [1]);
+}
+
+/// Task 11 (I6, and the rule of CLAUDE.md for a migration that rebuilds a
+/// table): `alarms` rebuilt at version 10 keeps every alarm, counted before
+/// and after: those lifted as they were, those open merged by conversation,
+/// cause, user and device (their number in `merged`); the triggers exist
+/// on the final schema.
+#[tokio::test]
+async fn a_store_of_version_9_keeps_its_alarms() {
+    use super::migrations::{MIGRATIONS, upgrade};
+    let (_dir, store) = store();
+    let counts = store
+        .run(move |connection| {
+            let tables: Vec<String> = connection
+                .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
+                .and_then(|mut statement| {
+                    statement
+                        .query_map([], |row| row.get(0))?
+                        .collect::<Result<_, _>>()
+                })
+                .map_err(|error| super::database(&error))?;
+            connection
+                .execute_batch("PRAGMA foreign_keys = OFF")
+                .map_err(|error| super::database(&error))?;
+            for table in tables {
+                connection
+                    .execute_batch(&format!("DROP TABLE \"{table}\""))
+                    .map_err(|error| super::database(&error))?;
+            }
+            connection
+                .execute_batch("PRAGMA foreign_keys = ON")
+                .map_err(|error| super::database(&error))?;
+            connection
+                .execute_batch(MIGRATIONS[0])
+                .map_err(|error| super::database(&error))?;
+            connection
+                .pragma_update(None, "user_version", 1)
+                .map_err(|error| super::database(&error))?;
+            upgrade(connection, 1, 9)?;
+            // Version 9 kept an alarm each time it was raised.
+            connection
+                .execute_batch(
+                    "INSERT INTO alarms (conversation_id, cause, device_id, user_id, at_ms, lifted)
+                     VALUES (x'000000000000000000000000000000c1', 3, x'00000000000000000000000000000007', NULL, 10, 0),
+                            (x'000000000000000000000000000000c1', 3, x'00000000000000000000000000000007', NULL, 11, 0),
+                            (x'000000000000000000000000000000c1', 3, x'00000000000000000000000000000007', NULL, 12, 0),
+                            (x'000000000000000000000000000000c1', 1, NULL, x'00000000000000000000000000000002', 13, 0),
+                            (x'000000000000000000000000000000c1', 1, NULL, x'00000000000000000000000000000002', 14, 0),
+                            (x'000000000000000000000000000000c2', 3, x'00000000000000000000000000000007', NULL, 15, 0),
+                            (x'000000000000000000000000000000c1', 2, NULL, NULL, 16, 1),
+                            (x'000000000000000000000000000000c1', 2, NULL, NULL, 17, 1);",
+                )
+                .map_err(|error| super::database(&error))?;
+            let count = |connection: &rusqlite::Connection, sql: &str| -> Result<i64, LocalStoreError> {
+                connection
+                    .query_row(sql, [], |row| row.get(0))
+                    .map_err(|error| super::database(&error))
+            };
+            let before = (
+                count(connection, "SELECT count(*) FROM alarms WHERE lifted = 1")?,
+                count(connection, "SELECT count(*) FROM alarms WHERE lifted = 0")?,
+            );
+            upgrade(connection, 9, super::migrations::LATEST_VERSION)?;
+            let after = (
+                count(connection, "SELECT count(*) FROM alarms WHERE lifted = 1")?,
+                count(connection, "SELECT sum(merged) FROM alarms WHERE lifted = 0")?,
+                count(connection, "SELECT count(*) FROM alarms WHERE lifted = 0")?,
+            );
+            let first = count(
+                connection,
+                "SELECT at_ms * 100 + merged FROM alarms \
+                 WHERE cause = 3 AND conversation_id = x'000000000000000000000000000000c1'",
+            )?;
+            Ok((before, after, first))
+        })
+        .await
+        .unwrap();
+    let ((lifted, open), (lifted_after, merged, rows), first) = counts;
+    assert_eq!((lifted, open), (2, 6));
+    assert_eq!(lifted_after, lifted, "lifted, kept one by one");
+    assert_eq!(merged, open, "every open alarm counted");
+    assert_eq!(rows, 3, "merged by conversation, cause, user and device");
+    assert_eq!(first, 10 * 100 + 3, "the oldest, three merged");
+    assert_triggers(&store).await;
+}
+
+/// The triggers of version 10, on the tables of the final schema.
+async fn assert_triggers(store: &LocalStore) {
+    let found = store
+        .blobs_for_tests(
+            "SELECT CAST(t.name || ' ' || t.tbl_name AS BLOB) FROM sqlite_master t \
+             JOIN sqlite_master s ON s.type = 'table' AND s.name = t.tbl_name \
+             WHERE t.type = 'trigger' ORDER BY t.name",
+        )
+        .await
+        .unwrap();
+    let found: Vec<String> = found
+        .into_iter()
+        .map(|name| String::from_utf8(name).unwrap())
+        .collect();
+    assert_eq!(
+        found,
+        [
+            "alarms_never_deleted alarms",
+            "alarms_only_lifted alarms",
+            "device_key_changes_never_deleted device_key_changes",
+            "device_key_changes_only_kept device_key_changes",
+            "device_keys_never_deleted device_keys",
+            "device_keys_never_replaced device_keys",
+            "identity_key_changes_never_deleted identity_key_changes",
+            "identity_key_changes_only_kept identity_key_changes",
+            "identity_keys_never_deleted identity_keys",
+            "identity_keys_never_replaced identity_keys",
+        ]
+    );
+}
+
+/// The triggers of a new store: on its final schema.
+#[tokio::test]
+async fn a_new_store_has_its_triggers() {
+    let (_dir, store) = store();
+    assert_triggers(&store).await;
 }
 
 /// An identity key is pinned on first use and never replaced.

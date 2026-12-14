@@ -287,6 +287,7 @@ L'expérience d'un admin d'instance est une fonctionnalité à part entière.
 - Tests de composant de l'UI (`@testing-library/svelte` + `jsdom`) pour chaque écran qui déclenche une action : la commande Tauri attendue est appelée, le succès et l'échec sont affichés.
 - Une fonctionnalité n'est pas terminée sans tests.
 - Base de test partagée : les tests qui lancent la purge du serveur (`purge::purge`, qui agit sur toute la base) tournent dans leur propre binaire (`crates/e2e-tests/tests/purges.rs`), un à la fois ; une mesure e2e ne compte jamais des lignes que la purge peut effacer (l'epoch du groupe plutôt que les commits stockés). Un test e2e qui échoue affiche les transitions du moteur (`sync transition`). Un test qui échoue une fois sans explication est analysé jusqu'à sa cause avant toute modification du test.
+- Migrations du store local : toute migration qui reconstruit une table (création, copie, suppression, renommage) ajoute un test qui compte les lignes avant et après (décision du 2026-12-14, relecture du plan v2 de la tâche 11) ; un déclencheur n'arrête pas le DDL.
 
 ### Git
 - Conventional Commits (`feat:`, `fix:`, `docs:`, `refactor:`, `test:`, `chore:`, `security:`).

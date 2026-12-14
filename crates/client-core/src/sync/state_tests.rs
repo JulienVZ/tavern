@@ -6,8 +6,8 @@ use uuid::Uuid;
 
 use super::*;
 use crate::local::sync::{
-    AlarmCause, BrokenCause, CommitKind, Conversation, Recreation, RecreationCause, Report,
-    ResyncRetry, State,
+    AlarmCause, BrokenCause, CommitKind, Conversation, Outdated, Recreation, RecreationCause,
+    Report, ResyncRetry, State,
 };
 
 /// An alarm raised by device 7's message.
@@ -32,6 +32,7 @@ fn context() -> Context {
         resyncs_month: 0,
         welcome_waiting: false,
         instance_generation: 0,
+        alarms_left: false,
     }
 }
 
@@ -1603,7 +1604,17 @@ fn an_alarm_lifted_starts_again_from_outside() {
     let lifted = step_of(&alarmed, None, Trigger::AlarmLifted);
     assert_eq!(lifted.conversation.state, State::Outside);
     assert!(!lifted.conversation.recreation_requested);
-    assert_eq!(lifted.actions, [DeleteGroup, ReadList]);
+    assert_eq!(lifted.actions, [LiftAlarms, DeleteGroup, ReadList]);
+    // Task 11 (D3', Im4): refused while an alarm only keeping the pinned
+    // key lifts is open.
+    let left = Context {
+        alarms_left: true,
+        ..context()
+    };
+    assert_eq!(
+        step(&alarmed, None, left, Trigger::AlarmLifted),
+        Step::stay(&alarmed)
+    );
     assert_eq!(
         after(&lifted.conversation, None, needs(Some((0, 4)))).0,
         State::NeedsRecreation
@@ -1758,4 +1769,472 @@ fn a_stale_list_never_asks_for_a_generation_held() {
     let after = step(&joined, None, context, Trigger::Listed(stale));
     assert_eq!(after.conversation.state, State::Joined);
     assert!(after.actions.is_empty(), "{:?}", after.actions);
+}
+
+// --- Task 11: trust and its alarms ---
+
+const BOB: Uuid = Uuid::from_u128(0xb0b);
+
+/// `state`, the user having kept the pinned keys at generation 5, which it
+/// holds.
+fn kept_at_5(state: State) -> Conversation {
+    let mut conversation = in_state(state);
+    conversation.generation = 5;
+    conversation.recreate_pinned = Some(5);
+    conversation
+}
+
+#[test]
+fn keeping_the_pinned_key() {
+    // C1 and Im4: the changes kept and the alarms of that user and cause
+    // lifted; the recreation with the pinned keys noted at the generation
+    // held; out of the alarm only once none is open.
+    let mut alarmed = in_state(State::Broken(BrokenCause::Alarm));
+    alarmed.generation = 5;
+    alarmed.recreation_requested = true;
+    let keep = Trigger::KeptPinned {
+        user: BOB,
+        cause: AlarmCause::IdentityChanged,
+    };
+    let kept = step_of(&alarmed, Some(CommitKind::Member), keep);
+    assert_eq!(kept.conversation.state, State::Outside);
+    assert_eq!(kept.conversation.recreate_pinned, Some(5));
+    assert!(!kept.conversation.recreation_requested);
+    assert_eq!(
+        kept.actions,
+        [
+            KeepPinned {
+                user: BOB,
+                cause: AlarmCause::IdentityChanged
+            },
+            DeleteGroup,
+            ReadList
+        ]
+    );
+    // Another alarm open: kept, noted, and still in the alarm.
+    let left = Context {
+        alarms_left: true,
+        ..context()
+    };
+    let stays = step(&alarmed, None, left, keep);
+    assert_eq!(stays.conversation.state, State::Broken(BrokenCause::Alarm));
+    assert_eq!(stays.conversation.recreate_pinned, Some(5));
+    assert_eq!(
+        stays.actions,
+        [KeepPinned {
+            user: BOB,
+            cause: AlarmCause::IdentityChanged
+        }]
+    );
+    // That one lifted next: out, the recreation with the pinned keys still
+    // noted (it survives the lifting).
+    let lifted = step_of(&stays.conversation, None, Trigger::AlarmLifted);
+    assert_eq!(lifted.conversation.state, State::Outside);
+    assert_eq!(lifted.conversation.recreate_pinned, Some(5));
+    // Keeping is no answer to the other causes, and only in an alarm.
+    let policy = Trigger::KeptPinned {
+        user: BOB,
+        cause: AlarmCause::Policy,
+    };
+    assert_eq!(step_of(&alarmed, None, policy), Step::stay(&alarmed));
+    let outside = in_state(State::Outside);
+    assert_eq!(step_of(&outside, None, keep), Step::stay(&outside));
+}
+
+#[test]
+fn no_generation_kept_is_joined_again() {
+    // Im5: while the recreation with the pinned keys is noted, no
+    // generation up to the one kept is joined, by any path: the list makes
+    // the recreation at rank 0 (the user's request) instead.
+    let to_recreation = |conversation: &Conversation, trigger: Trigger| {
+        let next = step_of(conversation, None, trigger);
+        assert_eq!(
+            next.conversation.state,
+            State::NeedsRecreation,
+            "{trigger:?}"
+        );
+        assert_eq!(
+            next.conversation.recreation,
+            Some(Recreation {
+                target: 6,
+                cause: RecreationCause::UserRequest,
+                not_before_ms: None,
+                old_read: false,
+            })
+        );
+        assert_eq!(next.actions, [ReadOld(AfterOldRead::Schedule)]);
+        assert_eq!(next.conversation.recreate_pinned, Some(5));
+    };
+    for (state, joined) in [
+        (State::NoGroup, true),
+        (State::NoGroup, false),
+        (State::Outside, false),
+        (State::Unjoinable, false),
+        (State::AwaitingWelcome, true),
+        (State::AwaitingWelcome, false),
+    ] {
+        for generation in [4, 5] {
+            to_recreation(
+                &kept_at_5(state),
+                Trigger::Listed(listed(Some((generation, 3)), joined)),
+            );
+        }
+    }
+    // Joining or resyncing at the generation kept: its commit dropped.
+    let joining = step_of(
+        &kept_at_5(State::Joining),
+        Some(CommitKind::Join),
+        Trigger::Listed(listed(Some((5, 3)), false)),
+    );
+    assert_eq!(joining.conversation.state, State::NeedsRecreation);
+    assert_eq!(
+        joining.actions,
+        [DropPendingCommit, ReadOld(AfterOldRead::Schedule)]
+    );
+    // A later generation is joined as always (rule G).
+    let adopt = Trigger::Adopt {
+        generation: 6,
+        joined: false,
+    };
+    assert_eq!(
+        after(
+            &kept_at_5(State::Outside),
+            None,
+            Trigger::Listed(listed(Some((6, 1)), false))
+        ),
+        (
+            State::Outside,
+            vec![ReadOld(AfterOldRead::Adopt {
+                generation: 6,
+                joined: false
+            })]
+        )
+    );
+    let later = step_of(&kept_at_5(State::Outside), None, adopt);
+    assert_eq!(later.conversation.state, State::Joining);
+    assert_eq!(later.conversation.generation, 6);
+    assert_eq!(later.conversation.recreate_pinned, Some(5), "until joined");
+    // `JoinConversation`: the list decides, never a direct external commit.
+    for state in [State::Outside, State::Unjoinable, State::NoGroup] {
+        assert_eq!(
+            after(&kept_at_5(state), None, Trigger::JoinConversation),
+            (state, vec![ReadList])
+        );
+    }
+    // A barrier without a Welcome, or a Welcome that failed, at the
+    // generation kept: no resync, outside, the list read.
+    for (state, trigger) in [
+        (State::AwaitingWelcome, Trigger::BarrierPassed),
+        (State::AwaitingWelcome, Trigger::WelcomeFailed),
+        (State::NoGroup, Trigger::WelcomeFailed),
+    ] {
+        assert_eq!(
+            after(&kept_at_5(state), None, trigger),
+            (State::Outside, vec![ReadList])
+        );
+    }
+    // The external commit's GroupInfo at the generation kept.
+    assert_eq!(
+        after(
+            &kept_at_5(State::Joining),
+            Some(CommitKind::Join),
+            Trigger::KeptGeneration
+        ),
+        (State::Outside, vec![DropPendingCommit, ReadList])
+    );
+    // A GroupInfo or an adoption up to it, from a generation before it.
+    for trigger in [
+        Trigger::LaterGroupInfo { generation: 5 },
+        Trigger::Adopt {
+            generation: 5,
+            joined: false,
+        },
+    ] {
+        let mut joining = kept_at_5(State::Joining);
+        joining.generation = 4;
+        assert_eq!(step_of(&joining, None, trigger), Step::stay(&joining));
+    }
+    // Waiting for its recreation, the list checks it again at each pass
+    // (Im6).
+    let mut waiting = kept_at_5(State::NeedsRecreation);
+    waiting.recreation = Some(Recreation {
+        target: 6,
+        cause: RecreationCause::UserRequest,
+        not_before_ms: Some(NOW_MS),
+        old_read: true,
+    });
+    assert_eq!(
+        after(&waiting, None, Trigger::Listed(listed(Some((5, 3)), false))),
+        (State::NeedsRecreation, vec![Recreate])
+    );
+}
+
+#[test]
+fn a_later_generation_ends_the_recreation_with_the_pinned_keys() {
+    // Invariant 9: cleared on entering `Joined` at a later generation, by
+    // its own recreation, an external commit or a Welcome.
+    let mut creating = kept_at_5(State::Creating);
+    creating.recreation = Some(Recreation {
+        target: 6,
+        cause: RecreationCause::UserRequest,
+        not_before_ms: Some(NOW_MS),
+        old_read: true,
+    });
+    let accepted_here = step_of(&creating, Some(CommitKind::Creation), accepted(40));
+    assert_eq!(accepted_here.conversation.state, State::Joined);
+    assert_eq!(accepted_here.conversation.recreate_pinned, None);
+    let mut joining = kept_at_5(State::Joining);
+    joining.generation = 6;
+    let joined = step_of(&joining, Some(CommitKind::Join), accepted(40));
+    assert_eq!(joined.conversation.state, State::Joined);
+    assert_eq!(joined.conversation.recreate_pinned, None);
+    let welcomed = step_of(
+        &kept_at_5(State::AwaitingWelcome),
+        None,
+        Trigger::WelcomeJoined {
+            joined_seq: 3,
+            generation: 6,
+        },
+    );
+    assert_eq!(welcomed.conversation.recreate_pinned, None);
+}
+
+#[test]
+fn the_served_key_back_tries_the_recreation_again() {
+    // Im6: refused while the instance serves another key, the recreation
+    // is given up after its second refusal; each pass checks it again,
+    // without making it; the served key back to the pinned one is a change
+    // of circumstances, and the recreation goes on.
+    let mut refused_twice = kept_at_5(State::Creating);
+    refused_twice.recreation = Some(Recreation {
+        target: 6,
+        cause: RecreationCause::UserRequest,
+        not_before_ms: Some(NOW_MS),
+        old_read: true,
+    });
+    refused_twice.creations_refused = 1;
+    let given_up = step_of(
+        &refused_twice,
+        Some(CommitKind::Creation),
+        refused(Refusal::InvalidCommit),
+    );
+    assert_eq!(given_up.conversation.state, State::NeedsRecreation);
+    assert!(given_up.conversation.creation_failed());
+    let pass = Trigger::Listed(listed(Some((5, 3)), false));
+    assert_eq!(
+        after(&given_up.conversation, None, pass),
+        (State::NeedsRecreation, vec![])
+    );
+    let changed = step_of(&given_up.conversation, None, Trigger::CircumstancesChanged);
+    assert_eq!(changed.actions, [ReadList]);
+    assert!(!changed.conversation.creation_failed());
+    assert_eq!(
+        after(&changed.conversation, None, pass),
+        (State::NeedsRecreation, vec![Recreate])
+    );
+}
+
+/// `state`, waiting for an update of the client since `NOW_MS - 10`, from
+/// a message sent at 100.
+fn outdated_in(state: State) -> Conversation {
+    let mut conversation = in_state(state);
+    conversation.client_outdated = Some(Outdated {
+        since_ms: NOW_MS - 10,
+        from_ms: Some(100),
+    });
+    conversation
+}
+
+#[test]
+fn a_certificate_too_new_waits_for_an_update() {
+    // Issue #13: the state kept, the flag set once, from the oldest
+    // message; an alarm still comes first.
+    let joined = in_state(State::Joined);
+    let first = step_of(
+        &joined,
+        None,
+        Trigger::ClientOutdated { from_ms: Some(100) },
+    );
+    assert_eq!(first.conversation.state, State::Joined);
+    assert!(first.actions.is_empty());
+    assert_eq!(
+        first.conversation.client_outdated,
+        Some(Outdated {
+            since_ms: NOW_MS,
+            from_ms: Some(100)
+        })
+    );
+    let earlier = step_of(
+        &outdated_in(State::Joined),
+        None,
+        Trigger::ClientOutdated { from_ms: Some(50) },
+    );
+    assert_eq!(
+        earlier.conversation.client_outdated,
+        Some(Outdated {
+            since_ms: NOW_MS - 10,
+            from_ms: Some(50)
+        })
+    );
+    let unknown = step_of(
+        &outdated_in(State::Joined),
+        None,
+        Trigger::ClientOutdated { from_ms: None },
+    );
+    assert_eq!(
+        unknown.conversation.client_outdated,
+        outdated_in(State::Joined).client_outdated
+    );
+    assert_eq!(
+        after(&outdated_in(State::Joined), None, ALARM),
+        (State::Broken(BrokenCause::Alarm), vec![RECORD])
+    );
+}
+
+#[test]
+fn nothing_new_starts_while_waiting_for_an_update() {
+    // Issue #13: before `WelcomeFailed`, `BarrierPassed`, `OutOfSync` and
+    // the joins: nothing new starts; the list only sets the read-only flag.
+    for (state, trigger) in [
+        (State::AwaitingWelcome, Trigger::BarrierPassed),
+        (State::AwaitingWelcome, Trigger::WelcomeFailed),
+        (State::NoGroup, Trigger::WelcomeFailed),
+        (State::AwaitingWelcome, Trigger::Welcome),
+        (State::Joined, Trigger::Welcome),
+        (State::Joined, Trigger::OutOfSync),
+        (State::Joined, Trigger::Gap),
+        (State::Joined, Trigger::LeafCheck),
+        (State::Joined, Trigger::JoinConversation),
+        (State::Outside, Trigger::Listed(listed(Some((0, 4)), false))),
+        (State::Outside, Trigger::JoinConversation),
+        (State::Unjoinable, Trigger::JoinConversation),
+        (State::NoGroup, Trigger::Reserved),
+        (State::NoGroup, Trigger::Listed(listed(None, false))),
+        (State::Joined, needs(Some((0, 4)))),
+        (State::NeedsRecreation, Trigger::RecreationDue),
+    ] {
+        let conversation = outdated_in(state);
+        assert_eq!(
+            step_of(&conversation, None, trigger),
+            Step::stay(&conversation),
+            "{state:?} {trigger:?}"
+        );
+    }
+    let mut read_only = listed(Some((0, 4)), false);
+    read_only.read_only = true;
+    let listed_now = step_of(
+        &outdated_in(State::Outside),
+        None,
+        Trigger::Listed(read_only),
+    );
+    assert!(listed_now.conversation.read_only);
+    assert!(listed_now.actions.is_empty());
+    // Told to recreate: the list read, as always; its rows wait.
+    assert_eq!(
+        after(&outdated_in(State::Joined), None, Trigger::Recreate),
+        (State::Joined, vec![ReadList])
+    );
+}
+
+#[test]
+fn a_join_made_ends_the_wait_for_an_update() {
+    // Issue #13 (m4): what was sent is still answered; a join made means
+    // the group holds no certificate this client cannot read.
+    let joining = step_of(
+        &outdated_in(State::Joining),
+        Some(CommitKind::Join),
+        accepted(40),
+    );
+    assert_eq!(joining.conversation.state, State::Joined);
+    assert_eq!(joining.conversation.client_outdated, None);
+    let welcomed = step_of(
+        &outdated_in(State::AwaitingWelcome),
+        None,
+        Trigger::WelcomeJoined {
+            joined_seq: 3,
+            generation: 0,
+        },
+    );
+    assert_eq!(welcomed.conversation.state, State::Joined);
+    assert_eq!(welcomed.conversation.client_outdated, None);
+    // A member's commit answered: merged later, still waiting.
+    let member = step_of(
+        &outdated_in(State::Joined),
+        Some(CommitKind::Member),
+        accepted(40),
+    );
+    assert_eq!(member.actions, [AcknowledgePending { seq: 40 }, Read]);
+    assert!(member.conversation.client_outdated.is_some());
+}
+
+#[test]
+fn an_update_takes_up_what_waited_in_order() {
+    // D6 and minor 2: the inbox, the reading, the external commit, then
+    // what is to send; in an alarm, the flag alone.
+    let update = |state: State, pending: Option<CommitKind>, context: Context| {
+        let next = step(
+            &outdated_in(state),
+            pending,
+            context,
+            Trigger::ClientUpdated,
+        );
+        assert_eq!(next.conversation.client_outdated, None);
+        assert_eq!(next.conversation.state, state);
+        next.actions
+    };
+    assert_eq!(
+        update(State::Joined, None, waiting()),
+        [JoinByWelcome, Read, Flush]
+    );
+    assert_eq!(update(State::Joined, None, context()), [Read, Flush]);
+    assert_eq!(
+        update(State::Joining, None, waiting()),
+        [JoinByWelcome, ExternalCommit(CommitKind::Join), Flush]
+    );
+    assert_eq!(
+        update(State::Resyncing, Some(CommitKind::Resync), context()),
+        [Flush]
+    );
+    assert_eq!(
+        update(State::Broken(BrokenCause::Alarm), None, waiting()),
+        []
+    );
+    // Not waiting for an update: nothing.
+    let joined = in_state(State::Joined);
+    assert_eq!(
+        step_of(&joined, None, Trigger::ClientUpdated),
+        Step::stay(&joined)
+    );
+}
+
+#[test]
+fn a_pass_tries_again_what_waits_for_an_update() {
+    // m4: the Welcome and the external commit tried again (the pass reads
+    // by itself); the flag stays until a join is made or the client changes.
+    let retry = |state: State, pending: Option<CommitKind>, context: Context| {
+        let next = step(
+            &outdated_in(state),
+            pending,
+            context,
+            Trigger::OutdatedRetry,
+        );
+        assert!(next.conversation.client_outdated.is_some());
+        next.actions
+    };
+    assert_eq!(retry(State::Joined, None, waiting()), [JoinByWelcome]);
+    assert_eq!(retry(State::Joined, None, context()), []);
+    assert_eq!(
+        retry(State::Resyncing, None, context()),
+        [ExternalCommit(CommitKind::Resync)]
+    );
+    assert_eq!(retry(State::Joining, Some(CommitKind::Join), context()), []);
+    assert_eq!(
+        retry(State::Broken(BrokenCause::Alarm), None, waiting()),
+        []
+    );
+    let joined = in_state(State::Joined);
+    assert_eq!(
+        step_of(&joined, None, Trigger::OutdatedRetry),
+        Step::stay(&joined)
+    );
 }

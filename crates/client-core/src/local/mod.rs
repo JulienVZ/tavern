@@ -348,6 +348,14 @@ impl LocalStore {
         })
     }
 
+    /// Records that this store replaced one this device had (task 11, T).
+    /// Blocking.
+    fn mark_reset(&self, now_ms: u64) -> Result<(), LocalStoreError> {
+        let guard = self.lock();
+        let connection = guard.as_ref().ok_or(LocalStoreError::Closed)?;
+        sync::mark_store_reset(connection, now_ms)
+    }
+
     /// A store without encryption, for the tests that read what the file
     /// holds: SQLCipher without a key is plain SQLite, configured as the
     /// encrypted store is (`secure_delete`, write-ahead log), so what they
@@ -701,8 +709,12 @@ fn configure(connection: &Connection) -> rusqlite::Result<()> {
     // elsewhere.
     #[cfg(target_os = "macos")]
     connection.execute_batch("PRAGMA fullfsync = ON; PRAGMA checkpoint_fullfsync = ON;")?;
+    // `recursive_triggers`: a REPLACE then fires the triggers that keep the
+    // alarms and the pinned keys (store version 10, task 11; review of plan
+    // v2, m5): set here, on every connection, the tests' included.
     connection.execute_batch(&format!(
         "PRAGMA synchronous = FULL;
+         PRAGMA recursive_triggers = ON;
          PRAGMA foreign_keys = ON;
          PRAGMA secure_delete = ON;
          PRAGMA temp_store = MEMORY;
@@ -791,26 +803,34 @@ impl AccountDirectory {
         }
         create_private_dir(&self.0)?;
         let database = self.database();
-        if !database.exists() {
-            let store = LocalStore::open(&database, key, binding, now_ms, scope)?;
-            return Ok(Opened {
-                store,
-                reset: existed && !fresh,
-            });
-        }
-        match LocalStore::open(&database, key, binding, now_ms, scope) {
-            Ok(store) => Ok(Opened {
-                store,
-                reset: false,
-            }),
-            Err(LocalStoreError::Unreadable | LocalStoreError::OtherDevice) => {
-                tracing::warn!("the local store could not be opened; starting an empty one");
-                self.set_aside()?;
-                let store = LocalStore::open(&database, key, binding, now_ms, scope)?;
-                Ok(Opened { store, reset: true })
+        let opened = if database.exists() {
+            match LocalStore::open(&database, key, binding, now_ms, scope) {
+                Ok(store) => Opened {
+                    store,
+                    reset: false,
+                },
+                Err(LocalStoreError::Unreadable | LocalStoreError::OtherDevice) => {
+                    tracing::warn!("the local store could not be opened; starting an empty one");
+                    self.set_aside()?;
+                    let store = LocalStore::open(&database, key, binding, now_ms, scope)?;
+                    Opened { store, reset: true }
+                }
+                Err(error) => return Err(error),
             }
-            Err(error) => Err(error),
+        } else {
+            Opened {
+                store: LocalStore::open(&database, key, binding, now_ms, scope)?,
+                reset: existed && !fresh,
+            }
+        };
+        // This device had a store, now empty: erased with a key that no
+        // longer opened, gone, or set aside unreadable. Its pinned keys,
+        // marks and alarms went with it (task 11, T): when, for the warning
+        // that keys were pinned again.
+        if opened.reset || (fresh && existed) {
+            opened.store.mark_reset(now_ms)?;
         }
+        Ok(opened)
     }
 
     fn set_aside(&self) -> Result<(), LocalStoreError> {

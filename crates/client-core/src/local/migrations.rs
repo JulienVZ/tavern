@@ -313,6 +313,143 @@ const V9_DM_PEERS: &str = "
     ) STRICT, WITHOUT ROWID;
 ";
 
+const V10_TRUST: &str = "
+    -- Trust between users and its alarms (ADR 0019, task 11).
+    --
+    -- `alarms` rebuilt: a CHECK is not widened by ALTER. Causes 5 a device
+    -- seen before with another key, 6 a user's identity key served
+    -- differently from the one pinned, 7 this account's own identity key
+    -- served differently (an alarm of the account: no conversation).
+    -- `lifted_at_ms`: when the user lifted it. At most one alarm not lifted
+    -- by conversation, cause, user and device, NULL included (an alarm about
+    -- an identity key names no device). The duplicates not lifted that
+    -- versions 6 to 9 could keep are merged into their oldest row, `merged`
+    -- their number: no alarm is lost.
+    CREATE TABLE alarms_v10 (
+        id              INTEGER PRIMARY KEY AUTOINCREMENT,
+        conversation_id BLOB    CHECK (length(conversation_id) = 16),
+        cause           INTEGER NOT NULL CHECK (cause BETWEEN 1 AND 7),
+        device_id       BLOB    CHECK (length(device_id) = 16),
+        user_id         BLOB    CHECK (length(user_id) = 16),
+        at_ms           INTEGER NOT NULL,
+        lifted          INTEGER NOT NULL CHECK (lifted IN (0, 1)),
+        lifted_at_ms    INTEGER,
+        merged          INTEGER NOT NULL DEFAULT 1 CHECK (merged >= 1),
+        CHECK ((cause = 7) = (conversation_id IS NULL)),
+        CHECK (cause NOT IN (6, 7) OR device_id IS NULL),
+        CHECK (cause NOT IN (5, 6, 7) OR user_id IS NOT NULL),
+        CHECK (lifted = 1 OR lifted_at_ms IS NULL)
+    ) STRICT;
+    INSERT INTO alarms_v10 (id, conversation_id, cause, device_id, user_id, at_ms, lifted, merged)
+        SELECT id, conversation_id, cause, device_id, user_id, at_ms, 1, 1
+        FROM alarms WHERE lifted = 1;
+    INSERT INTO alarms_v10 (id, conversation_id, cause, device_id, user_id, at_ms, lifted, merged)
+        SELECT min(id), conversation_id, cause, device_id, user_id, min(at_ms), 0, count(*)
+        FROM alarms WHERE lifted = 0
+        GROUP BY conversation_id, cause, device_id, user_id;
+    DROP TABLE alarms;
+    ALTER TABLE alarms_v10 RENAME TO alarms;
+    CREATE INDEX alarms_conversation_idx ON alarms (conversation_id, id);
+    CREATE UNIQUE INDEX alarms_open_idx ON alarms (
+        ifnull(conversation_id, x''), cause, ifnull(user_id, x''), ifnull(device_id, x'')
+    ) WHERE lifted = 0;
+
+    -- The identity key the instance served last for each user, and when
+    -- (review of plan v2, Cr1): the user is waiting on a change while it
+    -- differs from the pinned key and is not kept. `verified_key`: the key
+    -- the user confirmed by comparing safety numbers on this device.
+    ALTER TABLE identity_keys ADD COLUMN served_key BLOB CHECK (length(served_key) = 32);
+    ALTER TABLE identity_keys ADD COLUMN served_at_ms INTEGER
+        CHECK ((served_at_ms IS NULL) = (served_key IS NULL));
+    ALTER TABLE identity_keys ADD COLUMN verified_key BLOB CHECK (length(verified_key) = 32);
+    ALTER TABLE identity_keys ADD COLUMN verified_at_ms INTEGER
+        CHECK ((verified_at_ms IS NULL) = (verified_key IS NULL));
+
+    -- Each identity key the instance served for a user other than the one
+    -- pinned, once. `kept_at_ms`: when the user chose to keep the pinned
+    -- key (the only decision: a changed key is never accepted).
+    CREATE TABLE identity_key_changes (
+        user_id    BLOB    NOT NULL CHECK (length(user_id) = 16),
+        served_key BLOB    NOT NULL CHECK (length(served_key) = 32),
+        seen_at_ms INTEGER NOT NULL,
+        kept_at_ms INTEGER,
+        PRIMARY KEY (user_id, served_key)
+    ) STRICT, WITHOUT ROWID;
+
+    -- The key of each device this device has seen in a leaf or a claimed
+    -- KeyPackage, pinned on first sight, from one group to another (ADR
+    -- 0019, section 2), and each other key seen for it since.
+    CREATE TABLE device_keys (
+        user_id       BLOB    NOT NULL CHECK (length(user_id) = 16),
+        device_id     BLOB    NOT NULL CHECK (length(device_id) = 16),
+        signature_key BLOB    NOT NULL CHECK (length(signature_key) = 32),
+        pinned_at_ms  INTEGER NOT NULL,
+        PRIMARY KEY (user_id, device_id)
+    ) STRICT, WITHOUT ROWID;
+    CREATE TABLE device_key_changes (
+        user_id    BLOB    NOT NULL CHECK (length(user_id) = 16),
+        device_id  BLOB    NOT NULL CHECK (length(device_id) = 16),
+        served_key BLOB    NOT NULL CHECK (length(served_key) = 32),
+        seen_at_ms INTEGER NOT NULL,
+        kept_at_ms INTEGER,
+        PRIMARY KEY (user_id, device_id, served_key)
+    ) STRICT, WITHOUT ROWID;
+
+    -- A certificate of a later version than this client reads (issue #13):
+    -- the conversation waits for an update of the client, since this time;
+    -- `client_outdated_from_ms`, the time the first message it cannot read
+    -- was sent (or its Welcome received): the instance keeps it for the
+    -- retention from then. `recreate_pinned`: the user kept the pinned keys
+    -- (task 11, C1) while this device held `alarm_generation`; no generation
+    -- up to it is joined again, a later one or a recreation clears it.
+    ALTER TABLE conversations ADD COLUMN client_outdated_since_ms INTEGER;
+    ALTER TABLE conversations ADD COLUMN client_outdated_from_ms INTEGER
+        CHECK (client_outdated_from_ms IS NULL OR client_outdated_since_ms IS NOT NULL);
+    ALTER TABLE conversations ADD COLUMN recreate_pinned INTEGER NOT NULL DEFAULT 0
+        CHECK (recreate_pinned IN (0, 1));
+    ALTER TABLE conversations ADD COLUMN alarm_generation INTEGER
+        CHECK (alarm_generation >= 0 AND (alarm_generation IS NOT NULL) = (recreate_pinned = 1));
+
+    -- Created last, on the final tables (review of task 11's plan, I6): no
+    -- alarm and no change of a key is ever deleted, and each changes only by
+    -- its lifting or by the user keeping the pinned key; a pinned key is
+    -- never deleted nor replaced, only what was served and verified moves.
+    -- `recursive_triggers` (set at every opening) makes a REPLACE fire them.
+    CREATE TRIGGER alarms_never_deleted BEFORE DELETE ON alarms
+    BEGIN SELECT RAISE(ABORT, 'an alarm is never deleted'); END;
+    CREATE TRIGGER alarms_only_lifted BEFORE UPDATE ON alarms
+    WHEN NOT (OLD.lifted = 0 AND NEW.lifted = 1 AND NEW.lifted_at_ms IS NOT NULL
+              AND NEW.id IS OLD.id AND NEW.conversation_id IS OLD.conversation_id
+              AND NEW.cause IS OLD.cause AND NEW.device_id IS OLD.device_id
+              AND NEW.user_id IS OLD.user_id AND NEW.at_ms IS OLD.at_ms
+              AND NEW.merged IS OLD.merged)
+    BEGIN SELECT RAISE(ABORT, 'an alarm changes only when lifted'); END;
+    CREATE TRIGGER identity_key_changes_never_deleted BEFORE DELETE ON identity_key_changes
+    BEGIN SELECT RAISE(ABORT, 'a change of key is never deleted'); END;
+    CREATE TRIGGER identity_key_changes_only_kept BEFORE UPDATE ON identity_key_changes
+    WHEN NOT (OLD.kept_at_ms IS NULL AND NEW.kept_at_ms IS NOT NULL
+              AND NEW.user_id IS OLD.user_id AND NEW.served_key IS OLD.served_key
+              AND NEW.seen_at_ms IS OLD.seen_at_ms)
+    BEGIN SELECT RAISE(ABORT, 'a change of key changes only when kept'); END;
+    CREATE TRIGGER device_key_changes_never_deleted BEFORE DELETE ON device_key_changes
+    BEGIN SELECT RAISE(ABORT, 'a change of key is never deleted'); END;
+    CREATE TRIGGER device_key_changes_only_kept BEFORE UPDATE ON device_key_changes
+    WHEN NOT (OLD.kept_at_ms IS NULL AND NEW.kept_at_ms IS NOT NULL
+              AND NEW.user_id IS OLD.user_id AND NEW.device_id IS OLD.device_id
+              AND NEW.served_key IS OLD.served_key AND NEW.seen_at_ms IS OLD.seen_at_ms)
+    BEGIN SELECT RAISE(ABORT, 'a change of key changes only when kept'); END;
+    CREATE TRIGGER identity_keys_never_deleted BEFORE DELETE ON identity_keys
+    BEGIN SELECT RAISE(ABORT, 'a pinned key is never deleted'); END;
+    CREATE TRIGGER identity_keys_never_replaced
+    BEFORE UPDATE OF user_id, identity_key, pinned_at_ms ON identity_keys
+    BEGIN SELECT RAISE(ABORT, 'a pinned key is never replaced'); END;
+    CREATE TRIGGER device_keys_never_deleted BEFORE DELETE ON device_keys
+    BEGIN SELECT RAISE(ABORT, 'a pinned key is never deleted'); END;
+    CREATE TRIGGER device_keys_never_replaced
+    BEFORE UPDATE OF user_id, device_id, signature_key, pinned_at_ms ON device_keys
+    BEGIN SELECT RAISE(ABORT, 'a pinned key is never replaced'); END;
+";
+
 pub(super) const MIGRATIONS: &[&str] = &[
     V1_STORE_INFO,
     V2_MLS,
@@ -323,6 +460,7 @@ pub(super) const MIGRATIONS: &[&str] = &[
     V7_IDENTITY_KEYS,
     V8_RECREATIONS,
     V9_DM_PEERS,
+    V10_TRUST,
 ];
 
 /// The schema version this client writes.

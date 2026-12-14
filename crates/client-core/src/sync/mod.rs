@@ -882,8 +882,20 @@ fn context_in(
     conversation: Uuid,
     known: Known,
     now_ms: u64,
+    trigger: Trigger,
 ) -> Result<Context, LocalStoreError> {
+    // The user's lifting (task 11; review of plan v2, Im4): what stays open.
+    let alarms_left = match trigger {
+        Trigger::AlarmLifted => kept::open_alarms(transaction, conversation)?
+            .iter()
+            .any(|(cause, _)| cause.kept_only()),
+        Trigger::KeptPinned { user, cause } => kept::open_alarms(transaction, conversation)?
+            .iter()
+            .any(|open| *open != (cause, Some(user))),
+        _ => false,
+    };
     Ok(Context {
+        alarms_left,
         minor: known.minor,
         instance_generation: known.instance_generation,
         now_ms,
@@ -925,7 +937,7 @@ fn transition(
     known: Known,
     now_ms: u64,
 ) -> Result<(Conversation, Step), Failure> {
-    let context = context_in(transaction, id, known, now_ms)?;
+    let context = context_in(transaction, id, known, now_ms, trigger)?;
     let current = kept::conversation(transaction, id)?
         .unwrap_or_else(|| Conversation::new(id, State::NoGroup, now_ms));
     let pending = kept::pending_commit(transaction, id)?;
@@ -995,17 +1007,27 @@ fn transition(
                 cause,
                 device,
                 user,
-            } => kept::record_alarm(
-                transaction,
-                id,
-                &AlarmRecord {
-                    cause,
-                    device,
-                    user,
-                    at_ms: now_ms,
-                    lifted: false,
-                },
-            )?,
+            } => {
+                // One open alarm by cause, user and device: raised again, it
+                // is the same (task 11, I1).
+                kept::record_alarm(
+                    transaction,
+                    Some(id),
+                    &AlarmRecord {
+                        cause,
+                        device,
+                        user,
+                        at_ms: now_ms,
+                        lifted: false,
+                    },
+                )?;
+            }
+            Action::LiftAlarms => {
+                kept::lift_alarms(transaction, id, now_ms)?;
+            }
+            Action::KeepPinned { user, cause } => {
+                kept::keep_pinned(transaction, id, user, cause, now_ms)?;
+            }
             Action::DropWelcomes => {
                 for welcome in kept::waiting_welcomes(transaction)? {
                     if welcome.conversation == id {
@@ -2559,6 +2581,7 @@ fn perform<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid, before: &Conversation
             }
             Action::ReadOld(after) => shared.send(id, Input::ReadOld(after)),
             Action::Recreate => shared.send(id, Input::Recreate),
+            Action::Flush => shared.send(id, Input::Flush),
             // Written in the transition's transaction.
             Action::DropPendingCommit
             | Action::WriteGap
@@ -2568,6 +2591,8 @@ fn perform<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid, before: &Conversation
             | Action::AcknowledgePending { .. }
             | Action::RecordResync
             | Action::RecordAlarm { .. }
+            | Action::LiftAlarms
+            | Action::KeepPinned { .. }
             | Action::DropWelcomes => {}
             // The outbox sends only in `Joined` without a pending commit:
             // the state is the pause.

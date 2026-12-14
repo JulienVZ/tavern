@@ -9,8 +9,8 @@
 use uuid::Uuid;
 
 use crate::local::sync::{
-    AlarmCause, BrokenCause, CommitKind, Conversation, Recreation, RecreationCause, Report,
-    ResyncRetry, State,
+    AlarmCause, BrokenCause, CommitKind, Conversation, Outdated, Recreation, RecreationCause,
+    Report, ResyncRetry, State,
 };
 
 /// A day, in milliseconds.
@@ -97,6 +97,11 @@ pub(crate) struct Context {
     /// The instance generation of the last `Connected` (review of the plan
     /// of 10c, C: taken from the event, never from the store).
     pub(crate) instance_generation: u64,
+    /// For the user's lifting of an alarm (task 11): an alarm only keeping
+    /// the pinned key lifts is open in the conversation; for keeping the
+    /// pinned key, an alarm stays open beyond those it lifts (review of
+    /// plan v2, Im4). Read in the transaction of the decision.
+    pub(crate) alarms_left: bool,
 }
 
 /// A conversation as `GET /v1/conversations` lists it.
@@ -239,15 +244,55 @@ pub(crate) enum Trigger {
     /// The user asks for the recreation of a conversation whose retry
     /// failed (decision 4).
     RecreateRequested,
-    /// The user lifted the alarm (task 11).
+    /// The user lifted the alarms of the conversation that a plain lifting
+    /// lifts (task 11, D3'): refused while one that only keeping the
+    /// pinned key lifts is open (`Context::alarms_left`).
     #[cfg_attr(
         not(any(test, feature = "test-faults")),
-        expect(
-            dead_code,
-            reason = "produced by the user's action of task 11; tests make it"
-        )
+        expect(dead_code, reason = "produced by the user's action, task 11, commit 4")
     )]
     AlarmLifted,
+    /// The user kept the pinned key of `user` for the alarms of `cause`
+    /// (task 11, C1): every change of that user for that cause kept, its
+    /// alarms lifted, and the pinned keys recreate the group.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "produced by the user's action, task 11, commit 4")
+    )]
+    KeptPinned { user: Uuid, cause: AlarmCause },
+    /// The GroupInfo of an external commit is of a generation up to the one
+    /// at which the user kept the pinned keys: never joined (review of plan
+    /// v2, Im5).
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "produced by the external commit, task 11, commit 4"
+        )
+    )]
+    KeptGeneration,
+    /// A certificate of a later version than this client reads (issue #13):
+    /// the conversation waits for an update; `from_ms`, when the first
+    /// message it cannot read was sent (or its Welcome received).
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "produced by the engine, task 11, commit 3")
+    )]
+    ClientOutdated { from_ms: Option<u64> },
+    /// This client is another version than the one that found a certificate
+    /// it could not read (D6).
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "produced by the engine, task 11, commit 3")
+    )]
+    ClientUpdated,
+    /// A pass: what waits for an update of the client is tried again (the
+    /// Welcome, the external commit; the reading is the pass's own).
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "produced by the engine, task 11, commit 3")
+    )]
+    OutdatedRetry,
     /// The time to check the leaf's age has come (every 24 hours, and at
     /// each `Connected`).
     LeafCheck,
@@ -360,6 +405,15 @@ pub(crate) enum Action {
         generation: u64,
         cause: Option<RecreationCause>,
     },
+    /// Lifts the conversation's open alarms that a plain lifting lifts
+    /// (task 11, D3').
+    LiftAlarms,
+    /// Keeps every change of `user`'s keys for `cause` not kept yet, and
+    /// lifts the conversation's alarms of that user and cause (task 11,
+    /// C1; review of plan v2, Im3).
+    KeepPinned { user: Uuid, cause: AlarmCause },
+    /// Sends what waits (the pending commit, else the outbox).
+    Flush,
 }
 
 /// The next state, and what to do.
@@ -637,10 +691,248 @@ pub(crate) fn step(
     context: Context,
     trigger: Trigger,
 ) -> Step {
+    let mut next = transition(conversation, pending, context, trigger);
+    let entered = &mut next.conversation;
+    if entered.state == State::Joined {
+        // Joined in a generation after the one the user kept the pinned
+        // keys at (task 11, invariant 9): done.
+        if entered
+            .recreate_pinned
+            .is_some_and(|kept| entered.generation > kept)
+        {
+            entered.recreate_pinned = None;
+        }
+        // A join made (issue #13): the group holds no certificate this
+        // client cannot read; reading may find one again.
+        let joined = match trigger {
+            Trigger::WelcomeJoined { .. } => true,
+            Trigger::CommitAnswered(Answer::Accepted { .. }) => matches!(
+                conversation.state,
+                State::Creating | State::Joining | State::Resyncing
+            ),
+            _ => false,
+        };
+        if joined {
+            entered.client_outdated = None;
+        }
+    }
+    next
+}
+
+/// A certificate this client cannot read (issue #13): the state kept, the
+/// conversation waits for an update, from the oldest message it cannot
+/// read.
+fn outdated(conversation: &Conversation, context: Context, from_ms: Option<u64>) -> Step {
+    let mut next = conversation.clone();
+    let earlier = conversation.client_outdated;
+    next.client_outdated = Some(Outdated {
+        since_ms: earlier.map_or(context.now_ms, |outdated| outdated.since_ms),
+        from_ms: match (earlier.and_then(|outdated| outdated.from_ms), from_ms) {
+            (Some(earlier), Some(from)) => Some(earlier.min(from)),
+            (earlier, from) => earlier.or(from),
+        },
+    });
+    Step::stay(&next)
+}
+
+/// While a conversation waits for an update of the client (issue #13):
+/// nothing new starts, neither a reading of a notification (the actor's),
+/// nor a join, a commit or a recreation; what was sent is still answered,
+/// the user's decisions still apply. `None`: the trigger goes on.
+fn while_outdated(
+    conversation: &Conversation,
+    pending: Option<CommitKind>,
+    context: Context,
+    trigger: Trigger,
+) -> Option<Step> {
+    use Action::*;
+    let state = conversation.state;
+    // What waited, in this order (D6): the inbox, the reading, the external
+    // commit; then what is to send.
+    let again = |actions: &mut Vec<Action>| {
+        if context.welcome_waiting {
+            actions.push(JoinByWelcome);
+        }
+        if matches!(state, State::Joining | State::Resyncing)
+            && pending.is_none()
+            && conversation.failed_epoch.is_none()
+        {
+            actions.push(ExternalCommit(external_kind(state)));
+        }
+    };
+    match trigger {
+        Trigger::ClientUpdated => {
+            let mut next = conversation.clone();
+            next.client_outdated = None;
+            if state == State::Broken(BrokenCause::Alarm) {
+                return Some(Step::stay(&next));
+            }
+            let mut actions = Vec::new();
+            if context.welcome_waiting {
+                actions.push(JoinByWelcome);
+            }
+            if matches!(state, State::Joined | State::BeingRemoved { .. }) {
+                actions.push(Read);
+            }
+            if matches!(state, State::Joining | State::Resyncing)
+                && pending.is_none()
+                && conversation.failed_epoch.is_none()
+            {
+                actions.push(ExternalCommit(external_kind(state)));
+            }
+            actions.push(Flush);
+            Some(Step::to(&next, state, &actions))
+        }
+        // The pass reads by itself; the Welcome and the external commit are
+        // tried again (the GroupInfo may no longer hold the later device).
+        Trigger::OutdatedRetry => {
+            if state == State::Broken(BrokenCause::Alarm) {
+                return Some(Step::stay(conversation));
+            }
+            let mut actions = Vec::new();
+            again(&mut actions);
+            Some(Step::to(conversation, state, &actions))
+        }
+        Trigger::Listed(listed) => {
+            let mut next = conversation.clone();
+            next.read_only = listed.read_only;
+            Some(Step::stay(&next))
+        }
+        Trigger::WelcomeJoined { .. }
+        | Trigger::CommitAnswered(_)
+        | Trigger::Reported(_)
+        | Trigger::PendingExpired
+        | Trigger::AlarmLifted
+        | Trigger::KeptPinned { .. } => None,
+        _ => Some(Step::stay(conversation)),
+    }
+}
+
+/// Where the user kept the pinned keys at generation `kept` (task 11, C1;
+/// review of plan v2, Im5): no generation up to it is joined again, by any
+/// path; the list gives a later one to join, or a recreation with the
+/// pinned keys at rank 0. `None`: the trigger goes on.
+fn kept_pinned(
+    conversation: &Conversation,
+    pending: Option<CommitKind>,
+    context: Context,
+    trigger: Trigger,
+    kept: u64,
+) -> Option<Step> {
+    use Action::*;
+    let state = conversation.state;
+    let outside = |conversation: &Conversation| {
+        let mut actions = Vec::new();
+        if pending.is_some() {
+            actions.push(DropPendingCommit);
+        }
+        actions.push(ReadList);
+        let mut next = conversation.clone();
+        next.tries = None;
+        next.failed_epoch = None;
+        Step::to(&next, State::Outside, &actions)
+    };
+    match trigger {
+        Trigger::Listed(listed) => {
+            let (generation, _) = listed.group?;
+            if generation > kept {
+                return None;
+            }
+            let mut next = conversation.clone();
+            next.read_only = listed.read_only;
+            match state {
+                // Its pending commit is its recreation, answered by the
+                // instance; one in the list is checked again (Im6).
+                State::Creating => None,
+                State::NeedsRecreation => Some(recreation_due(&next, context)),
+                State::NoGroup
+                | State::Outside
+                | State::Unjoinable
+                | State::AwaitingWelcome
+                | State::Joining
+                | State::Resyncing => {
+                    let target = u32::try_from(generation.max(kept))
+                        .ok()
+                        .and_then(tavern_protocol::group_generation::next)
+                        .map(u64::from)?;
+                    if target <= next.generation {
+                        return Some(Step::stay(&next));
+                    }
+                    next.recreation = Some(Recreation {
+                        target,
+                        cause: RecreationCause::UserRequest,
+                        not_before_ms: None,
+                        old_read: false,
+                    });
+                    next.creations_refused = 0;
+                    next.tries = None;
+                    next.failed_epoch = None;
+                    next.report = Report::None;
+                    next.report_sends = 0;
+                    let mut actions = Vec::new();
+                    if pending.is_some() {
+                        actions.push(DropPendingCommit);
+                    }
+                    actions.push(ReadOld(AfterOldRead::Schedule));
+                    Some(Step::to(&next, State::NeedsRecreation, &actions))
+                }
+                _ => None,
+            }
+        }
+        // The list decides, never a direct external commit.
+        Trigger::JoinConversation
+            if matches!(state, State::Outside | State::Unjoinable | State::NoGroup) =>
+        {
+            Some(Step::to(conversation, state, &[ReadList]))
+        }
+        Trigger::BarrierPassed | Trigger::WelcomeFailed
+            if matches!(state, State::AwaitingWelcome | State::NoGroup)
+                && conversation.generation <= kept =>
+        {
+            Some(outside(conversation))
+        }
+        Trigger::KeptGeneration => Some(outside(conversation)),
+        Trigger::LaterGroupInfo { generation } | Trigger::Adopt { generation, .. }
+            if generation <= kept =>
+        {
+            Some(Step::stay(conversation))
+        }
+        _ => None,
+    }
+}
+
+fn transition(
+    conversation: &Conversation,
+    pending: Option<CommitKind>,
+    context: Context,
+    trigger: Trigger,
+) -> Step {
     use Action::*;
     let state = conversation.state;
     let alarmed = state == State::Broken(BrokenCause::Alarm);
-    // Global transitions, before any other.
+    // Global transitions, before any other: the alarm, then a certificate
+    // this client cannot read (issue #13), before `WelcomeFailed`,
+    // `BarrierPassed`, `OutOfSync` and the joins.
+    match trigger {
+        Trigger::Alarm {
+            cause,
+            device,
+            user,
+        } => {
+            let mut actions = Vec::new();
+            if pending.is_some() {
+                actions.push(DropPendingCommit);
+            }
+            actions.push(RecordAlarm {
+                cause,
+                device,
+                user,
+            });
+            return Step::to(conversation, State::Broken(BrokenCause::Alarm), &actions);
+        }
+        Trigger::ClientOutdated { from_ms } => return outdated(conversation, context, from_ms),
+        _ => {}
+    }
     match trigger {
         Trigger::Recreate
         | Trigger::Listed(Listed {
@@ -666,29 +958,25 @@ pub(crate) fn step(
             code: Refusal::GroupRecreationRequired,
             ..
         }) => return Step::to(conversation, state, &[ReadList]),
-        Trigger::Alarm {
-            cause,
-            device,
-            user,
-        } => {
-            let mut actions = Vec::new();
-            if pending.is_some() {
-                actions.push(DropPendingCommit);
-            }
-            actions.push(RecordAlarm {
-                cause,
-                device,
-                user,
-            });
-            return Step::to(conversation, State::Broken(BrokenCause::Alarm), &actions);
-        }
         Trigger::Listed(
             listed @ Listed {
                 needs_recreation: true,
                 ..
             },
-        ) => return needs_recreation(conversation, pending, context, listed),
+        ) if conversation.client_outdated.is_none() => {
+            return needs_recreation(conversation, pending, context, listed);
+        }
         _ => {}
+    }
+    if conversation.client_outdated.is_some()
+        && let Some(step) = while_outdated(conversation, pending, context, trigger)
+    {
+        return step;
+    }
+    if let Some(kept) = conversation.recreate_pinned
+        && let Some(step) = kept_pinned(conversation, pending, context, trigger, kept)
+    {
+        return step;
     }
     // The read-only flag follows the list in every state; it changes
     // nothing else by itself.
@@ -750,13 +1038,47 @@ pub(crate) fn step(
         // the list then decides, the members all checked again as it joins.
         // A recreation noted meanwhile is applied only if the list still
         // asks for it.
+        //
+        // Task 11 (D3', Im4): refused while an alarm only keeping the pinned
+        // key lifts is open; the conversation leaves the alarm only once no
+        // alarm is open.
         (State::Broken(BrokenCause::Alarm), Trigger::AlarmLifted) => {
+            if context.alarms_left {
+                return Step::stay(conversation);
+            }
             let mut next = conversation.clone();
             next.recreation_requested = false;
             next.recreation = None;
             next.tries = None;
             next.failed_epoch = None;
-            Step::to(&next, State::Outside, &[DeleteGroup, ReadList])
+            Step::to(&next, State::Outside, &[LiftAlarms, DeleteGroup, ReadList])
+        }
+        // The user kept the pinned key (C1): its changes kept and its alarms
+        // lifted; the recreation with the pinned keys noted for good, at the
+        // generation held. Out of the alarm only once none is open (Im4).
+        (State::Broken(BrokenCause::Alarm), Trigger::KeptPinned { user, cause })
+            if cause.kept_only() =>
+        {
+            let mut next = conversation.clone();
+            next.recreate_pinned = Some(
+                conversation
+                    .recreate_pinned
+                    .map_or(conversation.generation, |kept| {
+                        kept.max(conversation.generation)
+                    }),
+            );
+            if context.alarms_left {
+                return Step::to(&next, state, &[KeepPinned { user, cause }]);
+            }
+            next.recreation_requested = false;
+            next.recreation = None;
+            next.tries = None;
+            next.failed_epoch = None;
+            Step::to(
+                &next,
+                State::Outside,
+                &[KeepPinned { user, cause }, DeleteGroup, ReadList],
+            )
         }
         (State::Broken(BrokenCause::Alarm), _) => Step::stay(conversation),
         // Broken by its resyncs (decision 4 of task 10c): the user's retry
