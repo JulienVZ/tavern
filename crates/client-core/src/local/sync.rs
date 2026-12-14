@@ -1719,31 +1719,52 @@ pub(crate) fn dms_missing(
     Ok(missing)
 }
 
-/// Links the DM `next`, which this device has not kept yet, to `earlier`,
-/// the DM of the same pair it continues, before its row is made (I7): the
-/// row made here with the link, and the messages of `earlier` still to
-/// send moved to it, to be encrypted for its group (M4), with new ids (the
-/// instance's idempotence is per id). Nothing if `next` is kept already.
+/// Links the DM `next` to `earlier`, the DM of the same pair it continues
+/// (I7): its row made with the link, or, kept already without a link (its
+/// Welcome came before the list: review of 361a116..c5b2ee7, I1), linked
+/// now; then the messages of `earlier` not sent (waiting or failed, minor
+/// 3) moved to it, to be encrypted for its group (M4), with new ids (the
+/// instance's idempotence is per id). Idempotent: nothing when `next` is
+/// linked already, or `earlier` continued by another DM.
 pub(crate) fn link_continuation(
     connection: &Connection,
     next: Uuid,
     earlier: Uuid,
     now_ms: u64,
 ) -> Result<bool, LocalStoreError> {
-    if conversation(connection, next)?.is_some() {
+    if next == earlier || continued_by(connection, earlier)?.is_some() {
         return Ok(false);
     }
-    let mut row = Conversation::new(next, State::NoGroup, now_ms);
-    row.continuation_of = Some(earlier);
+    let row = match conversation(connection, next)? {
+        Some(row) if row.continuation_of.is_some() => return Ok(false),
+        Some(mut row) => {
+            row.continuation_of = Some(earlier);
+            row
+        }
+        None => {
+            let mut row = Conversation::new(next, State::NoGroup, now_ms);
+            row.continuation_of = Some(earlier);
+            row
+        }
+    };
     put_conversation(connection, &row, now_ms)?;
-    let waiting: Vec<i64> = connection
-        .prepare("SELECT id FROM outbox WHERE conversation_id = ?1 AND status = 1 ORDER BY id")
+    move_outbox(connection, earlier, next)?;
+    Ok(true)
+}
+
+/// Moves the messages of `from` not sent (waiting or failed) to `to`, in
+/// their order, to be encrypted again there, with new ids.
+fn move_outbox(connection: &Connection, from: Uuid, to: Uuid) -> Result<(), LocalStoreError> {
+    let unsent: Vec<i64> = connection
+        .prepare(
+            "SELECT id FROM outbox WHERE conversation_id = ?1 AND status IN (1, 2) ORDER BY id",
+        )
         .map_err(|error| database(&error))?
-        .query_map([earlier.as_bytes().as_slice()], |row| row.get(0))
+        .query_map([from.as_bytes().as_slice()], |row| row.get(0))
         .map_err(|error| database(&error))?
         .collect::<Result<_, _>>()
         .map_err(|error| database(&error))?;
-    for id in waiting {
+    for id in unsent {
         connection
             .execute(
                 "UPDATE outbox SET conversation_id = ?2, client_message_id = ?3, \
@@ -1751,17 +1772,20 @@ pub(crate) fn link_continuation(
                  WHERE id = ?1",
                 params![
                     id,
-                    next.as_bytes().as_slice(),
+                    to.as_bytes().as_slice(),
                     Uuid::new_v4().as_bytes().as_slice()
                 ],
             )
             .map_err(|error| database(&error))?;
     }
-    Ok(true)
+    Ok(())
 }
 
 /// Minor 4 of the review of the plan of 10c: `earlier` is listed again
-/// while the DM that continued it is not: the link is lost.
+/// while the DM that continued it is not: the link is lost, and the
+/// messages not sent there come back to `earlier` (review of
+/// 361a116..c5b2ee7, minor 2): the continuation, no longer listed, would
+/// never send them.
 pub(crate) fn unlink_continuation(
     connection: &Connection,
     earlier: Uuid,
@@ -1779,5 +1803,6 @@ pub(crate) fn unlink_continuation(
             [next.as_bytes().as_slice()],
         )
         .map_err(|error| database(&error))?;
+    move_outbox(connection, next, earlier)?;
     Ok(true)
 }

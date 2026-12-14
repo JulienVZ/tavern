@@ -32,6 +32,7 @@ pub(super) fn connected(minor: u32) -> GatewayEvent {
         server_time_ms: NOW_MS,
         protocol_minor: minor,
         message_retention_days: 30,
+        connection: 1,
     }
 }
 

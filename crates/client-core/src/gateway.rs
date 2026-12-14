@@ -13,7 +13,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
@@ -208,6 +208,10 @@ pub enum GatewayEvent {
         /// `TAVERN_MESSAGE_RETENTION_DAYS` of the instance, 0 when it does
         /// not say (minor below 9): nothing is sent again past it.
         message_retention_days: u32,
+        /// The number of this connection, from 1 as the gateway starts: what
+        /// the client checked of it (the instance generation, task 10c, C)
+        /// is tied to it ([`Gateway::connection`]).
+        connection: u64,
     },
     /// The instance's generation is lower than the one this device saw
     /// last: it went back to an earlier backup (task 10c, M2). Not told by
@@ -432,6 +436,7 @@ impl Stall {
 pub struct Gateway {
     commands: mpsc::Sender<Command>,
     connected: Arc<AtomicBool>,
+    connections: Arc<AtomicU64>,
     request_timeout: Duration,
     task: tokio::task::JoinHandle<()>,
     #[cfg_attr(not(feature = "test-faults"), expect(dead_code, reason = "tests only"))]
@@ -477,6 +482,7 @@ impl Gateway {
         let (commands, command_queue) = mpsc::channel(64);
         let (events, event_queue) = mpsc::channel(queue);
         let connected = Arc::new(AtomicBool::new(false));
+        let connections = Arc::new(AtomicU64::new(0));
         let stall = Stall::default();
         let task = tokio::spawn(run(
             url,
@@ -485,6 +491,7 @@ impl Gateway {
             events,
             Flags {
                 up: Arc::clone(&connected),
+                connections: Arc::clone(&connections),
                 stall: stall.clone(),
                 welcomes_dropped,
             },
@@ -493,6 +500,7 @@ impl Gateway {
             Self {
                 commands,
                 connected,
+                connections,
                 request_timeout,
                 task,
                 stall,
@@ -504,6 +512,12 @@ impl Gateway {
     /// Whether the connection is up and authenticated.
     pub fn is_connected(&self) -> bool {
         self.connected.load(Ordering::Acquire)
+    }
+
+    /// The number of the last connection that came up (0 before the
+    /// first), as its `Connected` says.
+    pub(crate) fn connection(&self) -> u64 {
+        self.connections.load(Ordering::Acquire)
     }
 
     /// Sends a request and waits for its answer: [`REQUEST_TIMEOUT`] at
@@ -689,6 +703,8 @@ enum Ended {
 struct Flags {
     /// Whether a connection is up and authenticated.
     up: Arc<AtomicBool>,
+    /// The number of the last connection up, counted before `up` is set.
+    connections: Arc<AtomicU64>,
     /// Tests: a stall of the writes.
     stall: Stall,
     /// Set when a Welcome is dropped, cleared as each connection begins.
@@ -828,6 +844,7 @@ async fn connection(
 ) -> Ended {
     let Flags {
         up,
+        connections,
         stall,
         welcomes_dropped,
     } = flags;
@@ -869,6 +886,7 @@ async fn connection(
         Err(ended) => return ended,
     };
 
+    let number = connections.fetch_add(1, Ordering::AcqRel) + 1;
     up.store(true, Ordering::Release);
     let new_devices = ready
         .new_devices
@@ -904,6 +922,7 @@ async fn connection(
                 .limits
                 .as_ref()
                 .map_or(0, |limits| limits.message_retention_days),
+            connection: number,
         },
         &mut missed,
     ) {

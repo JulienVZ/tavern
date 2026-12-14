@@ -964,6 +964,12 @@ async fn a_missing_dm_is_continued_by_the_dm_of_its_pair() {
         put_dm_peer(tx, other, carol)?;
         let waiting = queue_message(tx, earlier, Uuid::from_u128(0xc1), b"later", NOW_MS)?;
         let first = outbox(tx, earlier)?[0].client_message_id;
+        // A message failed before: moved too (review of 361a116..c5b2ee7,
+        // minor 3).
+        let failed = queue_message(tx, earlier, Uuid::from_u128(0xc2), b"failed", NOW_MS)?;
+        let mut entry = outbox(tx, earlier)?.pop().unwrap();
+        entry.status = OutboxStatus::Failed;
+        update_outbox(tx, &entry)?;
         assert_eq!(
             dms_missing(tx, &[next, other])?,
             [(earlier, bob)],
@@ -980,19 +986,66 @@ async fn a_missing_dm_is_continued_by_the_dm_of_its_pair() {
         let moved = outbox(tx, next)?;
         assert!(outbox(tx, earlier)?.is_empty());
         assert_eq!(moved[0].id, waiting);
+        assert_eq!(
+            (moved[1].id, moved[1].status),
+            (failed, OutboxStatus::Failed)
+        );
         Ok((moved, first))
     })
     .await
     .unwrap();
     assert!(moved[0].ciphertext.is_none());
     assert_ne!(moved[0].client_message_id, first_id, "a new id");
-    // The earlier DM listed again, its continuation not: the link is lost.
-    let unlinked = with(&store, move |tx| {
+    // The earlier DM listed again, its continuation not: the link is lost,
+    // and the messages not sent come back (review of 361a116..c5b2ee7,
+    // minor 2).
+    let (unlinked, back, left) = with(&store, move |tx| {
         assert!(!unlink_continuation(tx, earlier, &[earlier, next])?);
         assert!(unlink_continuation(tx, earlier, &[earlier])?);
-        continued_by(tx, earlier)
+        Ok((
+            continued_by(tx, earlier)?,
+            outbox(tx, earlier)?,
+            outbox(tx, next)?,
+        ))
     })
     .await
     .unwrap();
     assert_eq!(unlinked, None);
+    assert_eq!(
+        back.iter()
+            .map(|entry| entry.body.clone())
+            .collect::<Vec<_>>(),
+        [b"later".to_vec(), b"failed".to_vec()]
+    );
+    assert!(left.is_empty());
+}
+
+/// Review of 361a116..c5b2ee7, I1: the continuation kept already (its
+/// Welcome came before the list), without a link: linked now, the messages
+/// moved; once only.
+#[tokio::test]
+async fn a_continuation_kept_already_is_linked() {
+    let (_dir, store) = store();
+    let (earlier, next) = (conversation_id(1), conversation_id(2));
+    let (linked, again, moved) = with(&store, move |tx| {
+        put_conversation(
+            tx,
+            &Conversation::new(earlier, State::Joined, NOW_MS),
+            NOW_MS,
+        )?;
+        queue_message(tx, earlier, Uuid::from_u128(0xc1), b"later", NOW_MS)?;
+        put_conversation(tx, &Conversation::new(next, State::NoGroup, NOW_MS), NOW_MS)?;
+        let linked = link_continuation(tx, next, earlier, NOW_MS)?;
+        let again = link_continuation(tx, next, earlier, NOW_MS)?;
+        Ok((linked, again, outbox(tx, next)?))
+    })
+    .await
+    .unwrap();
+    assert!(linked && !again);
+    assert_eq!(moved.len(), 1);
+    let row = with(&store, move |tx| conversation(tx, next))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.continuation_of, Some(earlier));
 }

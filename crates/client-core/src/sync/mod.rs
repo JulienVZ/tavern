@@ -14,7 +14,7 @@ pub(crate) mod state;
 
 pub(crate) mod read;
 
-pub(crate) use self::live::Live;
+pub(crate) use self::live::{Checked, Live};
 pub use self::live::{
     ConversationState, ConversationView, GenerationCause, MessageContent, MessageView,
     OutgoingStatus, OutgoingView, SyncEngine,
@@ -1782,7 +1782,13 @@ fn link_dms(
             kept::link_continuation(transaction, *id, *earlier, now_ms)?;
         }
     }
-    let missing = kept::dms_missing(transaction, &listed)?;
+    // Never created again while the list has a DM of that pair (review of
+    // 361a116..c5b2ee7, I1): it is that pair's DM.
+    let listed_peers: Vec<Uuid> = pairs.iter().filter_map(|(_, peer)| *peer).collect();
+    let missing: Vec<(Uuid, Uuid)> = kept::dms_missing(transaction, &listed)?
+        .into_iter()
+        .filter(|(_, peer)| !listed_peers.contains(peer))
+        .collect();
     if !kept::missing_dms_due(transaction, missing.is_empty())? {
         for (id, _) in &missing {
             tracing::info!(conversation = %id, "a DM the instance no longer lists");

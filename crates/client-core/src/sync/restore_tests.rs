@@ -195,3 +195,103 @@ async fn the_dm_of_the_pair_listed_is_linked() {
     assert!(instance.dms_created.lock().unwrap().is_empty());
     stop(running.engine).await;
 }
+
+/// Review of 361a116..c5b2ee7, I1 (the reviewer's probe): a device of the
+/// pair back after the DM was created again. The list takes 5 s; the
+/// continuation's Welcome comes right after `Connected`, and makes its row
+/// first. Still linked, its message moved, and one `POST` in all, however
+/// many times the list is read after.
+#[tokio::test(start_paused = true)]
+async fn a_continuation_whose_welcome_comes_first_is_linked() {
+    let dm = Dm::new().await;
+    joined(&dm).await;
+    let bob = dm.bob.user_id;
+    dm.alice
+        .store
+        .transaction(move |transaction| {
+            kept::put_dm_peer(transaction, CONVERSATION, bob)?;
+            kept::queue_message(transaction, CONVERSATION, Uuid::new_v4(), b"later", NOW_MS)?;
+            transaction
+                .execute(
+                    "INSERT INTO client_state (name, value) VALUES (?1, 65536)",
+                    [kept::MISSING_DMS_DUE],
+                )
+                .map_err(|error| crate::local::LocalStoreError::Database(error.to_string()))?;
+            Ok::<_, crate::local::LocalStoreError>(())
+        })
+        .await
+        .unwrap();
+    let welcome = dm.welcome_from_bob_at(NEXT, 0, true).await;
+    let instance = FakeInstance::of(&dm);
+    let mut next = dm.listed_other(NEXT).await;
+    next.joined = true;
+    *instance.created_dm.lock().unwrap() = Some(next);
+    *instance.list_delay.lock().unwrap() = Duration::from_secs(5);
+    let running = start(&dm, &instance);
+    *instance.gateway.lock().unwrap() = Some(running.gateway.clone());
+    running.gateway.send(connected(9)).await.unwrap();
+    running
+        .gateway
+        .send(GatewayEvent::Welcome(
+            tavern_protocol::gateway::v1::WelcomeEvent {
+                welcome_id: Uuid::new_v4().as_bytes().to_vec(),
+                conversation_id: NEXT.as_bytes().to_vec(),
+                mls_welcome: welcome,
+                joined_seq: 1,
+            },
+        ))
+        .await
+        .unwrap();
+    until("linked", || async { continued_by(&dm).await == Some(NEXT) }).await;
+    let (_, moved, _) = running.engine.conversation(NEXT).await.unwrap().unwrap();
+    assert_eq!(
+        moved
+            .iter()
+            .map(|entry| entry.body.clone())
+            .collect::<Vec<_>>(),
+        [b"later".to_vec()]
+    );
+    // Lists read again (a connection, a DM created): never a POST again.
+    running.gateway.send(connected(9)).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(120)).await;
+    assert!(instance.lists.lock().unwrap().len() >= 2);
+    assert_eq!(instance.dms_created.lock().unwrap().len(), 1, "one POST");
+    stop(running.engine).await;
+}
+
+/// Review of 361a116..c5b2ee7, I1: the list shows a DM of the pair that
+/// cannot continue the missing one (it continues another already): the
+/// missing DM is never created again, a restore handled or not.
+#[tokio::test]
+async fn a_pair_listed_is_never_created_again() {
+    let dm = Dm::new().await;
+    let (older, listed) = (
+        Uuid::from_u128(0x0000_0000_0000_7000_8000_0000_0000_0e01),
+        Uuid::from_u128(0x0000_0000_0000_7000_8000_0000_0000_0e02),
+    );
+    let bob = dm.bob.user_id;
+    let missing = dm
+        .alice
+        .store
+        .transaction(move |transaction| {
+            kept::put_conversation(
+                transaction,
+                &kept::Conversation::new(CONVERSATION, kept::State::Joined, NOW_MS),
+                NOW_MS,
+            )?;
+            kept::put_dm_peer(transaction, CONVERSATION, bob)?;
+            let mut continuing = kept::Conversation::new(listed, kept::State::Joined, NOW_MS);
+            continuing.continuation_of = Some(older);
+            kept::put_conversation(transaction, &continuing, NOW_MS)?;
+            transaction
+                .execute(
+                    "INSERT INTO client_state (name, value) VALUES (?1, 65536)",
+                    [kept::MISSING_DMS_DUE],
+                )
+                .map_err(|error| crate::local::LocalStoreError::Database(error.to_string()))?;
+            link_dms(transaction, &[(listed, Some(bob))], NOW_MS)
+        })
+        .await
+        .unwrap();
+    assert_eq!(missing, Some(Vec::new()));
+}

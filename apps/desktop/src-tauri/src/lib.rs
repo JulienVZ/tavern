@@ -242,6 +242,7 @@ impl GatewayView {
                 server_time_ms: _,
                 protocol_minor: _,
                 message_retention_days: _,
+                connection: _,
             } => Self::Connected {
                 new_devices: new_devices
                     .into_iter()
@@ -1076,6 +1077,7 @@ mod tests {
                 server_time_ms: 1,
                 protocol_minor: 9,
                 message_retention_days: 30,
+                connection: 1,
             }),
             r#"{"type":"connected","newDevices":[],"securityNotices":[]}"#
         );

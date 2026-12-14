@@ -21,10 +21,32 @@ use crate::error::ClientError;
 use crate::gateway::{Gateway, RequestError};
 use crate::local::sync::{self as kept, BrokenCause, MessageKind, OutboxStatus, State};
 
+/// The connection whose instance generation the client checked last (task
+/// 10c, C): the transmitter sets it once that check passed, before it hands
+/// `Connected` on.
+#[derive(Debug, Default)]
+pub(crate) struct Checked(std::sync::atomic::AtomicU64);
+
+impl Checked {
+    /// The connection numbered `connection` passed the check.
+    pub(crate) fn passed(&self, connection: u64) {
+        self.0
+            .store(connection, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Whether the connection up now, numbered `connection`, may be used:
+    /// up, and checked (review of 361a116..c5b2ee7, minor 1: nothing goes to
+    /// an instance gone back while a reconnection is checked).
+    fn allows(&self, up: bool, connection: u64) -> bool {
+        up && self.0.load(std::sync::atomic::Ordering::Acquire) == connection
+    }
+}
+
 /// The instance, as the engine of a signed-in device uses it.
 pub(crate) struct Live {
     client: Client,
     gateway: Gateway,
+    checked: Arc<Checked>,
     external_sender: OnceCell<[u8; PUBLIC_KEY_LEN]>,
     /// Set when a Welcome was dropped since the connection began.
     welcomes_dropped: Arc<std::sync::atomic::AtomicBool>,
@@ -34,11 +56,13 @@ impl Live {
     pub(crate) fn new(
         client: Client,
         gateway: Gateway,
+        checked: Arc<Checked>,
         welcomes_dropped: Arc<std::sync::atomic::AtomicBool>,
     ) -> Self {
         Self {
             client,
             gateway,
+            checked,
             external_sender: OnceCell::new(),
             welcomes_dropped,
         }
@@ -47,10 +71,14 @@ impl Live {
 
 impl Instance for Live {
     fn is_connected(&self) -> bool {
-        self.gateway.is_connected()
+        self.checked
+            .allows(self.gateway.is_connected(), self.gateway.connection())
     }
 
     async fn request(&self, payload: ClientPayload) -> Result<ServerPayload, RequestError> {
+        if !self.is_connected() {
+            return Err(RequestError::NotSent);
+        }
         self.gateway.request(payload).await
     }
 
@@ -535,5 +563,25 @@ impl SyncEngine {
                 .reserved(conversation.conversation_id, &conversation.members);
         }
         Ok(conversation)
+    }
+}
+
+#[cfg(test)]
+mod checked_tests {
+    use super::Checked;
+
+    /// Review of 361a116..c5b2ee7, minor 1: a connection is used only once
+    /// its instance generation was checked, a reconnection included: up
+    /// alone (the previous connection checked) is not enough.
+    #[test]
+    fn a_connection_is_used_once_checked() {
+        let checked = Checked::default();
+        assert!(!checked.allows(true, 1), "the first, not checked yet");
+        checked.passed(1);
+        assert!(checked.allows(true, 1));
+        assert!(!checked.allows(false, 1), "down");
+        assert!(!checked.allows(true, 2), "a reconnection, not checked yet");
+        checked.passed(2);
+        assert!(checked.allows(true, 2));
     }
 }

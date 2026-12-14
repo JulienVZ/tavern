@@ -1289,6 +1289,8 @@ impl Client {
             },
         );
         let forwarder_dropped = Arc::clone(&welcomes_dropped);
+        let checked = Arc::new(crate::sync::Checked::default());
+        let live_checked = Arc::clone(&checked);
         tokio::spawn(async move {
             // As the gateway's own queue: notifications of sequences take a
             // bounded room and are dropped beyond it (`EventsMissed`), a
@@ -1312,12 +1314,13 @@ impl Client {
                 // The instance generation, recorded and checked before
                 // anything of this connection is handed on (task 10c, C):
                 // gone back, everything stops (M2).
-                if let GatewayEvent::Connected { .. } = &event
-                    && let Some(went_back) = client.see_instance_generation(&event).await
-                {
-                    hourly.abort();
-                    let _ = events.send(went_back).await;
-                    break;
+                if let GatewayEvent::Connected { connection, .. } = &event {
+                    if let Some(went_back) = client.see_instance_generation(&event).await {
+                        hourly.abort();
+                        let _ = events.send(went_back).await;
+                        break;
+                    }
+                    checked.passed(*connection);
                 }
                 if let GatewayEvent::Connected { server_time_ms, .. } = &event {
                     let skew = i64::try_from(*server_time_ms)
@@ -1349,6 +1352,7 @@ impl Client {
         let live = Arc::new(crate::sync::Live::new(
             self.duplicate(),
             gateway,
+            live_checked,
             welcomes_dropped,
         ));
         let (engine, received) = crate::sync::Engine::start(

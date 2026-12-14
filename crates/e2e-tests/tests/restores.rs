@@ -16,7 +16,7 @@
 
 use std::time::Duration;
 
-use tavern_client_core::{ConversationState, GenerationCause, MessageContent};
+use tavern_client_core::{ConversationState, CrashPoint, GenerationCause, MessageContent};
 use tavern_e2e_tests::messaging::{
     Person, Running, befriend, dm, person, settled, sign_in, start, until,
 };
@@ -44,6 +44,16 @@ async fn packages(server: &Server, device: Uuid) -> Vec<(Vec<u8>, bool)> {
         .unwrap()
 }
 
+/// The DM that continues `conversation` on `running`'s device, if any.
+async fn continued_by(running: &Running, conversation: Uuid) -> Option<Uuid> {
+    running
+        .sync
+        .conversation(conversation)
+        .await
+        .unwrap()
+        .and_then(|view| view.continued_by)
+}
+
 /// The generation lines of `conversation` on `running`'s device.
 async fn lines(running: &Running, conversation: Uuid) -> Vec<MessageContent> {
     running
@@ -58,14 +68,17 @@ async fn lines(running: &Running, conversation: Uuid) -> Vec<MessageContent> {
 }
 
 /// Plan v2 of 10c, test 7: Alice and Carol's DM, created before the
-/// backup; Alice and Bob's, created after it. The backup restored: every
-/// session revoked, each signs in again. Alice and Carol's DM is recreated
-/// at the restore's generation (`g << 16`), with a line on each side that
-/// carries the backup's date, and no gap of 2^32 numbers; Alice and Bob's,
-/// which the restored instance no longer has, is created again and linked
-/// as its continuation on both sides; messages go on in both. None of
-/// Alice's KeyPackages of before is sent again, and her last resort is
-/// replaced.
+/// backup; Alice and Bob's, created after it, with a message of Bob's kept
+/// and never sent. The backup restored: every session revoked, each signs
+/// in again. Alice and Carol's DM is recreated at the restore's generation
+/// (`g << 16`), with a line on each side that carries the backup's date,
+/// and no gap of 2^32 numbers. Alice and Bob's, which the restored instance
+/// no longer has, is created again by Alice while Bob is away; Bob, back
+/// later (his Welcome replayed at his connection, review of
+/// 361a116..c5b2ee7, I1), links it as its continuation too, and his message
+/// is moved there, encrypted again and sent; messages go on in both. None
+/// of Alice's KeyPackages sent before the restore (before the backup or
+/// after it) is sent again, and her last resort is replaced.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs PostgreSQL"]
 async fn a_restored_backup_end_to_end() {
@@ -80,25 +93,37 @@ async fn a_restored_backup_end_to_end() {
     befriend(&alice, &bob).await;
     befriend(&alice, &carol).await;
 
-    // Before the backup: Alice and Carol's DM.
+    // Before the backup: Alice and Carol's DM; Bob's KeyPackages on the
+    // instance (his last resort is what the restored instance keeps).
     let (alice_sync, carol_sync) = (start(&alice).await, start(&carol).await);
+    start(&bob).await.stop().await;
     let kept = dm(&alice_sync, &carol).await;
     alice_sync.reaches(kept, ConversationState::Joined).await;
     carol_sync.reaches(kept, ConversationState::Joined).await;
     settled(&alice_sync, &carol_sync, kept).await;
-    let before = packages(&server, alice.device_id()).await;
+    let mut sent_before = packages(&server, alice.device_id()).await;
     alice_sync.stop().await;
     carol_sync.stop().await;
     server.shut_down().await;
     let backup = OwnDatabase(copy_database(&url).await);
     assert!(matches!(server.restart_on(&url).await, Start::Unchanged));
 
-    // After it: Alice and Bob's DM.
+    // After it: Alice and Bob's DM, and a message of Bob's kept, not sent.
     let (alice_sync, bob_sync) = (start(&alice).await, start(&bob).await);
     let lost = dm(&alice_sync, &bob).await;
     alice_sync.reaches(lost, ConversationState::Joined).await;
     bob_sync.reaches(lost, ConversationState::Joined).await;
     settled(&alice_sync, &bob_sync, lost).await;
+    bob_sync.sync.crash_at(CrashPoint::MessageKept);
+    bob_sync
+        .sync
+        .send_text(lost, "kept by Bob, never sent")
+        .await
+        .unwrap();
+    tokio::time::timeout(LIMIT, bob_sync.sync.crashed())
+        .await
+        .unwrap();
+    sent_before.extend(packages(&server, alice.device_id()).await);
     alice_sync.stop().await;
     bob_sync.stop().await;
     server.shut_down().await;
@@ -122,9 +147,9 @@ async fn a_restored_backup_end_to_end() {
         .backup_taken_at_ms
         .map(|at| u64::try_from(at).unwrap());
     assert!(date.is_some());
-    let (alice, bob, carol) = (again(alice).await, again(bob).await, again(carol).await);
-    let (alice_sync, bob_sync, carol_sync) =
-        (start(&alice).await, start(&bob).await, start(&carol).await);
+    // Alice and Carol first; Bob away.
+    let (alice, carol) = (again(alice).await, again(carol).await);
+    let (alice_sync, carol_sync) = (start(&alice).await, start(&carol).await);
 
     // Alice and Carol's DM, recreated at the restore's generation.
     for running in [&alice_sync, &carol_sync] {
@@ -155,35 +180,23 @@ async fn a_restored_backup_end_to_end() {
         .unwrap();
     carol_sync.reads(kept, "after the restore").await;
 
-    // Alice and Bob's DM, created again and linked on both sides.
-    let mut next = None;
-    for running in [&alice_sync, &bob_sync] {
-        until("continued", LIMIT, || async {
-            running
-                .sync
-                .conversation(lost)
-                .await
-                .unwrap()
-                .is_some_and(|view| view.continued_by.is_some())
-        })
-        .await;
-        let continued = running
-            .sync
-            .conversation(lost)
-            .await
-            .unwrap()
-            .unwrap()
-            .continued_by;
-        assert!(
-            next.is_none_or(|next| Some(next) == continued),
-            "one continuation"
-        );
-        next = continued;
-    }
-    let next = next.unwrap();
+    // Alice and Bob's DM, created again by Alice while Bob is away.
+    until("continued by Alice", LIMIT, || async {
+        continued_by(&alice_sync, lost).await.is_some()
+    })
+    .await;
+    let next = continued_by(&alice_sync, lost).await.unwrap();
     assert_ne!(next, lost);
     alice_sync.reaches(next, ConversationState::Joined).await;
+    // Bob back: the same continuation, his message moved there and sent.
+    let bob = again(bob).await;
+    let bob_sync = start(&bob).await;
+    until("continued by Bob", LIMIT, || async {
+        continued_by(&bob_sync, lost).await == Some(next)
+    })
+    .await;
     bob_sync.reaches(next, ConversationState::Joined).await;
+    alice_sync.reads(next, "kept by Bob, never sent").await;
     alice_sync
         .sync
         .send_text(next, "in the continuation")
@@ -202,12 +215,12 @@ async fn a_restored_backup_end_to_end() {
     );
 
     // KeyPackages (20 uploaded again once she started, some claimed since):
-    // none of before sent again, the last resort replaced.
+    // none sent before the restore sent again, the last resort replaced.
     let after = packages(&server, alice.device_id()).await;
     assert!(
         after
             .iter()
-            .all(|(package, _)| before.iter().all(|(old, _)| old != package)),
+            .all(|(package, _)| sent_before.iter().all(|(old, _)| old != package)),
         "none of before sent again"
     );
     assert!(after.iter().any(|(_, last_resort)| *last_resort));
