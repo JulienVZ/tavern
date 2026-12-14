@@ -75,15 +75,35 @@ pub(crate) struct Device {
 
 impl Device {
     pub(crate) fn new(user: u128, root: &AccountRootSecret) -> Self {
+        Self::with_certificate(user, user, root, None)
+    }
+
+    /// Another device `device` of `user`, certified in this `version` of
+    /// certificates if given (a later client's, issue #13).
+    pub(crate) fn with_certificate(
+        user: u128,
+        device: u128,
+        root: &AccountRootSecret,
+        version: Option<u32>,
+    ) -> Self {
         let user_id = Uuid::from_u128(0x0000_0000_0000_7000_8000_0000_0000_0000 + user);
-        let device_id = Uuid::from_u128(0x0000_0000_0000_7000_8000_0000_0000_0d00 + user);
+        let device_id = Uuid::from_u128(0x0000_0000_0000_7000_8000_0000_0000_0d00 + device);
         let key = DeviceKey::generate();
-        let certificate = root.identity_key().unwrap().certify_device(
-            user_id.as_bytes(),
-            device_id.as_bytes(),
-            &key.public(),
-            NOW_MS,
-        );
+        let identity = root.identity_key().unwrap();
+        let certificate = match version {
+            None => identity.certify_device(
+                user_id.as_bytes(),
+                device_id.as_bytes(),
+                &key.public(),
+                NOW_MS,
+            ),
+            Some(version) => identity.certify_device_with_version(
+                version,
+                user_id.as_bytes(),
+                device_id.as_bytes(),
+                &key.public(),
+            ),
+        };
         let dir = tempfile::tempdir().unwrap();
         let store = LocalStore::open_unencrypted(
             &dir.path().join(DATABASE_FILE),
@@ -177,10 +197,30 @@ impl Device {
     }
 }
 
+/// The roster of a later client (issue #13): it reads certificates of
+/// version 2.
+#[derive(Clone)]
+pub(crate) struct Later(pub(crate) Keys);
+
+impl tavern_crypto::mls::Roster for Later {
+    fn identity_key(
+        &self,
+        user_id: &[u8; ID_LEN],
+    ) -> Option<tavern_crypto::identity::IdentityPublicKey> {
+        self.0.0.get(user_id).copied()
+    }
+
+    fn newest_certificate_version(&self) -> u32 {
+        2
+    }
+}
+
 /// A DM between Alice, whose device runs the engine, and Bob.
 pub(crate) struct Dm {
     pub(crate) alice: Device,
     pub(crate) bob: Device,
+    /// Bob's account root secret: his other devices' certificates.
+    pub(crate) bob_root: AccountRootSecret,
     pub(crate) keys: Keys,
     pub(crate) participants: Vec<[u8; ID_LEN]>,
     pub(crate) external_sender: [u8; 32],
@@ -219,6 +259,7 @@ impl Dm {
         let mut dm = Self {
             alice,
             bob,
+            bob_root,
             keys,
             participants,
             external_sender: server.public_bytes(),
@@ -283,7 +324,7 @@ impl Dm {
                 &commit.group_info,
                 committer,
                 &expected(&self.participants),
-                &self.keys,
+                &Later(self.keys.clone()),
             )
             .unwrap();
         public
@@ -542,6 +583,37 @@ impl Dm {
             .unwrap();
         self.accepted(&commit, self.bob.leaf());
         self.push(epoch, proto::MessageKind::Commit, &commit.commit)
+    }
+
+    /// Bob adds `device`, a device of his on a later client (issue #13):
+    /// the commit in the sequence, and the GroupInfo of its epoch.
+    pub(crate) async fn bob_adds_a_later_device(
+        &mut self,
+        device: &Device,
+    ) -> (proto::StoredMessage, proto::GroupInfo) {
+        let epoch = self.epoch().await;
+        let later = Later(self.keys.clone());
+        let bytes = device.package_bytes().await;
+        let claimed = key_package::validate_claimed(&bytes, device.leaf(), &later).unwrap();
+        let commit: Commit = self
+            .bob
+            .mls(move |provider, signer, _| {
+                let mut group = Group::load(provider, identity())?.unwrap();
+                let commit = group.add(provider, signer, &[claimed], &later)?;
+                group.merge_pending_commit(provider)?;
+                Ok(commit)
+            })
+            .await
+            .unwrap();
+        self.accepted(&commit, self.bob.leaf());
+        let message = self.push(epoch, proto::MessageKind::Commit, &commit.commit);
+        (
+            message,
+            proto::GroupInfo {
+                epoch: epoch + 1,
+                mls_group_info: commit.group_info,
+            },
+        )
     }
 
     /// Bytes that are no MLS message of the group, at Bob's epoch.

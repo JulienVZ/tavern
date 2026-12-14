@@ -1201,6 +1201,9 @@ pub(crate) struct InboxEntry {
     /// The Welcome; `None` once processed, dropped or stale.
     pub(crate) payload: Option<Vec<u8>>,
     pub(crate) acked: bool,
+    /// When it came: the messages after it wait on the instance for the
+    /// retention from then (issue #13).
+    pub(crate) received_at_ms: u64,
 }
 
 /// What putting a Welcome in the inbox did.
@@ -1274,7 +1277,7 @@ pub(crate) fn welcome(
 ) -> Result<Option<InboxEntry>, LocalStoreError> {
     connection
         .query_row(
-            "SELECT welcome_id, conversation_id, joined_seq, payload, acked FROM inbox \
+            "SELECT welcome_id, conversation_id, joined_seq, payload, acked, received_at_ms FROM inbox \
              WHERE welcome_id = ?1",
             [welcome_id.as_bytes().as_slice()],
             inbox_row,
@@ -1292,6 +1295,7 @@ fn inbox_row(row: &Row<'_>) -> rusqlite::Result<InboxEntry> {
         joined_seq: unsigned(row.get(2)?)?,
         payload: row.get(3)?,
         acked: row.get(4)?,
+        received_at_ms: unsigned(row.get(5)?)?,
     })
 }
 
@@ -1301,7 +1305,7 @@ pub(crate) fn waiting_welcomes(
 ) -> Result<Vec<InboxEntry>, LocalStoreError> {
     let mut statement = connection
         .prepare(
-            "SELECT welcome_id, conversation_id, joined_seq, payload, acked FROM inbox \
+            "SELECT welcome_id, conversation_id, joined_seq, payload, acked, received_at_ms FROM inbox \
              WHERE payload IS NOT NULL ORDER BY received_at_ms, rowid",
         )
         .map_err(|error| database(&error))?;
@@ -1550,6 +1554,48 @@ pub(crate) fn keep_pinned(
             ],
         )
         .map(|_| ())
+        .map_err(|error| database(&error))
+}
+
+/// The name, in `client_state`, of the version of the client that ran last
+/// (issue #13, D6).
+const CLIENT_VERSION: &str = "client_version";
+
+/// Records `version` as the client's that runs now, and gives the
+/// conversations waiting for an update if it is another one than the
+/// client's that ran last.
+pub(crate) fn client_changed(
+    connection: &Connection,
+    version: u64,
+) -> Result<Vec<Uuid>, LocalStoreError> {
+    let before: Option<i64> = connection
+        .query_row(
+            "SELECT value FROM client_state WHERE name = ?1",
+            [CLIENT_VERSION],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| database(&error))?;
+    if before == Some(int(version)) {
+        return Ok(Vec::new());
+    }
+    connection
+        .execute(
+            "INSERT INTO client_state (name, value) VALUES (?1, ?2) \
+             ON CONFLICT (name) DO UPDATE SET value = excluded.value",
+            params![CLIENT_VERSION, int(version)],
+        )
+        .map_err(|error| database(&error))?;
+    let mut statement = connection
+        .prepare(
+            "SELECT conversation_id FROM conversations \
+             WHERE client_outdated_since_ms IS NOT NULL",
+        )
+        .map_err(|error| database(&error))?;
+    statement
+        .query_map([], |row| uuid(&row.get::<_, Vec<u8>>(0)?))
+        .map_err(|error| database(&error))?
+        .collect::<Result<Vec<_>, _>>()
         .map_err(|error| database(&error))
 }
 

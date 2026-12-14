@@ -13,7 +13,9 @@ use std::collections::HashSet;
 use openmls::prelude::{Credential, CredentialType, CredentialWithKey};
 
 use crate::CryptoError;
-use crate::identity::{DevicePublicKey, ID_LEN, IdentityPublicKey, certificate_claimed_ids};
+use crate::identity::{
+    CERTIFICATE_VERSION, DevicePublicKey, ID_LEN, IdentityPublicKey, certificate_claimed_ids,
+};
 
 /// Who may be in a conversation, and which identity key to trust for each.
 ///
@@ -33,6 +35,12 @@ pub trait Roster {
     fn recorded_identity_keys(&self, user_id: &[u8; ID_LEN]) -> Vec<IdentityPublicKey> {
         let _ = user_id;
         Vec::new()
+    }
+
+    /// The latest version of device certificates read: this build's. A
+    /// later one is [`LeafError::NewerVersion`] (issue #13).
+    fn newest_certificate_version(&self) -> u32 {
+        CERTIFICATE_VERSION
     }
 
     /// Whether the client recorded `signature_key` as another key seen for
@@ -81,9 +89,11 @@ pub enum LeafError {
     /// conversation, or has no identity key this device trusts.
     #[error("the device belongs to a user outside the conversation")]
     NotParticipant([u8; ID_LEN]),
-    /// The certificate has a version this build does not know.
-    #[error("the device certificate has an unsupported version")]
-    UnsupportedVersion([u8; ID_LEN]),
+    /// The certificate has a later version than this build reads: a newer
+    /// client wrote it, this one must be updated (issue #13). Never an
+    /// alarm on a client; an earlier version is [`LeafError::Malformed`].
+    #[error("the device certificate has a later version than this client reads")]
+    NewerVersion([u8; ID_LEN]),
     /// The certificate does not verify under the identity key trusted for
     /// its user (here): forged, or signed by another key (a changed
     /// identity).
@@ -134,7 +144,7 @@ impl LeafError {
     pub fn user(&self) -> Option<[u8; ID_LEN]> {
         match *self {
             Self::NotParticipant(user)
-            | Self::UnsupportedVersion(user)
+            | Self::NewerVersion(user)
             | Self::Untrusted(user)
             | Self::KeyMismatch(user)
             | Self::DuplicateDevice(user)
@@ -178,24 +188,23 @@ pub fn verify_leaf(
     let identity = roster
         .identity_key(&claimed_user)
         .ok_or(LeafError::NotParticipant(claimed_user))?;
-    let verified =
-        identity
-            .verify_device_certificate(certificate)
-            .map_err(|error| match error {
-                CryptoError::UnsupportedVersion => LeafError::UnsupportedVersion(claimed_user),
-                // Under a key recorded as served for that user: a changed
-                // identity; under none known, a forgery (task 11, Im1).
-                CryptoError::InvalidSignature
-                    if roster
-                        .recorded_identity_keys(&claimed_user)
-                        .iter()
-                        .any(|key| key.verify_device_certificate(certificate).is_ok()) =>
-                {
-                    LeafError::ChangedIdentity(claimed_user)
-                }
-                CryptoError::InvalidSignature => LeafError::Untrusted(claimed_user),
-                _ => LeafError::Malformed,
-            })?;
+    let verified = identity
+        .verify_device_certificate_up_to(certificate, roster.newest_certificate_version())
+        .map_err(|error| match error {
+            CryptoError::UnsupportedVersion => LeafError::NewerVersion(claimed_user),
+            // Under a key recorded as served for that user: a changed
+            // identity; under none known, a forgery (task 11, Im1).
+            CryptoError::InvalidSignature
+                if roster
+                    .recorded_identity_keys(&claimed_user)
+                    .iter()
+                    .any(|key| key.verify_device_certificate(certificate).is_ok()) =>
+            {
+                LeafError::ChangedIdentity(claimed_user)
+            }
+            CryptoError::InvalidSignature => LeafError::Untrusted(claimed_user),
+            _ => LeafError::Malformed,
+        })?;
     if verified.user_id != claimed_user {
         return Err(LeafError::Malformed);
     }

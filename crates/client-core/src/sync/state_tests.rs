@@ -2102,7 +2102,6 @@ fn nothing_new_starts_while_waiting_for_an_update() {
         (State::AwaitingWelcome, Trigger::Welcome),
         (State::Joined, Trigger::Welcome),
         (State::Joined, Trigger::OutOfSync),
-        (State::Joined, Trigger::Gap),
         (State::Joined, Trigger::LeafCheck),
         (State::Joined, Trigger::JoinConversation),
         (State::Outside, Trigger::Listed(listed(Some((0, 4)), false))),
@@ -2129,6 +2128,11 @@ fn nothing_new_starts_while_waiting_for_an_update() {
     );
     assert!(listed_now.conversation.read_only);
     assert!(listed_now.actions.is_empty());
+    // The message that stopped it is gone, past the retention: a gap, and
+    // its resync, not counted in the bounds.
+    let gap = step_of(&outdated_in(State::Joined), None, Trigger::Gap);
+    assert_eq!(gap.conversation.state, State::Resyncing);
+    assert_eq!(gap.actions, [ExternalCommit(CommitKind::Resync)]);
     // Told to recreate: the list read, as always; its rows wait.
     assert_eq!(
         after(&outdated_in(State::Joined), None, Trigger::Recreate),

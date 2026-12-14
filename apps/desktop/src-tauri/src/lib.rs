@@ -1159,6 +1159,8 @@ mod tests {
             keys_unavailable: false,
             continuation_of: None,
             continued_by: Some(id),
+            client_outdated_since_ms: None,
+            messages_lost_from_ms: None,
             outgoing: vec![tavern_client_core::OutgoingView {
                 local_id: 1,
                 text: "later".to_owned(),

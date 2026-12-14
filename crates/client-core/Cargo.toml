@@ -51,6 +51,9 @@ test-faults = []
 
 [dev-dependencies]
 tempfile.workspace = true
+# Certificates of a later version, for the tests of a client to update
+# (issue #13).
+tavern-crypto = { workspace = true, features = ["test-support"] }
 # A simulated clock for the tests of timers.
 tokio = { workspace = true, features = ["test-util"] }
 [lints]

@@ -1434,6 +1434,7 @@ impl Client {
             signing,
             gateway_events,
             now_ms,
+            crate::sync::client_version(),
         );
         Ok((crate::sync::SyncEngine::new(engine, live), received))
     }
@@ -1827,7 +1828,8 @@ impl Client {
 /// (a changed identity, kept or not) or carrying a key recorded for its
 /// device is left out without an alarm (review of plan v2, Im1); a device
 /// seen before with another key not recorded yet is an alarm about it;
-/// one merely invalid is left out, its device joining later.
+/// one merely invalid, or of a later client, is left out, its device
+/// joining later.
 pub(crate) fn claimed_package(
     validated: Result<ClaimedKeyPackage, key_package::KeyPackageError>,
     roster: &impl Roster,
@@ -1835,11 +1837,14 @@ pub(crate) fn claimed_package(
     match validated {
         Ok(package) => Ok(Some(package)),
         Err(key_package::KeyPackageError::Leaf(
-            LeafError::NotParticipant(_)
-            | LeafError::Untrusted(_)
-            | LeafError::KeyMismatch(_)
-            | LeafError::UnsupportedVersion(_),
+            LeafError::NotParticipant(_) | LeafError::Untrusted(_) | LeafError::KeyMismatch(_),
         )) => Err(ClientError::UntrustedKeyMaterial),
+        // A device of a later client (issue #13, m4): left out, nothing
+        // waits for it; it joins once this client is updated.
+        Err(key_package::KeyPackageError::Leaf(LeafError::NewerVersion(_))) => {
+            tracing::warn!("a KeyPackage of a later client is left out");
+            Ok(None)
+        }
         Err(key_package::KeyPackageError::Leaf(LeafError::ChangedIdentity(_))) => {
             tracing::warn!("a KeyPackage under a changed identity key is left out");
             Ok(None)

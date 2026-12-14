@@ -77,7 +77,8 @@ const SEED_LEN: usize = 32;
 const NONCE_LEN: usize = 24;
 const TAG_LEN: usize = 16;
 const WRAPPED_KEY_VERSION: u8 = 2;
-const CERTIFICATE_VERSION: u32 = 1;
+/// The version of the device certificates this build issues and reads.
+pub const CERTIFICATE_VERSION: u32 = 1;
 
 const LABEL_WRAP_PASSWORD: &[u8] = b"tavern account root wrap v2 password";
 const LABEL_WRAP_RECOVERY: &[u8] = b"tavern account root wrap v2 recovery";
@@ -150,6 +151,20 @@ impl IdentityPublicKey {
         &self,
         certificate: &[u8],
     ) -> Result<DeviceCertificate, CryptoError> {
+        self.verify_device_certificate_up_to(certificate, CERTIFICATE_VERSION)
+    }
+
+    /// The same, reading the versions up to `newest` (a later client's;
+    /// tests make one). A later version than `newest` is
+    /// [`CryptoError::UnsupportedVersion`] (a newer client wrote it: this
+    /// one must be updated, issue #13); an earlier or unknown one is
+    /// malformed ([`CryptoError::InvalidMessage`]). Either is found only
+    /// once the signature verified.
+    pub fn verify_device_certificate_up_to(
+        &self,
+        certificate: &[u8],
+        newest: u32,
+    ) -> Result<DeviceCertificate, CryptoError> {
         let envelope = proto::DeviceCertificate::decode(certificate)
             .map_err(|_| CryptoError::InvalidMessage)?;
         verify(
@@ -160,8 +175,11 @@ impl IdentityPublicKey {
 
         let payload = proto::DeviceCertificatePayload::decode(envelope.payload.as_slice())
             .map_err(|_| CryptoError::InvalidMessage)?;
-        if payload.version != CERTIFICATE_VERSION {
+        if payload.version > newest.max(CERTIFICATE_VERSION) {
             return Err(CryptoError::UnsupportedVersion);
+        }
+        if payload.version < CERTIFICATE_VERSION {
+            return Err(CryptoError::InvalidMessage);
         }
         let device_key = DevicePublicKey::from_bytes(&payload.signature_key)?;
         Ok(DeviceCertificate {
@@ -425,9 +443,10 @@ impl AccountIdentityKey {
         self.0.sign(&update.signing_input()).to_bytes()
     }
 
-    /// A certificate in another format version, for tests of its refusal.
-    #[cfg(test)]
-    pub(crate) fn certify_device_with_version(
+    /// A certificate in another format version, for tests of its refusal
+    /// (and of a later client's, issue #13).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn certify_device_with_version(
         &self,
         version: u32,
         user_id: &[u8; ID_LEN],
@@ -1026,6 +1045,27 @@ mod tests {
                 .verify_device_certificate(&certificate)
                 .unwrap_err(),
             CryptoError::UnsupportedVersion
+        );
+        // A later client reads it (issue #13); an earlier version is
+        // malformed, never "too new".
+        assert!(
+            identity
+                .public()
+                .verify_device_certificate_up_to(&certificate, 2)
+                .is_ok()
+        );
+        let older = identity.certify_device_with_version(
+            0,
+            &USER,
+            &DEVICE,
+            &DeviceKey::generate().public(),
+        );
+        assert_eq!(
+            identity
+                .public()
+                .verify_device_certificate(&older)
+                .unwrap_err(),
+            CryptoError::InvalidMessage
         );
     }
 

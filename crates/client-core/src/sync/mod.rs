@@ -88,6 +88,9 @@ pub(crate) enum MlsOutcome {
     Local(Failure),
     /// The alarm of section 11: its cause, who it is about.
     Alarm(Found),
+    /// A certificate of a later version than this client reads (issue
+    /// #13): never an alarm, the conversation waits for an update.
+    ClientOutdated,
     /// This device's state is not the group's.
     OutOfSync,
     /// A leaf of the group outlived its KeyPackage.
@@ -103,6 +106,7 @@ pub(crate) enum MlsOutcome {
 pub(crate) fn classify(error: MlsError) -> MlsOutcome {
     match error {
         MlsError::Library(_) | MlsError::GroupExists => MlsOutcome::Local(Failure::Mls(error)),
+        MlsError::Alarm(Alarm::Leaf(LeafError::NewerVersion(_))) => MlsOutcome::ClientOutdated,
         MlsError::Alarm(alarm) => MlsOutcome::Alarm(Found::of(&alarm)),
         MlsError::OutOfSync(_) => MlsOutcome::OutOfSync,
         MlsError::Expired => MlsOutcome::Expired,
@@ -189,6 +193,26 @@ impl Found {
             user: self.user,
         })
     }
+}
+
+/// From when the messages a conversation waiting for an update cannot read
+/// yet are lost (issue #13, m4): the first one's time, plus the retention
+/// the instance announced.
+pub(crate) fn messages_lost_from(
+    outdated: Option<kept::Outdated>,
+    retention_ms: Option<u64>,
+) -> Option<u64> {
+    Some(outdated?.from_ms?.saturating_add(retention_ms?))
+}
+
+/// This build's version, as a number (major, minor and patch of the
+/// crate's version): what a conversation waiting for an update compares.
+pub(crate) fn client_version() -> u64 {
+    let mut parts = env!("CARGO_PKG_VERSION")
+        .split(['.', '-', '+'])
+        .map(|part| part.parse::<u64>().unwrap_or(0));
+    let mut part = || parts.next().unwrap_or(0) & 0xf_ffff;
+    (part() << 40) | (part() << 20) | part()
 }
 
 /// `FetchMessages` reads at most this many messages at a time.
@@ -764,6 +788,9 @@ struct Shared<I: Instance> {
     stop: watch::Receiver<bool>,
     tasks: Mutex<JoinSet<()>>,
     now: fn() -> u64,
+    /// This client's version ([`client_version`]): another one than the one
+    /// that found a certificate it could not read takes it up again (D6).
+    client_version: u64,
     /// Tests: the reader of events takes this long before writing a batch.
     #[cfg(test)]
     reader_delay: Mutex<Duration>,
@@ -789,6 +816,7 @@ impl<I: Instance> Engine<I> {
         signing: Signing,
         gateway_events: mpsc::Receiver<GatewayEvent>,
         now: fn() -> u64,
+        client_version: u64,
     ) -> (Self, mpsc::Receiver<SyncEvent>) {
         let (events, received) = mpsc::channel(256);
         let (stop, stopped) = watch::channel(false);
@@ -829,6 +857,7 @@ impl<I: Instance> Engine<I> {
             stop: stopped,
             tasks: Mutex::new(JoinSet::new()),
             now,
+            client_version,
             #[cfg(test)]
             reader_delay: Mutex::new(Duration::ZERO),
             #[cfg(feature = "test-faults")]
@@ -976,6 +1005,15 @@ impl<I: Instance> Engine<I> {
     /// Whether the instance is too old for the engine (gateway minor below
     /// 9): it reads, and neither commits nor sends. Unknown before the first
     /// connection.
+    /// The message retention the instance announced in `Ready`, in
+    /// milliseconds; `None` before the first connection.
+    pub(crate) fn retention_ms(&self) -> Option<u64> {
+        match self.shared.retention.load(Ordering::Acquire) {
+            0 => None,
+            days => Some(u64::from(days) * state::DAY_MS),
+        }
+    }
+
     pub(crate) fn instance_too_old(&self) -> bool {
         let minor = self.shared.minor();
         minor != 0 && minor < 9
@@ -1692,6 +1730,21 @@ async fn read_events<I: Instance>(
     {
         tracing::warn!(%error, "cannot take up the reports left unanswered");
     }
+    // Another version of the client than the one that found a certificate
+    // it could not read (issue #13, D6): what waited is taken up again.
+    let version = shared.client_version;
+    match shared
+        .store
+        .transaction(move |transaction| kept::client_changed(transaction, version))
+        .await
+    {
+        Ok(updated) => {
+            for conversation in updated {
+                shared.send(conversation, Input::Trigger(Trigger::ClientUpdated));
+            }
+        }
+        Err(error) => tracing::warn!(%error, "cannot compare the version of the client"),
+    }
     let mut batch = Vec::new();
     loop {
         tokio::select! {
@@ -1737,6 +1790,9 @@ fn conclude<I: Instance>(shared: &Arc<Shared<I>>, token: Token) {
                 shared.send(conversation, Input::Barrier(token.number));
                 shared.send(conversation, Input::Read);
                 shared.send(conversation, Input::Flush);
+                // What waits for an update of the client, tried again
+                // (issue #13, m4).
+                shared.send(conversation, Input::Trigger(Trigger::OutdatedRetry));
             }
         }
     }
@@ -2323,6 +2379,11 @@ async fn handle<I: Instance>(
         }
         Input::Live(message) => {
             let current = conversation(shared, id, (shared.now)()).await?;
+            // Waiting for an update of the client (issue #13): a notification
+            // reads nothing; the pass does.
+            if current.client_outdated.is_some() {
+                return Ok(());
+            }
             if matches!(current.state, State::Resyncing | State::Joining)
                 && current.failed_epoch.is_some()
             {
@@ -2645,6 +2706,23 @@ async fn read_old<I: Instance>(
     id: Uuid,
     after: AfterOldRead,
 ) -> Result<(), Failure> {
+    // Still due (found by the end-to-end test of a restore, task 11): a
+    // reading queued twice, the later generation entered by the first (its
+    // cursor still the old one) or the recreation's old sequence read
+    // already, never reads the later generation's sequence as the old one.
+    let current = conversation(shared, id, (shared.now)()).await?;
+    let due = match after {
+        AfterOldRead::Adopt { generation, .. } => generation > current.generation,
+        AfterOldRead::Schedule => {
+            current.state == State::NeedsRecreation
+                && current
+                    .recreation
+                    .is_some_and(|recreation| !recreation.old_read)
+        }
+    };
+    if !due {
+        return Ok(());
+    }
     if read_to_end(shared, id, &|| Input::ReadOld(after)).await? != OldSequence::Read {
         return Ok(());
     }
@@ -3563,6 +3641,7 @@ async fn build<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid) -> Result<bool, F
                 Err(error) => match classify(error) {
                     MlsOutcome::Local(failure) => return Err(failure),
                     MlsOutcome::Alarm(found) => found.trigger(transaction, now_ms, None)?,
+                    MlsOutcome::ClientOutdated => Trigger::ClientOutdated { from_ms: None },
                     _ => Trigger::OutOfSync,
                 },
             };
@@ -3854,6 +3933,7 @@ async fn send_outbox<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid) -> Result<(
                     Err(error) => match classify(error) {
                         MlsOutcome::Local(failure) => return Err(failure),
                         MlsOutcome::Alarm(found) => found.trigger(transaction, now_ms, None)?,
+                        MlsOutcome::ClientOutdated => Trigger::ClientOutdated { from_ms: None },
                         _ => Trigger::OutOfSync,
                     },
                 };
@@ -4159,11 +4239,12 @@ async fn join_by_welcome<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid) -> Resu
         let listed_group = lock(&shared.listed)
             .get(&id)
             .is_some_and(|listed| listed.group.is_some());
-        let (now_ms, minor, welcome_id, joined_seq) = (
+        let (now_ms, minor, welcome_id, joined_seq, received_at_ms) = (
             (shared.now)(),
             shared.known(),
             welcome.welcome_id,
             welcome.joined_seq,
+            welcome.received_at_ms,
         );
         let outcome = shared
             .store
@@ -4272,20 +4353,31 @@ async fn join_by_welcome<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid) -> Resu
             Err(JoinFailure::Local(failure)) => return Err(failure),
             // Refused: dropped, and the state says what follows.
             Err(JoinFailure::Refused(error)) => {
-                let found = match classify(error) {
+                let outcome = classify(error);
+                let outdated = matches!(outcome, MlsOutcome::ClientOutdated);
+                let found = match outcome {
                     MlsOutcome::Local(failure) => return Err(failure),
                     MlsOutcome::Alarm(found) => Some(found),
                     _ => None,
                 };
+                // A device of a later client in the group (issue #13): the
+                // Welcome kept in the inbox, tried again at each pass and
+                // once the client is updated; the messages after it wait on
+                // the instance for the retention from its arrival.
                 let (now_ms, minor) = ((shared.now)(), shared.known());
                 let (before, step) = shared
                     .store
                     .transaction(move |transaction| {
-                        kept::settle_welcome(transaction, welcome_id)?;
                         let trigger = match found {
+                            _ if outdated => Trigger::ClientOutdated {
+                                from_ms: Some(received_at_ms),
+                            },
                             Some(found) => found.trigger(transaction, now_ms, None)?,
                             None => Trigger::WelcomeFailed,
                         };
+                        if !outdated {
+                            kept::settle_welcome(transaction, welcome_id)?;
+                        }
                         transition(transaction, id, trigger, minor, now_ms)
                     })
                     .await?;
@@ -4437,6 +4529,9 @@ async fn external_commit<I: Instance>(
                 Err(error) => match classify(error) {
                     MlsOutcome::Local(failure) => return Err(failure),
                     MlsOutcome::Alarm(found) => found.trigger(transaction, now_ms, None)?,
+                    // A device of a later client in the group (issue #13):
+                    // tried again at each pass.
+                    MlsOutcome::ClientOutdated => Trigger::ClientOutdated { from_ms: None },
                     // A group it cannot join (a leaf outlived its
                     // KeyPackage, or a GroupInfo refused): unjoinable.
                     _ => Trigger::JoinExpired,

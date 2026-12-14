@@ -23,9 +23,10 @@ use tavern_protocol::gateway::v1::client_frame::Payload as ClientPayload;
 use uuid::Uuid;
 
 use super::engine_tests::{Running, connected, kept_conversation, start, stop, until};
-use super::testing::{CONVERSATION, Dm, FakeInstance, NOW_MS};
+use super::testing::{CONVERSATION, Device, Dm, FakeInstance, Later, NOW_MS};
 use super::*;
 use crate::local::sync::{self as kept, Conversation, State};
+use tavern_crypto::mls::{ExpectedGroup, key_package};
 
 /// Another conversation, whose group Bob creates with Alice's device.
 const OTHER: Uuid = Uuid::from_u128(0x0f);
@@ -809,6 +810,74 @@ async fn a_later_generation_in_the_list_is_entered_after_the_old_sequence() {
     stop(running.engine).await;
 }
 
+/// Found by the end-to-end test of a restore (task 11, commit 3, a failure
+/// in the whole suite): two readings of the list, each asking to read the
+/// old sequence before entering the later generation. The first enters it
+/// (its Welcome awaited, the cursor still the old one); the second, queued
+/// before, is no longer due: never a reading of the later generation's
+/// sequence from the old cursor, which wrote a gap up to the recreation.
+#[tokio::test(start_paused = true)]
+async fn an_old_reading_no_longer_due_reads_nothing() {
+    let mut dm = Dm::new().await;
+    super::engine_tests::joined(&dm).await;
+    let (recreation, _, _) = dm.bob_recreates(1).await;
+    dm.bob_sends_in(1, b"in the later generation").await;
+    let instance = FakeInstance::of(&dm);
+    // Added by the recreation: served what follows it.
+    instance.joined_seq.store(recreation.seq, Ordering::Release);
+    let mut listed = dm.listed().await;
+    (listed.generation, listed.epoch, listed.joined) = (Some(1), Some(1), true);
+    *instance.conversations.lock().unwrap() = vec![listed];
+    let running = start(&dm, &instance);
+    running.gateway.send(connected(9)).await.unwrap();
+    running.gateway.send(connected(9)).await.unwrap();
+    until("the later generation entered", || async {
+        kept_conversation(&dm)
+            .await
+            .is_some_and(|kept| kept.generation == 1)
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let rows = rows_of(&dm).await;
+    assert!(
+        !rows
+            .iter()
+            .any(|row| matches!(row.kind, kept::MessageKind::Gap { .. })),
+        "no gap: {rows:?}"
+    );
+    stop(running.engine).await;
+}
+
+/// The same guard, input by input: a reading of the old sequence for a
+/// recreation outside `NeedsRecreation` (or once read), or for a generation
+/// held already, sends nothing.
+#[tokio::test(start_paused = true)]
+async fn an_old_reading_no_longer_due_sends_nothing() {
+    let dm = Dm::new().await;
+    super::engine_tests::joined(&dm).await;
+    let instance = FakeInstance::of(&dm);
+    let running = start(&dm, &instance);
+    for after in [
+        AfterOldRead::Schedule,
+        AfterOldRead::Adopt {
+            generation: 0,
+            joined: true,
+        },
+    ] {
+        running
+            .engine
+            .shared
+            .send(CONVERSATION, Input::ReadOld(after));
+    }
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(
+        instance
+            .sent(|payload| matches!(payload, ClientPayload::FetchMessages(_)))
+            .is_empty()
+    );
+    stop(running.engine).await;
+}
+
 /// Task 10c, rule G by a Welcome: one of a later generation, received
 /// before the pass reads the sequence, while Alice is a member of the old
 /// group. The old sequence is read to its end first, then the Welcome
@@ -1070,4 +1139,196 @@ async fn a_welcome_before_the_list_waits_for_the_members() {
     .await;
     assert!(alarms_of(&dm, OTHER).await.is_empty());
     stop(running.engine).await;
+}
+
+// --- Issue #13: a device of a later client ---
+
+/// Issue #13: Bob adds a device of his on a later client. Alice's device
+/// stops before that commit, never an alarm, waiting for an update from the
+/// time it was sent; a notification reads nothing; past the retention, the
+/// instance serves what follows: a gap, and a resync not counted in the
+/// bounds, whose external commit waits for an update too (the GroupInfo
+/// still holds the later device).
+#[tokio::test(start_paused = true)]
+async fn a_later_client_s_device_stops_the_reading_until_an_update() {
+    let mut dm = Dm::new().await;
+    super::engine_tests::joined(&dm).await;
+    let later = Device::with_certificate(2, 9, &dm.bob_root, Some(2));
+    let (added, group_info) = dm.bob_adds_a_later_device(&later).await;
+    let after = dm.bob_sends(b"after").await;
+    let instance = FakeInstance::of(&dm);
+    instance.takes_commits.store(true, Ordering::Release);
+    *instance.conversations.lock().unwrap() = vec![dm.listed().await];
+    let running = start(&dm, &instance);
+    running.gateway.send(connected(9)).await.unwrap();
+    until("waiting for an update", || async {
+        kept_conversation(&dm)
+            .await
+            .is_some_and(|kept| kept.client_outdated.is_some())
+    })
+    .await;
+    let kept = kept_conversation(&dm).await.unwrap();
+    assert_eq!(kept.state, State::Joined);
+    assert_eq!(kept.cursor, added.seq - 1, "stopped before the commit");
+    assert_eq!(
+        kept.client_outdated.and_then(|outdated| outdated.from_ms),
+        Some(added.server_time_ms)
+    );
+    assert!(alarms_of(&dm, CONVERSATION).await.is_empty(), "no alarm");
+    // A notification reads nothing.
+    let fetches = || {
+        instance
+            .sent(|payload| matches!(payload, ClientPayload::FetchMessages(_)))
+            .len()
+    };
+    let before = fetches();
+    running
+        .gateway
+        .send(GatewayEvent::Sequenced(after.clone()))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(fetches(), before);
+    assert_eq!(kept_conversation(&dm).await.unwrap().cursor, added.seq - 1);
+    let submits = || {
+        instance
+            .sent(|payload| matches!(payload, ClientPayload::SubmitCommit(_)))
+            .len()
+    };
+    let submitted = submits();
+    // Past the retention: the instance serves only what follows.
+    instance
+        .sequence
+        .lock()
+        .unwrap()
+        .retain(|message| message.seq > added.seq);
+    *instance.group_info.lock().unwrap() = Some(group_info);
+    running.gateway.send(connected(9)).await.unwrap();
+    until("resyncing", || async {
+        kept_conversation(&dm)
+            .await
+            .is_some_and(|kept| kept.state == State::Resyncing)
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let kept = kept_conversation(&dm).await.unwrap();
+    assert!(
+        kept.client_outdated.is_some(),
+        "the GroupInfo holds it still"
+    );
+    let counted = dm
+        .alice
+        .store
+        .integers_for_tests("SELECT count(*) FROM resyncs")
+        .await
+        .unwrap();
+    assert_eq!(counted, [0], "not counted in the bounds");
+    let gaps = dm
+        .alice
+        .store
+        .integers_for_tests("SELECT count(*) FROM messages WHERE kind = 3")
+        .await
+        .unwrap();
+    assert_eq!(gaps, [1]);
+    assert_eq!(submits(), submitted, "no external commit sent");
+    stop(running.engine).await;
+}
+
+/// Issue #13: the Welcome of a group a later client created stays in the
+/// inbox, the conversation waiting for an update from its arrival; the
+/// same client started again keeps waiting, another version takes it up.
+#[tokio::test(start_paused = true)]
+async fn a_welcome_of_a_later_client_waits_in_the_inbox() {
+    let dm = Dm::new().await;
+    let later = Device::with_certificate(2, 9, &dm.bob_root, Some(2));
+    let claimed = key_package::validate_claimed(
+        &dm.alice.package_bytes().await,
+        dm.alice.leaf(),
+        &Later(dm.keys.clone()),
+    )
+    .unwrap();
+    let (participants, keys, sender) =
+        (dm.participants.clone(), dm.keys.clone(), dm.external_sender);
+    let welcome = later
+        .mls(move |provider, signer, credential| {
+            let expected = ExpectedGroup {
+                identity: GroupIdentity {
+                    conversation_id: *OTHER.as_bytes(),
+                    generation: 0,
+                },
+                participants: &participants,
+            };
+            let (_, commit) = Group::create(
+                provider,
+                signer,
+                credential,
+                &expected,
+                &sender,
+                &[claimed],
+                &Later(keys),
+            )?;
+            Ok(commit.welcome.unwrap())
+        })
+        .await
+        .unwrap();
+    let instance = FakeInstance::of(&dm);
+    *instance.conversations.lock().unwrap() = vec![dm.listed_other(OTHER).await];
+    let running = start(&dm, &instance);
+    running.gateway.send(connected(9)).await.unwrap();
+    running
+        .gateway
+        .send(welcome_event(OTHER, welcome, 1))
+        .await
+        .unwrap();
+    until("waiting for an update", || async {
+        kept_other(&dm, OTHER)
+            .await
+            .is_some_and(|kept| kept.client_outdated.is_some())
+    })
+    .await;
+    let waits = || async {
+        dm.alice
+            .store
+            .integers_for_tests("SELECT count(*) FROM inbox WHERE payload IS NOT NULL")
+            .await
+            .unwrap()
+    };
+    assert_eq!(waits().await, [1], "kept in the inbox");
+    assert!(alarms_of(&dm, OTHER).await.is_empty());
+    let first = kept_other(&dm, OTHER).await.unwrap().client_outdated;
+    assert_eq!(first.and_then(|outdated| outdated.from_ms), Some(NOW_MS));
+    // The pass tries it again: still waiting, still kept.
+    running.gateway.send(connected(9)).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(waits().await, [1]);
+    assert!(
+        kept_other(&dm, OTHER)
+            .await
+            .unwrap()
+            .client_outdated
+            .is_some()
+    );
+    stop(running.engine).await;
+    // The same client again: still waiting.
+    let same = start(&dm, &instance);
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(
+        kept_other(&dm, OTHER)
+            .await
+            .unwrap()
+            .client_outdated
+            .is_some()
+    );
+    stop(same.engine).await;
+    // Another version: taken up again (the flag cleared before any pass,
+    // the Welcome tried at the next one).
+    let updated = super::engine_tests::start_as(&dm, &instance, super::client_version() + 1);
+    until("the flag cleared", || async {
+        kept_other(&dm, OTHER)
+            .await
+            .is_some_and(|kept| kept.client_outdated.is_none())
+    })
+    .await;
+    assert_eq!(waits().await, [1]);
+    stop(updated.engine).await;
 }

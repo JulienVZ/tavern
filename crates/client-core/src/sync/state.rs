@@ -274,24 +274,12 @@ pub(crate) enum Trigger {
     /// A certificate of a later version than this client reads (issue #13):
     /// the conversation waits for an update; `from_ms`, when the first
     /// message it cannot read was sent (or its Welcome received).
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "produced by the engine, task 11, commit 3")
-    )]
     ClientOutdated { from_ms: Option<u64> },
     /// This client is another version than the one that found a certificate
     /// it could not read (D6).
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "produced by the engine, task 11, commit 3")
-    )]
     ClientUpdated,
     /// A pass: what waits for an update of the client is tried again (the
     /// Welcome, the external commit; the reading is the pass's own).
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "produced by the engine, task 11, commit 3")
-    )]
     OutdatedRetry,
     /// The time to check the leaf's age has come (every 24 hours, and at
     /// each `Connected`).
@@ -798,7 +786,10 @@ fn while_outdated(
             next.read_only = listed.read_only;
             Some(Step::stay(&next))
         }
-        Trigger::WelcomeJoined { .. }
+        // The message that stopped it is gone (past the retention): a gap,
+        // and the resync it starts, not counted in the bounds.
+        Trigger::Gap
+        | Trigger::WelcomeJoined { .. }
         | Trigger::CommitAnswered(_)
         | Trigger::Reported(_)
         | Trigger::PendingExpired

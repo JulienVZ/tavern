@@ -106,7 +106,14 @@ pub(crate) fn read_batch<R: Roster>(
         macro_rules! stop {
             ($trigger:expr) => {{
                 let trigger = $trigger;
-                if reader.neutral && !matches!(trigger, Trigger::Alarm { .. }) {
+                // An alarm, or a certificate of a later client (issue #13),
+                // stops even the old sequence: nothing is passed over.
+                if reader.neutral
+                    && !matches!(
+                        trigger,
+                        Trigger::Alarm { .. } | Trigger::ClientOutdated { .. }
+                    )
+                {
                     if kind == proto::MessageKind::Application {
                         store_unreadable(
                             transaction,
@@ -221,6 +228,7 @@ pub(crate) fn read_batch<R: Roster>(
                             )?);
                         }
                         MlsOutcome::OutOfSync => stop!(Trigger::OutOfSync),
+                        MlsOutcome::ClientOutdated => stop!(outdated(message)),
                         // Cannot be decrypted, tampered with, malformed, or
                         // refused by OpenMLS for any other reason: shown as
                         // such, and the batch goes on.
@@ -366,6 +374,14 @@ fn alarm(
     Ok(found.trigger(transaction, now_ms, device)?)
 }
 
+/// A message holding a certificate of a later client (issue #13): the
+/// conversation waits for an update, from the time it was sent.
+fn outdated(message: &proto::StoredMessage) -> Trigger {
+    Trigger::ClientOutdated {
+        from_ms: Some(message.server_time_ms),
+    }
+}
+
 /// What a handshake message (a commit, a proposal) refused by OpenMLS
 /// stops the batch with: an alarm, or `OutOfSync` for any other refusal; a
 /// local failure is the step's.
@@ -379,6 +395,7 @@ fn refused_handshake(
     match classify(error) {
         MlsOutcome::Local(failure) => Err(failure),
         MlsOutcome::Alarm(found) => alarm(transaction, now_ms, found, message, group),
+        MlsOutcome::ClientOutdated => Ok(outdated(message)),
         MlsOutcome::OutOfSync | MlsOutcome::Expired | MlsOutcome::Refused => Ok(Trigger::OutOfSync),
     }
 }

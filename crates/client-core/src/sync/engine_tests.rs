@@ -59,6 +59,11 @@ pub(super) struct Running {
 }
 
 pub(super) fn start(dm: &Dm, instance: &Arc<FakeInstance>) -> Running {
+    start_as(dm, instance, super::client_version())
+}
+
+/// [`start`], as a client of `version` (issue #13).
+pub(super) fn start_as(dm: &Dm, instance: &Arc<FakeInstance>, version: u64) -> Running {
     let (gateway, gateway_events) = mpsc::channel(1024);
     let (engine, events) = Engine::start(
         dm.alice.store.clone(),
@@ -67,6 +72,7 @@ pub(super) fn start(dm: &Dm, instance: &Arc<FakeInstance>) -> Running {
         dm.alice.signing(),
         gateway_events,
         now,
+        version,
     );
     Running {
         engine,

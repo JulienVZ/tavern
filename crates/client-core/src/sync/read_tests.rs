@@ -407,3 +407,30 @@ async fn the_old_sequence_is_read_past_what_would_stop_it() {
     );
     assert_eq!(cursor(&dm).await, last.seq);
 }
+
+/// Issue #13: a commit adding a device of a later client stops the old
+/// sequence too, never passed over (what follows it would be lost), from
+/// the time it was sent; never an alarm.
+#[tokio::test]
+async fn a_later_client_s_device_stops_even_the_old_sequence() {
+    let mut dm = Dm::new().await;
+    joined(&dm, State::Joined).await;
+    let later = crate::sync::testing::Device::with_certificate(2, 9, &dm.bob_root, Some(2));
+    let first = dm.bob_sends(b"first").await;
+    let (added, _) = dm.bob_adds_a_later_device(&later).await;
+    for neutral in [false, true] {
+        let read = read_as(&dm, None, vec![first.clone(), added.clone()], neutral)
+            .await
+            .unwrap();
+        assert_eq!(
+            (read.cursor, read.stop),
+            (
+                first.seq,
+                Some(Trigger::ClientOutdated {
+                    from_ms: Some(added.server_time_ms)
+                })
+            ),
+            "neutral: {neutral}"
+        );
+    }
+}

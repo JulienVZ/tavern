@@ -388,12 +388,12 @@ async fn admin(statement: &str) {
 pub fn random_handle(prefix: &str) -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .subsec_nanos();
+    // 48 random bits: the shared test database keeps every account of
+    // every run, and the nanoseconds of the clock used before repeated
+    // often enough there to give a taken handle now and then.
+    let random = uuid::Uuid::new_v4().as_u128() & 0xffff_ffff_ffff;
     format!(
-        "{prefix}_{}_{nanos:x}",
+        "{prefix}_{}_{random:012x}",
         COUNTER.fetch_add(1, Ordering::Relaxed)
     )
 }

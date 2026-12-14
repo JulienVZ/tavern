@@ -334,3 +334,41 @@ async fn a_changed_device_alarms_every_time_recorded_once() {
         1
     );
 }
+
+/// Issue #13 (m4): a KeyPackage of a later client is left out of a claim,
+/// without an alarm and without waiting for an update; in a group, never an
+/// alarm; the loss date of a conversation waiting for an update.
+#[tokio::test]
+async fn a_package_of_a_later_client_is_left_out() {
+    let k = root();
+    let alice = Device::new(1, &root());
+    let bob = Device::new(2, &k);
+    let later = Device::with_certificate(2, 9, &k, Some(2));
+    let bytes = later.package_bytes().await;
+    let roster = trust(&alice, &bob, &k, vec![], None, vec![]).await;
+    let checked = key_package::validate_claimed(&bytes, later.leaf(), &roster);
+    assert!(matches!(
+        checked,
+        Err(key_package::KeyPackageError::Leaf(LeafError::NewerVersion(
+            _
+        )))
+    ));
+    assert!(claimed_package(checked, &roster).unwrap().is_none());
+    assert!(matches!(
+        classify(MlsError::Alarm(Alarm::Leaf(LeafError::NewerVersion(
+            [2; 16]
+        )))),
+        MlsOutcome::ClientOutdated
+    ));
+    let outdated = kept::Outdated {
+        since_ms: 50,
+        from_ms: Some(10),
+    };
+    assert_eq!(messages_lost_from(Some(outdated), Some(30)), Some(40));
+    assert_eq!(messages_lost_from(Some(outdated), None), None);
+    let unknown = kept::Outdated {
+        since_ms: 50,
+        from_ms: None,
+    };
+    assert_eq!(messages_lost_from(Some(unknown), Some(30)), None);
+}

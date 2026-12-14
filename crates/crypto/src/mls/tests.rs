@@ -529,7 +529,7 @@ fn a_leaf_is_accepted_only_with_a_verified_certificate_of_its_key() {
     );
     assert_eq!(
         verify_leaf(&basic(&v2), &key, &pins),
-        Err(LeafError::UnsupportedVersion(alice.user_id))
+        Err(LeafError::NewerVersion(alice.user_id))
     );
     // Signed by another identity key than the one pinned for Alice.
     let impostor = Account::new(1);

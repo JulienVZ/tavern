@@ -314,6 +314,13 @@ pub struct ConversationView {
     /// The DM that continues this one after a restored backup: this one is
     /// read only, what is sent in it goes there.
     pub continued_by: Option<Uuid>,
+    /// A device of a later client is in the conversation (issue #13): this
+    /// client must be updated; since when.
+    pub client_outdated_since_ms: Option<u64>,
+    /// From when the messages this client cannot read yet are lost if it
+    /// is not updated: when the first was sent (or its Welcome came), plus
+    /// the retention the instance announced.
+    pub messages_lost_from_ms: Option<u64>,
 }
 
 /// Where a message of this device not yet in the sequence stands.
@@ -471,6 +478,11 @@ impl SyncEngine {
             keys_unavailable: self.engine.keys_unavailable(conversation),
             continuation_of: kept.continuation_of,
             continued_by,
+            client_outdated_since_ms: kept.client_outdated.map(|outdated| outdated.since_ms),
+            messages_lost_from_ms: super::messages_lost_from(
+                kept.client_outdated,
+                self.engine.retention_ms(),
+            ),
             outgoing: outbox
                 .into_iter()
                 .map(|entry| OutgoingView {
