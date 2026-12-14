@@ -688,6 +688,17 @@ impl Group {
             .collect()
     }
 
+    /// The devices in the group with the key each holds its leaf with: what
+    /// a client pins (ADR 0019, section 2 and task 11).
+    pub fn device_keys(&self) -> Vec<(VerifiedLeaf, Vec<u8>)> {
+        self.inner
+            .members()
+            .filter_map(|member| {
+                Some((name_leaf(&member.credential)?, member.signature_key.clone()))
+            })
+            .collect()
+    }
+
     /// Whether the server has asked to remove this device from the group:
     /// it then commits nothing ([`MlsError::BeingRemoved`]).
     pub fn being_removed(&self) -> bool {

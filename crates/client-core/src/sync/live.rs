@@ -15,7 +15,7 @@ use tavern_protocol::rest;
 use tokio::sync::OnceCell;
 use uuid::Uuid;
 
-use super::{Engine, Instance, Keys, TrustedKeys};
+use super::{Engine, Instance, Trust, TrustedKeys};
 use crate::account::{Client, now_ms};
 use crate::error::ClientError;
 use crate::gateway::{Gateway, RequestError};
@@ -106,7 +106,7 @@ impl Instance for Live {
     async fn claim_key_packages(
         &self,
         user: Uuid,
-        roster: Keys,
+        roster: Trust,
     ) -> Result<Vec<ClaimedKeyPackage>, ClientError> {
         // Each package is checked under the identity key this device trusts
         // for its user, for the device the instance named, its lifetime
@@ -150,22 +150,25 @@ impl Instance for Live {
 
 /// The identity keys this device trusts for `users` (ADR 0019, section 10),
 /// those pinned in its store. What the instance serves is read each time
-/// (this account's own key from `me`, the friends' from the friend list): a
-/// user not pinned yet is pinned on first use, and a pinned key the
-/// instance now serves differently is never replaced but reported
-/// (`changed`), an alarm (review of 10b, important 1). A user neither
+/// (this account's own key from `me`, the friends' from the friend list)
+/// and recorded (task 11): a user not pinned yet is pinned on first use; a
+/// pinned key is never replaced, and one served differently is recorded as
+/// a change, once (an alarm at its insertion, review of plan v2, Im2). For
+/// this account's own key, a key served differently raises the alarm of the
+/// account instead, never one of a conversation (Cr1). A user neither
 /// pinned nor served (no longer a friend) has no key: unavailable, never an
-/// alarm (minor 3).
+/// alarm (review of 10b, minor 3).
 pub(crate) async fn trusted_identity_keys(
     client: &Client,
     users: &[Uuid],
 ) -> Result<TrustedKeys, ClientError> {
     let store = client.local_store();
+    let me = client.user_id();
     let mut served: Vec<(Uuid, Vec<u8>)> = Vec::new();
-    if users.contains(&client.user_id()) {
-        served.push((client.user_id(), client.me().await?.identity_key.0));
+    if users.contains(&me) {
+        served.push((me, client.me().await?.identity_key.0));
     }
-    if users.iter().any(|user| *user != client.user_id()) {
+    if users.iter().any(|user| *user != me) {
         for friend in client.friends().await?.friends {
             if users.contains(&friend.user_id) {
                 served.push((friend.user_id, friend.identity_key.0));
@@ -173,31 +176,58 @@ pub(crate) async fn trusted_identity_keys(
         }
     }
     let (now, wanted) = (now_ms(), users.to_vec());
-    let (pinned, changed) = store
-        .transaction(move |transaction| {
-            let mut changed = Vec::new();
-            for (user, key) in &served {
-                if !kept::pin_identity_key(transaction, *user, key, now)? {
-                    changed.push(*user);
-                }
+    store
+        .transaction(move |transaction| record_served(transaction, &served, &wanted, me, now))
+        .await
+        .map_err(Into::into)
+}
+
+/// Records what the instance serves (`served`), in one transaction, and
+/// gives the keys this device trusts for `wanted` (task 11, I and S).
+pub(crate) fn record_served(
+    transaction: &rusqlite::Connection,
+    served: &[(Uuid, Vec<u8>)],
+    wanted: &[Uuid],
+    me: Uuid,
+    now: u64,
+) -> Result<TrustedKeys, crate::local::LocalStoreError> {
+    let mut trusted = TrustedKeys::default();
+    for (user, key) in served {
+        let seen = kept::see_identity_key(transaction, *user, key, now)?;
+        if *user == me {
+            // Its own key served differently: the alarm of the
+            // account, raised once while open (task 11, S).
+            if seen.inserted || seen.pending {
+                kept::record_alarm(
+                    transaction,
+                    None,
+                    &kept::AlarmRecord {
+                        cause: kept::AlarmCause::OwnIdentityChanged,
+                        device: None,
+                        user: Some(me),
+                        at_ms: now,
+                        lifted: false,
+                    },
+                )?;
             }
-            Ok::<_, crate::local::LocalStoreError>((
-                kept::pinned_identity_keys(transaction, &wanted)?,
-                changed,
-            ))
-        })
-        .await?;
-    Ok(TrustedKeys {
-        keys: Keys(
-            pinned
-                .into_iter()
-                .filter_map(|(user, key)| {
-                    Some((*user.as_bytes(), IdentityPublicKey::from_bytes(&key).ok()?))
-                })
-                .collect(),
-        ),
-        changed,
-    })
+            continue;
+        }
+        if seen.inserted {
+            trusted.changed.push(*user);
+        }
+        if seen.pending {
+            trusted.pending.push(*user);
+        }
+        if seen.restored {
+            trusted.restored.push(*user);
+        }
+    }
+    for (user, key) in kept::pinned_identity_keys(transaction, wanted)? {
+        if let Ok(key) = IdentityPublicKey::from_bytes(&key) {
+            trusted.keys.0.insert(*user.as_bytes(), key);
+        }
+    }
+    Ok(trusted)
 }
 
 /// Messaging on this device: the sync engine, which owns the gateway

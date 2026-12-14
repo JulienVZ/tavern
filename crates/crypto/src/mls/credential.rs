@@ -25,6 +25,24 @@ pub trait Roster {
     /// part in the conversation; `None` otherwise.
     fn identity_key(&self, user_id: &[u8; ID_LEN]) -> Option<IdentityPublicKey>;
 
+    /// The other identity keys a client recorded as served for `user_id`
+    /// (ADR 0019, task 11): a certificate that verifies under one is a
+    /// changed identity ([`LeafError::ChangedIdentity`]), not a forgery
+    /// ([`LeafError::Untrusted`]). None on the server, nor for the client's
+    /// own user.
+    fn recorded_identity_keys(&self, user_id: &[u8; ID_LEN]) -> Vec<IdentityPublicKey> {
+        let _ = user_id;
+        Vec::new()
+    }
+
+    /// Whether the client recorded `signature_key` as another key seen for
+    /// `device` (ADR 0019, task 11): a claimed KeyPackage with it is left
+    /// out without an alarm.
+    fn device_change_recorded(&self, device: &VerifiedLeaf, signature_key: &[u8]) -> bool {
+        let _ = (device, signature_key);
+        false
+    }
+
     /// Whether `device`, certified by its user, may hold a leaf with this
     /// signature key and this certificate. A client cannot know more than
     /// the certificate: any device. The server also requires an active
@@ -92,6 +110,22 @@ pub enum LeafError {
     /// device never changes its key (ADR 0019, section 2).
     #[error("a device of the group shows up with another key")]
     KeyChanged([u8; ID_LEN]),
+    /// The certificate does not verify under the identity key trusted for
+    /// its user (here), but under another key the client recorded as served
+    /// for that user ([`Roster::recorded_identity_keys`]): a changed
+    /// identity, never accepted (ADR 0019, task 11).
+    #[error("the device certificate verifies under a changed identity key")]
+    ChangedIdentity([u8; ID_LEN]),
+    /// A device the client saw before, in any group, shows up with another
+    /// key than the one it pinned ([`Roster::check_device`]; ADR 0019,
+    /// section 2 and task 11).
+    #[error("a device seen before shows up with another key")]
+    PinnedKeyChanged {
+        user: [u8; ID_LEN],
+        device: [u8; ID_LEN],
+        /// The key it shows up with.
+        key: [u8; 32],
+    },
 }
 
 impl LeafError {
@@ -105,8 +139,18 @@ impl LeafError {
             | Self::KeyMismatch(user)
             | Self::DuplicateDevice(user)
             | Self::DeviceChanged(user)
-            | Self::KeyChanged(user) => Some(user),
+            | Self::KeyChanged(user)
+            | Self::ChangedIdentity(user)
+            | Self::PinnedKeyChanged { user, .. } => Some(user),
             Self::NotBasic | Self::Malformed | Self::InactiveDevice | Self::NotEnrolled => None,
+        }
+    }
+
+    /// The device whose pinned key changed, and the key it shows up with.
+    pub fn changed_device(&self) -> Option<([u8; ID_LEN], [u8; 32])> {
+        match *self {
+            Self::PinnedKeyChanged { device, key, .. } => Some((device, key)),
+            _ => None,
         }
     }
 }
@@ -139,6 +183,16 @@ pub fn verify_leaf(
             .verify_device_certificate(certificate)
             .map_err(|error| match error {
                 CryptoError::UnsupportedVersion => LeafError::UnsupportedVersion(claimed_user),
+                // Under a key recorded as served for that user: a changed
+                // identity; under none known, a forgery (task 11, Im1).
+                CryptoError::InvalidSignature
+                    if roster
+                        .recorded_identity_keys(&claimed_user)
+                        .iter()
+                        .any(|key| key.verify_device_certificate(certificate).is_ok()) =>
+                {
+                    LeafError::ChangedIdentity(claimed_user)
+                }
                 CryptoError::InvalidSignature => LeafError::Untrusted(claimed_user),
                 _ => LeafError::Malformed,
             })?;

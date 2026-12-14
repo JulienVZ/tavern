@@ -62,6 +62,14 @@ pub enum ClientError {
     /// data is corrupted or the instance is misbehaving.
     #[error("the instance returned invalid key material")]
     UntrustedKeyMaterial,
+    /// A KeyPackage claimed for a device this device saw before carries
+    /// another key than the one it pinned (ADR 0019, task 11): an alarm.
+    #[error("a device seen before shows up with another key")]
+    DeviceKeyChanged {
+        user: uuid::Uuid,
+        device: uuid::Uuid,
+        key: [u8; 32],
+    },
     /// The account's keys are stored in a format that this client no longer
     /// reads: the account was created by a much older version of Tavern and
     /// cannot be used any more. Not a sign of tampering.

@@ -557,10 +557,45 @@ async fn a_changed_identity_key_raises_an_alarm_about_its_user() {
             .is_some_and(|kept| kept.state == State::Broken(kept::BrokenCause::Alarm))
     })
     .await;
+    // Task 11 (I1): about Bob's identity, once whatever the connections.
+    for _ in 0..3 {
+        running.gateway.send(connected(9)).await.unwrap();
+    }
+    until("the keys read again", || async {
+        instance.keys_read.lock().unwrap().len() >= 5
+    })
+    .await;
     let alarms = alarms_of(&dm, CONVERSATION).await;
+    assert_eq!(alarms.len(), 1);
     assert_eq!(
         (alarms[0].cause, alarms[0].user),
-        (kept::AlarmCause::Leaf, Some(dm.bob.user_id))
+        (kept::AlarmCause::IdentityChanged, Some(dm.bob.user_id))
+    );
+    stop(running.engine).await;
+}
+
+/// Task 11 (review of plan v2, m6): a conversation listed after Bob's
+/// change of key was recorded gets the alarm at its first reading of keys,
+/// Bob waiting on that change.
+#[tokio::test(start_paused = true)]
+async fn a_conversation_read_while_a_change_waits_raises_the_alarm() {
+    let dm = Dm::new().await;
+    super::engine_tests::joined(&dm).await;
+    let instance = FakeInstance::of(&dm);
+    *instance.conversations.lock().unwrap() = vec![dm.listed().await];
+    instance.pending_keys.lock().unwrap().push(dm.bob.user_id);
+    let running = start(&dm, &instance);
+    running.gateway.send(connected(9)).await.unwrap();
+    until("the alarm", || async {
+        kept_conversation(&dm)
+            .await
+            .is_some_and(|kept| kept.state == State::Broken(kept::BrokenCause::Alarm))
+    })
+    .await;
+    let alarms = alarms_of(&dm, CONVERSATION).await;
+    assert_eq!(
+        (alarms.len(), alarms[0].cause, alarms[0].user),
+        (1, kept::AlarmCause::IdentityChanged, Some(dm.bob.user_id))
     );
     stop(running.engine).await;
 }
@@ -602,6 +637,42 @@ async fn an_untrusted_key_package_at_a_creation_raises_an_alarm() {
     tokio::time::sleep(Duration::from_secs(60)).await;
     assert!(instance.submitted.lock().unwrap().is_empty());
     assert!(instance.claim_errors.lock().unwrap().is_empty());
+    stop(running.engine).await;
+}
+
+/// Task 11 (found by the end-to-end test of a changed key at a creation):
+/// a member waiting on a change of identity key raises the alarm, and no
+/// claim and no commit follow, whatever comes before the alarm (a claim's
+/// packages under the changed key would be left out, and the group
+/// created without them).
+#[tokio::test(start_paused = true)]
+async fn a_creation_with_a_member_waiting_on_a_change_claims_nothing() {
+    let dm = Dm::new().await;
+    let other = Uuid::from_u128(0xc5);
+    let instance = FakeInstance::of(&dm);
+    instance.takes_commits.store(true, Ordering::Release);
+    instance.changed_keys.lock().unwrap().push(dm.bob.user_id);
+    instance.pending_keys.lock().unwrap().push(dm.bob.user_id);
+    let running = start(&dm, &instance);
+    running
+        .engine
+        .reserved(other, &[dm.alice.user_id, dm.bob.user_id]);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    running.gateway.send(connected(9)).await.unwrap();
+    until("the alarm", || async {
+        kept_other(&dm, other)
+            .await
+            .is_some_and(|kept| kept.state == State::Broken(kept::BrokenCause::Alarm))
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert!(instance.claimed_for.lock().unwrap().is_empty(), "no claim");
+    assert!(instance.submitted.lock().unwrap().is_empty(), "no commit");
+    let alarms = alarms_of(&dm, other).await;
+    assert_eq!(
+        (alarms.len(), alarms[0].cause),
+        (1, kept::AlarmCause::IdentityChanged)
+    );
     stop(running.engine).await;
 }
 

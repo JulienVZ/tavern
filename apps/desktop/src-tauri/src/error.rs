@@ -102,7 +102,9 @@ impl From<ClientError> for CommandError {
             ClientError::InvalidRecoveryKey => Self::code("invalid_recovery_key"),
             ClientError::SessionEnded => Self::code("session_ended"),
             ClientError::DeviceRevoked => Self::code("device_revoked"),
-            ClientError::UntrustedKeyMaterial => Self::code("untrusted_key_material"),
+            ClientError::UntrustedKeyMaterial | ClientError::DeviceKeyChanged { .. } => {
+                Self::code("untrusted_key_material")
+            }
             ClientError::AccountTooOld => Self::code("account_too_old"),
             ClientError::Store(_) => Self::code("keychain_unavailable"),
             ClientError::LocalStore(LocalStoreError::TooNew { .. }) => {

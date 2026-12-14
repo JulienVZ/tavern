@@ -282,6 +282,12 @@ impl ClaimedKeyPackage {
         super::credential::name_leaf(self.0.leaf_node().credential())
     }
 
+    /// The key of its leaf: the device's key, which a client pins (ADR
+    /// 0019, task 11).
+    pub fn signature_key(&self) -> Vec<u8> {
+        self.0.leaf_node().signature_key().as_slice().to_vec()
+    }
+
     pub(crate) fn key_package(&self) -> &KeyPackage {
         &self.0
     }

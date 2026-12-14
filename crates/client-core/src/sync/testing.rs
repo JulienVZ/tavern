@@ -28,7 +28,7 @@ use tavern_protocol::rest;
 use tokio::time::Instant;
 use uuid::Uuid;
 
-use super::{Instance, Keys};
+use super::{Instance, Keys, Trust};
 use crate::error::ClientError;
 use crate::gateway::{GatewayEvent, RequestError};
 use crate::local::mls::SqlStorage;
@@ -139,6 +139,24 @@ impl Device {
                 work(&provider, &signer, credential)
             })
             .await
+    }
+
+    /// The bytes of a new KeyPackage of this device, as a claim serves it.
+    pub(crate) async fn package_bytes(&self) -> Vec<u8> {
+        self.mls(move |provider, signer, credential| {
+            let package = key_package::build(provider, signer, credential, false)?;
+            Ok(key_package::to_bytes(&package)?)
+        })
+        .await
+        .unwrap()
+    }
+
+    /// This device's key, as its leaf holds it.
+    pub(crate) fn signature_key(&self) -> Vec<u8> {
+        DeviceKey::from_seed(&Secret::from_slice(&self.seed).unwrap())
+            .public()
+            .to_bytes()
+            .to_vec()
     }
 
     /// A KeyPackage of this device, claimed by a device that trusts `keys`.
@@ -624,6 +642,12 @@ pub(crate) struct FakeInstance {
     /// The users whose key the instance serves differently from the one
     /// pinned.
     pub(crate) changed_keys: Mutex<Vec<Uuid>>,
+    /// The users waiting on a change of key (task 11, Cr1).
+    pub(crate) pending_keys: Mutex<Vec<Uuid>>,
+    /// The users whose served key is the pinned one again (task 11, Im6).
+    pub(crate) restored_keys: Mutex<Vec<Uuid>>,
+    /// How many times the engine read identity keys, and for whom.
+    pub(crate) keys_read: Mutex<Vec<Vec<Uuid>>>,
     /// Errors the next claims of KeyPackages get, in turn.
     pub(crate) claim_errors: Mutex<std::collections::VecDeque<ClientError>>,
     /// Errors the next claims for a user get, in turn, after those above.
@@ -908,7 +932,7 @@ impl Instance for FakeInstance {
     async fn claim_key_packages(
         &self,
         user: Uuid,
-        _roster: Keys,
+        _roster: Trust,
     ) -> Result<Vec<ClaimedKeyPackage>, ClientError> {
         self.claimed_for
             .lock()
@@ -984,8 +1008,18 @@ impl Instance for FakeInstance {
             self.keys_failed.fetch_add(1, Ordering::AcqRel);
             return Err(ClientError::ServerError);
         }
+        self.keys_read.lock().unwrap().push(users.clone());
         let keys = self.keys.lock().unwrap();
         let changed = self.changed_keys.lock().unwrap().clone();
+        let pending = self.pending_keys.lock().unwrap().clone();
+        let restored = std::mem::take(&mut *self.restored_keys.lock().unwrap());
+        let only = |list: &[Uuid]| -> Vec<Uuid> {
+            users
+                .iter()
+                .filter(|user| list.contains(user))
+                .copied()
+                .collect()
+        };
         Ok(super::TrustedKeys {
             keys: Keys(
                 users
@@ -997,11 +1031,9 @@ impl Instance for FakeInstance {
                     })
                     .collect(),
             ),
-            changed: users
-                .iter()
-                .filter(|user| changed.contains(user))
-                .copied()
-                .collect(),
+            changed: only(&changed),
+            pending: only(&pending),
+            restored: only(&restored),
         })
     }
 }

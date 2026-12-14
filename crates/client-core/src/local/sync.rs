@@ -1780,6 +1780,200 @@ pub(crate) fn pin_identity_key(
     Ok(pinned == key)
 }
 
+/// What reading a user's served identity key found (task 11, I and S).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct Served {
+    /// The served key was inserted as a change just now: the alarm is
+    /// raised (review of plan v2, Im2: the one insertion of the path of the
+    /// keys).
+    pub(crate) inserted: bool,
+    /// The user waits on a change: the key served last differs from the
+    /// one pinned and was not kept (Cr1).
+    pub(crate) pending: bool,
+    /// The key served is the pinned one again, after another one: a change
+    /// of circumstances (Im6).
+    pub(crate) restored: bool,
+}
+
+/// Records `served`, the identity key the instance serves now for `user`
+/// (task 11, Cr1): pinned on first use, never replaced; the key served
+/// last kept with its date, and a key other than the pinned one recorded
+/// as a change, once.
+pub(crate) fn see_identity_key(
+    connection: &Connection,
+    user: Uuid,
+    served: &[u8],
+    now_ms: u64,
+) -> Result<Served, LocalStoreError> {
+    let before: Option<(Vec<u8>, Option<Vec<u8>>)> = connection
+        .query_row(
+            "SELECT identity_key, served_key FROM identity_keys WHERE user_id = ?1",
+            [user.as_bytes().as_slice()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|error| database(&error))?;
+    connection
+        .execute(
+            "INSERT INTO identity_keys \
+                 (user_id, identity_key, pinned_at_ms, served_key, served_at_ms) \
+             VALUES (?1, ?2, ?3, ?2, ?3) \
+             ON CONFLICT (user_id) DO UPDATE SET \
+                 served_key = excluded.served_key, served_at_ms = excluded.served_at_ms",
+            params![user.as_bytes().as_slice(), served, int(now_ms)],
+        )
+        .map_err(|error| database(&error))?;
+    let Some((pinned, last)) = before else {
+        return Ok(Served::default());
+    };
+    if pinned == served {
+        return Ok(Served {
+            restored: last.is_some_and(|last| last != pinned),
+            ..Served::default()
+        });
+    }
+    let inserted = connection
+        .execute(
+            "INSERT INTO identity_key_changes (user_id, served_key, seen_at_ms) \
+             VALUES (?1, ?2, ?3) ON CONFLICT DO NOTHING",
+            params![user.as_bytes().as_slice(), served, int(now_ms)],
+        )
+        .map_err(|error| database(&error))?
+        == 1;
+    Ok(Served {
+        inserted,
+        pending: identity_pending(connection, user)?,
+        restored: false,
+    })
+}
+
+/// Whether `user` waits on a change of identity key (task 11, Cr1): the
+/// key served last differs from the pinned one, and it was not kept.
+pub(crate) fn identity_pending(
+    connection: &Connection,
+    user: Uuid,
+) -> Result<bool, LocalStoreError> {
+    connection
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM identity_keys k \
+                 JOIN identity_key_changes c \
+                     ON c.user_id = k.user_id AND c.served_key = k.served_key \
+                 WHERE k.user_id = ?1 AND k.served_key != k.identity_key \
+                     AND c.kept_at_ms IS NULL)",
+            [user.as_bytes().as_slice()],
+            |row| row.get(0),
+        )
+        .map_err(|error| database(&error))
+}
+
+/// What the client's roster checks beyond the pinned identity keys (task
+/// 11): the other identity keys recorded for each user, and the key pinned
+/// for each device with the other keys seen for it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Pins {
+    pub(crate) recorded: Vec<(Uuid, Vec<u8>)>,
+    pub(crate) devices: Vec<(Uuid, Uuid, Vec<u8>)>,
+    pub(crate) device_changes: Vec<(Uuid, Uuid, Vec<u8>)>,
+}
+
+/// The pins of `users` (task 11). `me`, this device's user, has no
+/// recorded identity key here: its changes only raise the alarm of the
+/// account (review of plan v2, Cr1).
+pub(crate) fn pins(
+    connection: &Connection,
+    users: &[Uuid],
+    me: Uuid,
+) -> Result<Pins, LocalStoreError> {
+    let mut pins = Pins::default();
+    let mut recorded = connection
+        .prepare("SELECT served_key FROM identity_key_changes WHERE user_id = ?1")
+        .map_err(|error| database(&error))?;
+    let mut devices = connection
+        .prepare("SELECT device_id, signature_key FROM device_keys WHERE user_id = ?1")
+        .map_err(|error| database(&error))?;
+    let mut changes = connection
+        .prepare("SELECT device_id, served_key FROM device_key_changes WHERE user_id = ?1")
+        .map_err(|error| database(&error))?;
+    for user in users {
+        let id = user.as_bytes().as_slice();
+        if *user != me {
+            for key in recorded
+                .query_map([id], |row| row.get::<_, Vec<u8>>(0))
+                .map_err(|error| database(&error))?
+            {
+                pins.recorded
+                    .push((*user, key.map_err(|error| database(&error))?));
+            }
+        }
+        for (statement, into) in [
+            (&mut devices, &mut pins.devices),
+            (&mut changes, &mut pins.device_changes),
+        ] {
+            for row in statement
+                .query_map([id], |row| {
+                    Ok((uuid(&row.get::<_, Vec<u8>>(0)?)?, row.get::<_, Vec<u8>>(1)?))
+                })
+                .map_err(|error| database(&error))?
+            {
+                let (device, key) = row.map_err(|error| database(&error))?;
+                into.push((*user, device, key));
+            }
+        }
+    }
+    Ok(pins)
+}
+
+/// Pins the key of each device of `seen` on first sight, in the
+/// transaction of the MLS operation that shows it (task 11, P and
+/// invariant 10); a key pinned already is never replaced.
+pub(crate) fn pin_devices(
+    connection: &Connection,
+    seen: &[(Uuid, Uuid, Vec<u8>)],
+    now_ms: u64,
+) -> Result<(), LocalStoreError> {
+    let mut statement = connection
+        .prepare(
+            "INSERT INTO device_keys (user_id, device_id, signature_key, pinned_at_ms) \
+             VALUES (?1, ?2, ?3, ?4) ON CONFLICT DO NOTHING",
+        )
+        .map_err(|error| database(&error))?;
+    for (user, device, key) in seen {
+        statement
+            .execute(params![
+                user.as_bytes().as_slice(),
+                device.as_bytes().as_slice(),
+                key,
+                int(now_ms)
+            ])
+            .map_err(|error| database(&error))?;
+    }
+    Ok(())
+}
+
+/// Records `key`, seen for `device` of `user` instead of its pinned key
+/// (task 11, P), once.
+pub(crate) fn record_device_change(
+    connection: &Connection,
+    user: Uuid,
+    device: Uuid,
+    key: &[u8],
+    now_ms: u64,
+) -> Result<(), LocalStoreError> {
+    connection
+        .execute(
+            "INSERT INTO device_key_changes (user_id, device_id, served_key, seen_at_ms) \
+             VALUES (?1, ?2, ?3, ?4) ON CONFLICT DO NOTHING",
+            params![
+                user.as_bytes().as_slice(),
+                device.as_bytes().as_slice(),
+                key,
+                int(now_ms)
+            ],
+        )
+        .map(|_| ())
+        .map_err(|error| database(&error))
+}
+
 /// At the start of the engine: a report marked sent whose answer never came
 /// (the client stopped, or crashed, in between) is to send again; its sends
 /// stay counted (at most two in all).

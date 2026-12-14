@@ -44,6 +44,7 @@ use crate::error::ClientError;
 use crate::gateway::Gateway;
 use crate::instance::InstanceUrl;
 use crate::key_packages;
+use crate::local::sync as kept;
 use crate::local::{AccountDirectory, Binding, LocalStore, ProfileLock};
 use crate::password;
 use crate::store::{KnownAccounts, Records, SecretStore, StoredDevice};
@@ -502,6 +503,18 @@ impl InstanceClient {
         let (local, store_reset) = self
             .open_local_store(&device, &store_key, new_device || key_reset)
             .await?;
+        // This account's identity key, as the unlock of the root secret
+        // verified it (task 11, S): pinned, or compared with the key pinned
+        // before, never replaced; another is the alarm of the account.
+        let (me, own, now) = (grant.user_id, expected.to_bytes(), now_ms());
+        local
+            .transaction(move |transaction| {
+                if !kept::pin_identity_key(transaction, me, &own, now)? {
+                    kept::record_alarm(transaction, None, &own_identity_alarm(me, now))?;
+                }
+                Ok::<_, crate::local::LocalStoreError>(())
+            })
+            .await?;
         Ok(SignedIn {
             client: Client {
                 instance: self.clone(),
@@ -804,8 +817,10 @@ impl Client {
             .ok_or(ClientError::ServerError)?
             .certificate
             .0;
+        // Under the key pinned for this account (task 11, m2), from the
+        // unlock of the root secret: never what `me` serves now.
         key_packages::check_certificate(
-            &self.me().await?.identity_key.0,
+            &self.own_identity_key().await?,
             &certificate,
             self.user_id,
             self.device_id,
@@ -813,6 +828,68 @@ impl Client {
         )?;
         self.local.set_certificate(certificate.clone()).await?;
         Ok(certificate)
+    }
+
+    /// This account's identity key as this device pinned it (task 11, S):
+    /// from the unlock of the root secret at a sign-in with the password; a
+    /// store from before version 10 that never pinned it pins what the
+    /// instance serves, on first use, until the next such sign-in.
+    async fn own_identity_key(&self) -> Result<Vec<u8>, ClientError> {
+        let me = self.user_id;
+        let pinned = self
+            .local
+            .transaction(move |transaction| kept::pinned_identity_keys(transaction, &[me]))
+            .await?;
+        if let Some((_, key)) = pinned.into_iter().next() {
+            return Ok(key);
+        }
+        let trusted = crate::sync::trusted_identity_keys(self, &[me]).await?;
+        trusted
+            .keys
+            .0
+            .get(me.as_bytes())
+            .map(|key| key.to_bytes().to_vec())
+            .ok_or(ClientError::UntrustedKeyMaterial)
+    }
+
+    /// At each start (task 11, m2): this device's certificate, signed at its
+    /// enrolment by the account's identity key, verifies under the key
+    /// pinned for this account; otherwise the pin is not the account's key
+    /// (a store whose pin came from the instance), and the alarm of the
+    /// account is raised. Never a failure of the start.
+    async fn check_own_pin(&self, certificate: &[u8]) {
+        let pinned = match self.own_identity_key().await {
+            Ok(pinned) => pinned,
+            Err(error) => {
+                tracing::warn!(%error, "cannot read this account's pinned identity key");
+                return;
+            }
+        };
+        let Ok(device_key) = self.device_key() else {
+            return;
+        };
+        if key_packages::check_certificate(
+            &pinned,
+            certificate,
+            self.user_id,
+            self.device_id,
+            &device_key,
+        )
+        .is_ok()
+        {
+            return;
+        }
+        tracing::warn!("this device's certificate does not verify under the pinned account key");
+        let (me, now) = (self.user_id, now_ms());
+        if let Err(error) = self
+            .local
+            .transaction(move |transaction| {
+                kept::record_alarm(transaction, None, &own_identity_alarm(me, now)).map(|_| ())
+            })
+            .await
+        {
+            tracing::warn!(%error, "cannot record the alarm of the account");
+        }
     }
 
     /// Keeps this device's KeyPackages up (ADR 0019, section 3; module
@@ -1024,17 +1101,11 @@ impl Client {
                 user_id: *user_id.as_bytes(),
                 device_id: *served.device_id.as_bytes(),
             };
-            match key_package::validate_claimed(served.key_package.as_slice(), device, roster) {
-                Ok(package) => valid.push(package),
-                Err(key_package::KeyPackageError::Leaf(
-                    LeafError::NotParticipant(_)
-                    | LeafError::Untrusted(_)
-                    | LeafError::KeyMismatch(_)
-                    | LeafError::UnsupportedVersion(_),
-                )) => return Err(ClientError::UntrustedKeyMaterial),
-                Err(error) => {
-                    tracing::warn!(%error, "a KeyPackage claimed is left out");
-                }
+            if let Some(package) = claimed_package(
+                key_package::validate_claimed(served.key_package.as_slice(), device, roster),
+                roster,
+            )? {
+                valid.push(package);
             }
         }
         Ok(valid)
@@ -1252,6 +1323,7 @@ impl Client {
             key: self.device_key()?,
             certificate: self.certificate().await?,
         };
+        self.check_own_pin(&signing.certificate).await;
         let welcomes_dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (gateway, mut raw) = Gateway::start_with(
             self.api().instance().gateway_url()?,
@@ -1745,5 +1817,67 @@ impl Client {
                 self.auth(),
             )
             .await
+    }
+}
+
+/// What a claimed KeyPackage comes to (review of 10b, important 1; ADR
+/// 0019, task 11): kept if valid; one whose identity does not verify under
+/// the key this device trusts, nor under one it recorded as served for that
+/// user, fails the claim (an alarm); one certified under a recorded key
+/// (a changed identity, kept or not) or carrying a key recorded for its
+/// device is left out without an alarm (review of plan v2, Im1); a device
+/// seen before with another key not recorded yet is an alarm about it;
+/// one merely invalid is left out, its device joining later.
+pub(crate) fn claimed_package(
+    validated: Result<ClaimedKeyPackage, key_package::KeyPackageError>,
+    roster: &impl Roster,
+) -> Result<Option<ClaimedKeyPackage>, ClientError> {
+    match validated {
+        Ok(package) => Ok(Some(package)),
+        Err(key_package::KeyPackageError::Leaf(
+            LeafError::NotParticipant(_)
+            | LeafError::Untrusted(_)
+            | LeafError::KeyMismatch(_)
+            | LeafError::UnsupportedVersion(_),
+        )) => Err(ClientError::UntrustedKeyMaterial),
+        Err(key_package::KeyPackageError::Leaf(LeafError::ChangedIdentity(_))) => {
+            tracing::warn!("a KeyPackage under a changed identity key is left out");
+            Ok(None)
+        }
+        Err(key_package::KeyPackageError::Leaf(LeafError::PinnedKeyChanged {
+            user,
+            device,
+            key,
+        })) => {
+            let leaf = VerifiedLeaf {
+                user_id: user,
+                device_id: device,
+            };
+            if roster.device_change_recorded(&leaf, &key) {
+                tracing::warn!("a KeyPackage with a device's changed key is left out");
+                return Ok(None);
+            }
+            Err(ClientError::DeviceKeyChanged {
+                user: Uuid::from_bytes(user),
+                device: Uuid::from_bytes(device),
+                key,
+            })
+        }
+        Err(error) => {
+            tracing::warn!(%error, "a KeyPackage claimed is left out");
+            Ok(None)
+        }
+    }
+}
+
+/// The alarm of the account: its own identity key served, or pinned,
+/// differently from the account's (ADR 0019, task 11, S).
+fn own_identity_alarm(me: Uuid, now: u64) -> kept::AlarmRecord {
+    kept::AlarmRecord {
+        cause: kept::AlarmCause::OwnIdentityChanged,
+        device: None,
+        user: Some(me),
+        at_ms: now,
+        lifted: false,
     }
 }

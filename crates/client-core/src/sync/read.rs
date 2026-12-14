@@ -20,7 +20,7 @@ use tavern_protocol::gateway::v1 as proto;
 use uuid::Uuid;
 
 use super::state::Trigger;
-use super::{Failure, MlsOutcome, classify};
+use super::{Failure, Found, MlsOutcome, classify};
 use crate::local::mls::SqlStorage;
 use crate::local::sync::{
     self, Conversation, PendingCommit, State, deliver_outbox, outbox_by_ciphertext,
@@ -211,8 +211,14 @@ pub(crate) fn read_batch<R: Roster>(
                     Ok(_) => {}
                     Err(error) => match classify(error) {
                         MlsOutcome::Local(failure) => return Err(failure),
-                        MlsOutcome::Alarm(cause, user) => {
-                            stop!(alarm(cause, user, message, group.as_ref()));
+                        MlsOutcome::Alarm(found) => {
+                            stop!(alarm(
+                                transaction,
+                                reader.now_ms,
+                                found,
+                                message,
+                                group.as_ref()
+                            )?);
                         }
                         MlsOutcome::OutOfSync => stop!(Trigger::OutOfSync),
                         // Cannot be decrypted, tampered with, malformed, or
@@ -240,7 +246,13 @@ pub(crate) fn read_batch<R: Roster>(
                 match current.process(&provider, &message.mls_message, reader.roster) {
                     Ok(Incoming::OwnCommit) => read.merged_pending = true,
                     Ok(_) => stop!(Trigger::OutOfSync),
-                    Err(error) => stop!(refused_handshake(error, message, group.as_ref())?),
+                    Err(error) => stop!(refused_handshake(
+                        transaction,
+                        reader.now_ms,
+                        error,
+                        message,
+                        group.as_ref()
+                    )?),
                 }
             }
             proto::MessageKind::Commit => {
@@ -251,7 +263,13 @@ pub(crate) fn read_batch<R: Roster>(
                     // Another device's commit took the pending commit's
                     // epoch: OpenMLS's pending state goes with it.
                     if let Err(error) = current.discard_pending_commit(&provider) {
-                        stop!(refused_handshake(error, message, group.as_ref())?);
+                        stop!(refused_handshake(
+                            transaction,
+                            reader.now_ms,
+                            error,
+                            message,
+                            group.as_ref()
+                        )?);
                     }
                     read.superseded_pending = true;
                 }
@@ -266,7 +284,13 @@ pub(crate) fn read_batch<R: Roster>(
                     // A commit the instance accepted that this device cannot
                     // process: what precedes it is kept, and it resyncs (or
                     // raises the alarm).
-                    Err(error) => stop!(refused_handshake(error, message, group.as_ref())?),
+                    Err(error) => stop!(refused_handshake(
+                        transaction,
+                        reader.now_ms,
+                        error,
+                        message,
+                        group.as_ref()
+                    )?),
                 }
             }
             proto::MessageKind::Proposal => {
@@ -282,7 +306,13 @@ pub(crate) fn read_batch<R: Roster>(
                         }
                     }
                     Ok(_) => {}
-                    Err(error) => stop!(refused_handshake(error, message, group.as_ref())?),
+                    Err(error) => stop!(refused_handshake(
+                        transaction,
+                        reader.now_ms,
+                        error,
+                        message,
+                        group.as_ref()
+                    )?),
                 }
             }
             proto::MessageKind::Unspecified => stop!(Trigger::OutOfSync),
@@ -294,6 +324,11 @@ pub(crate) fn read_batch<R: Roster>(
         && read.stop.is_none()
     {
         read.stop = Some(Trigger::RemovalReached);
+    }
+    // The devices its commits added, pinned in the batch's transaction
+    // (task 11, invariant 10).
+    if let Some(group) = group.as_ref() {
+        super::pin_group_devices(transaction, group, reader.now_ms)?;
     }
     if !sync::advance_cursor(
         transaction,
@@ -310,15 +345,17 @@ pub(crate) fn read_batch<R: Roster>(
 }
 
 /// The alarm raised by `message`: about the user of the leaf it names,
-/// else about its sender's user as the group holds it.
+/// else about its sender's user as the group holds it; another key of a
+/// device recorded in the batch's transaction (task 11).
 fn alarm(
-    cause: crate::local::sync::AlarmCause,
-    user: Option<Uuid>,
+    transaction: &rusqlite::Transaction<'_>,
+    now_ms: u64,
+    mut found: Found,
     message: &proto::StoredMessage,
     group: Option<&Group>,
-) -> Trigger {
+) -> Result<Trigger, Failure> {
     let device = sender(message);
-    let user = user.or_else(|| {
+    found.user = found.user.or_else(|| {
         let device = device?;
         group?
             .devices()
@@ -326,24 +363,22 @@ fn alarm(
             .find(|leaf| leaf.device_id == *device.as_bytes())
             .map(|leaf| Uuid::from_bytes(leaf.user_id))
     });
-    Trigger::Alarm {
-        cause,
-        device,
-        user,
-    }
+    Ok(found.trigger(transaction, now_ms, device)?)
 }
 
 /// What a handshake message (a commit, a proposal) refused by OpenMLS
 /// stops the batch with: an alarm, or `OutOfSync` for any other refusal; a
 /// local failure is the step's.
 fn refused_handshake(
+    transaction: &rusqlite::Transaction<'_>,
+    now_ms: u64,
     error: tavern_crypto::mls::MlsError,
     message: &proto::StoredMessage,
     group: Option<&Group>,
 ) -> Result<Trigger, Failure> {
     match classify(error) {
         MlsOutcome::Local(failure) => Err(failure),
-        MlsOutcome::Alarm(cause, user) => Ok(alarm(cause, user, message, group)),
+        MlsOutcome::Alarm(found) => alarm(transaction, now_ms, found, message, group),
         MlsOutcome::OutOfSync | MlsOutcome::Expired | MlsOutcome::Refused => Ok(Trigger::OutOfSync),
     }
 }

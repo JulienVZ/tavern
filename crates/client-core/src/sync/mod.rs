@@ -14,7 +14,7 @@ pub(crate) mod state;
 
 pub(crate) mod read;
 
-pub(crate) use self::live::{Checked, Live};
+pub(crate) use self::live::{Checked, Live, trusted_identity_keys};
 pub use self::live::{
     ConversationState, ConversationView, GenerationCause, MessageContent, MessageView,
     OutgoingStatus, OutgoingView, SyncEngine,
@@ -30,6 +30,7 @@ use std::time::Duration;
 
 use tavern_crypto::identity::{DeviceKey, ID_LEN, IdentityPublicKey, PUBLIC_KEY_LEN};
 use tavern_crypto::mls::credential::for_device;
+use tavern_crypto::mls::credential::{LeafError, VerifiedLeaf};
 use tavern_crypto::mls::group_id::GroupIdentity;
 use tavern_crypto::mls::{
     Alarm, ClaimedKeyPackage, Commit, DeviceSigner, ExpectedGroup, Group, MlsError, Provider,
@@ -85,8 +86,8 @@ impl From<Failure> for ClientError {
 pub(crate) enum MlsOutcome {
     /// This device's own trouble (OpenMLS's storage, a bug): tried again.
     Local(Failure),
-    /// The alarm of section 11, and the user it is about when known.
-    Alarm(AlarmCause, Option<Uuid>),
+    /// The alarm of section 11: its cause, who it is about.
+    Alarm(Found),
     /// This device's state is not the group's.
     OutOfSync,
     /// A leaf of the group outlived its KeyPackage.
@@ -102,21 +103,7 @@ pub(crate) enum MlsOutcome {
 pub(crate) fn classify(error: MlsError) -> MlsOutcome {
     match error {
         MlsError::Library(_) | MlsError::GroupExists => MlsOutcome::Local(Failure::Mls(error)),
-        MlsError::Alarm(alarm) => {
-            let user = match &alarm {
-                Alarm::Leaf(leaf) => leaf.user().map(Uuid::from_bytes),
-                Alarm::Policy(_) | Alarm::UnknownProposal | Alarm::InvalidCommit(_) => None,
-            };
-            MlsOutcome::Alarm(
-                match alarm {
-                    Alarm::Leaf(_) => AlarmCause::Leaf,
-                    Alarm::Policy(_) => AlarmCause::Policy,
-                    Alarm::UnknownProposal => AlarmCause::UnknownProposal,
-                    Alarm::InvalidCommit(_) => AlarmCause::InvalidCommit,
-                },
-                user,
-            )
-        }
+        MlsError::Alarm(alarm) => MlsOutcome::Alarm(Found::of(&alarm)),
         MlsError::OutOfSync(_) => MlsOutcome::OutOfSync,
         MlsError::Expired => MlsOutcome::Expired,
         MlsError::Leaf(_)
@@ -132,6 +119,75 @@ pub(crate) fn classify(error: MlsError) -> MlsOutcome {
         | MlsError::Parameters
         | MlsError::UnexpectedGroup
         | MlsError::ProposalsPending => MlsOutcome::Refused,
+    }
+}
+
+/// An alarm found by an MLS operation: its cause, the user it is about
+/// when known, and the device whose pinned key changed with the key it
+/// shows up with (task 11).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Found {
+    pub(crate) cause: AlarmCause,
+    pub(crate) user: Option<Uuid>,
+    pub(crate) changed: Option<(Uuid, [u8; 32])>,
+}
+
+impl Found {
+    /// Classifies an alarm (task 11; review of plan v2, Im1 and Cr1): a
+    /// leaf certified under a key recorded for its user is
+    /// `IdentityChanged` (the client's roster never offers its own user's
+    /// recorded keys, so that a leaf of its own is `Leaf`); a device with
+    /// another key than the pinned one, `DeviceChanged`; any other leaf,
+    /// `Leaf`.
+    pub(crate) fn of(alarm: &Alarm) -> Self {
+        let (cause, user, changed) = match alarm {
+            Alarm::Leaf(leaf) => {
+                let user = leaf.user().map(Uuid::from_bytes);
+                match *leaf {
+                    LeafError::ChangedIdentity(_) => (AlarmCause::IdentityChanged, user, None),
+                    LeafError::PinnedKeyChanged { device, key, .. } => (
+                        AlarmCause::DeviceChanged,
+                        user,
+                        Some((Uuid::from_bytes(device), key)),
+                    ),
+                    _ => (AlarmCause::Leaf, user, None),
+                }
+            }
+            Alarm::Policy(_) => (AlarmCause::Policy, None, None),
+            Alarm::UnknownProposal => (AlarmCause::UnknownProposal, None, None),
+            Alarm::InvalidCommit(_) => (AlarmCause::InvalidCommit, None, None),
+        };
+        Self {
+            cause,
+            user,
+            changed,
+        }
+    }
+
+    /// Its trigger, in the transaction of the transition: another key of a
+    /// device is recorded (once), and the alarm raised every time (review
+    /// of plan v2, Im2). `sender`: the sender of the message that raised
+    /// it, when known.
+    pub(crate) fn trigger(
+        self,
+        connection: &rusqlite::Connection,
+        now_ms: u64,
+        sender: Option<Uuid>,
+    ) -> Result<Trigger, LocalStoreError> {
+        let device = match self.changed {
+            Some((device, key)) => {
+                if let Some(user) = self.user {
+                    kept::record_device_change(connection, user, device, &key, now_ms)?;
+                }
+                Some(device)
+            }
+            None => sender,
+        };
+        Ok(Trigger::Alarm {
+            cause: self.cause,
+            device,
+            user: self.user,
+        })
     }
 }
 
@@ -202,11 +258,11 @@ pub(crate) trait Instance: Send + Sync + 'static {
     /// signal [`GatewayEvent::WelcomesMissed`] that may wait for room.
     fn welcomes_dropped(&self) -> bool;
     /// Claims a KeyPackage of each active device of `user` (this device
-    /// excepted), each checked against the identity keys of `roster`.
+    /// excepted), each checked against the keys and pins of `roster`.
     fn claim_key_packages(
         &self,
         user: Uuid,
-        roster: Keys,
+        roster: Trust,
     ) -> impl Future<Output = Result<Vec<ClaimedKeyPackage>, ClientError>> + Send;
     /// A Welcome used this device's last-resort KeyPackage, now deleted: the
     /// upkeep of KeyPackages uploads a new one (ADR 0019, section 3).
@@ -237,8 +293,15 @@ pub(crate) struct TrustedKeys {
     /// The keys this device trusts, of the users it has one for.
     pub(crate) keys: Keys,
     /// The users whose key the instance serves differently from the one
-    /// pinned: never replaced, an alarm.
+    /// pinned, recorded as a change just now: never replaced, an alarm in
+    /// each of their conversations (task 11, Im2).
     pub(crate) changed: Vec<Uuid>,
+    /// The users waiting on a change of key (review of plan v2, Cr1): an
+    /// alarm in each conversation whose keys are read (m6).
+    pub(crate) pending: Vec<Uuid>,
+    /// The users whose served key is the pinned one again: a change of
+    /// circumstances (Im6).
+    pub(crate) restored: Vec<Uuid>,
 }
 
 /// The identity keys a conversation's devices are checked against.
@@ -249,6 +312,139 @@ impl Roster for Keys {
     fn identity_key(&self, user_id: &[u8; ID_LEN]) -> Option<IdentityPublicKey> {
         self.0.get(user_id).copied()
     }
+}
+
+/// What a conversation's devices are checked against (ADR 0019, task 11):
+/// the pinned identity keys, the other identity keys recorded for each
+/// user (a leaf under one is `IdentityChanged`), and the key pinned for
+/// each device seen with the other keys seen for it. Read in the
+/// transaction of the MLS operation it checks.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Trust {
+    keys: Keys,
+    recorded: HashMap<[u8; ID_LEN], Vec<IdentityPublicKey>>,
+    devices: HashMap<([u8; ID_LEN], [u8; ID_LEN]), Vec<u8>>,
+    device_changes: HashSet<([u8; ID_LEN], [u8; ID_LEN], Vec<u8>)>,
+}
+
+impl Trust {
+    /// The trust of the users of `keys`; `me`, this device's user, without
+    /// recorded identity keys (review of plan v2, Cr1).
+    pub(crate) fn read(
+        connection: &rusqlite::Connection,
+        keys: &Keys,
+        me: Uuid,
+    ) -> Result<Self, LocalStoreError> {
+        let users: Vec<Uuid> = keys.0.keys().map(|user| Uuid::from_bytes(*user)).collect();
+        let pins = kept::pins(connection, &users, me)?;
+        let mut trust = Self {
+            keys: keys.clone(),
+            ..Self::default()
+        };
+        for (user, key) in pins.recorded {
+            if let Ok(key) = IdentityPublicKey::from_bytes(&key) {
+                trust
+                    .recorded
+                    .entry(*user.as_bytes())
+                    .or_default()
+                    .push(key);
+            }
+        }
+        for (user, device, key) in pins.devices {
+            trust
+                .devices
+                .insert((*user.as_bytes(), *device.as_bytes()), key);
+        }
+        for (user, device, key) in pins.device_changes {
+            trust
+                .device_changes
+                .insert((*user.as_bytes(), *device.as_bytes(), key));
+        }
+        Ok(trust)
+    }
+}
+
+impl Roster for Trust {
+    fn identity_key(&self, user_id: &[u8; ID_LEN]) -> Option<IdentityPublicKey> {
+        self.keys.identity_key(user_id)
+    }
+
+    fn recorded_identity_keys(&self, user_id: &[u8; ID_LEN]) -> Vec<IdentityPublicKey> {
+        self.recorded.get(user_id).cloned().unwrap_or_default()
+    }
+
+    fn device_change_recorded(&self, device: &VerifiedLeaf, signature_key: &[u8]) -> bool {
+        self.device_changes
+            .contains(&(device.user_id, device.device_id, signature_key.to_vec()))
+    }
+
+    /// A device seen before keeps its key, in every group (ADR 0019,
+    /// section 2; task 11, P).
+    fn check_device(
+        &self,
+        device: &VerifiedLeaf,
+        signature_key: &[u8],
+        _certificate: &[u8],
+    ) -> Result<(), LeafError> {
+        match self.devices.get(&(device.user_id, device.device_id)) {
+            Some(pinned) if pinned != signature_key => Err(LeafError::PinnedKeyChanged {
+                user: device.user_id,
+                device: device.device_id,
+                key: signature_key.try_into().map_err(|_| LeafError::Malformed)?,
+            }),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// The alarm about `user`'s identity key served differently (task 11, I).
+fn identity_changed(user: Uuid) -> Trigger {
+    Trigger::Alarm {
+        cause: AlarmCause::IdentityChanged,
+        device: None,
+        user: Some(user),
+    }
+}
+
+/// Pins the key of each device a claim served (task 11, D4).
+fn pin_claimed(
+    connection: &rusqlite::Connection,
+    claimed: &[ClaimedKeyPackage],
+    now_ms: u64,
+) -> Result<(), LocalStoreError> {
+    let seen: Vec<(Uuid, Uuid, Vec<u8>)> = claimed
+        .iter()
+        .filter_map(|package| {
+            let leaf = package.device()?;
+            Some((
+                Uuid::from_bytes(leaf.user_id),
+                Uuid::from_bytes(leaf.device_id),
+                package.signature_key(),
+            ))
+        })
+        .collect();
+    kept::pin_devices(connection, &seen, now_ms)
+}
+
+/// Pins the key of every device of `group` on first sight, in the
+/// transaction of the operation that shows it (task 11, invariant 10).
+fn pin_group_devices(
+    connection: &rusqlite::Connection,
+    group: &Group,
+    now_ms: u64,
+) -> Result<(), LocalStoreError> {
+    let seen: Vec<(Uuid, Uuid, Vec<u8>)> = group
+        .device_keys()
+        .into_iter()
+        .map(|(leaf, key)| {
+            (
+                Uuid::from_bytes(leaf.user_id),
+                Uuid::from_bytes(leaf.device_id),
+                key,
+            )
+        })
+        .collect();
+    kept::pin_devices(connection, &seen, now_ms)
 }
 
 /// Where the engine stops in tests (`test-faults`): just after a durable
@@ -465,6 +661,10 @@ enum Keyring {
     /// failure of `row_2_a_welcome_kept_and_not_acknowledged`). Never an
     /// empty roster, against which every leaf would be foreign: an alarm.
     MembersUnknown,
+    /// A member waits on a change of identity key (task 11): its alarm is
+    /// raised, and nothing goes on with these keys (no claim, no reading,
+    /// no join), whatever comes before the alarm.
+    Alarmed,
 }
 
 /// What is tried again later and later while the gateway stays connected,
@@ -536,6 +736,8 @@ struct Shared<I: Instance> {
     missing_dms_refused: Mutex<HashSet<Uuid>>,
     /// The identity keys read so far, by user.
     keys: Mutex<Keys>,
+    /// The users read so far waiting on a change of key (task 11, Cr1).
+    pending: Mutex<HashSet<Uuid>>,
     /// The number of the last barrier sent.
     barriers: AtomicU64,
     /// Barriers answered, to the reader of events.
@@ -613,6 +815,7 @@ impl<I: Instance> Engine<I> {
             missing_dms_refused: Mutex::new(HashSet::new()),
             reserved_early: Mutex::new(HashSet::new()),
             keys: Mutex::new(Keys::default()),
+            pending: Mutex::new(HashSet::new()),
             barriers: AtomicU64::new(0),
             tokens,
             welcomes_replay_asked: std::sync::atomic::AtomicBool::new(false),
@@ -1233,7 +1436,7 @@ impl<I: Instance> Shared<I> {
     ) -> Option<Keys> {
         match self.roster(id, members).await {
             Keyring::Keys(keys) => Some(keys),
-            Keyring::Unavailable | Keyring::MembersUnknown => None,
+            Keyring::Unavailable | Keyring::MembersUnknown | Keyring::Alarmed => None,
             Keyring::Unreadable => {
                 self.retry(id, kind, again);
                 None
@@ -1257,23 +1460,31 @@ impl<I: Instance> Shared<I> {
                 .collect()
         };
         if !missing.is_empty() {
-            match self.instance.identity_keys(missing).await {
+            match self.instance.identity_keys(missing.clone()).await {
                 Ok(found) => {
                     lock(&self.keys).0.extend(found.keys.0);
-                    // A key changed (review of 10b, important 1): an alarm
-                    // in every conversation of that user, the pinned key
-                    // kept.
+                    {
+                        let mut pending = lock(&self.pending);
+                        for user in &missing {
+                            pending.remove(user);
+                        }
+                        pending.extend(found.pending.iter().copied());
+                    }
+                    // A key changed (review of 10b, important 1; task 11,
+                    // Im2): at its insertion, an alarm in every
+                    // conversation of that user, the pinned key kept.
                     for user in found.changed {
                         tracing::warn!("an identity key changed: alarm");
                         for conversation in self.conversations_of(user) {
-                            self.send(
-                                conversation,
-                                Input::Trigger(Trigger::Alarm {
-                                    cause: AlarmCause::Leaf,
-                                    device: None,
-                                    user: Some(user),
-                                }),
-                            );
+                            self.send(conversation, Input::Trigger(identity_changed(user)));
+                        }
+                    }
+                    // Its served key the pinned one again: a change of
+                    // circumstances for a recreation given up (Im6).
+                    for user in found.restored {
+                        for conversation in self.conversations_of(user) {
+                            self.send(conversation, Input::Trigger(Trigger::CircumstancesChanged));
+                            self.send(conversation, Input::Trigger(Trigger::RecreationDue));
                         }
                     }
                 }
@@ -1282,6 +1493,23 @@ impl<I: Instance> Shared<I> {
                     return Keyring::Unreadable;
                 }
             }
+        }
+        // A member waiting on a change of key (task 11, m6): the alarm in
+        // this conversation too, listed after the change was recorded.
+        let waiting: Vec<Uuid> = {
+            let pending = lock(&self.pending);
+            members
+                .0
+                .iter()
+                .map(|user| Uuid::from_bytes(*user))
+                .filter(|user| pending.contains(user))
+                .collect()
+        };
+        if !waiting.is_empty() {
+            for user in waiting {
+                self.send(id, Input::Trigger(identity_changed(user)));
+            }
+            return Keyring::Alarmed;
         }
         let keys = {
             let keys = lock(&self.keys);
@@ -1613,8 +1841,18 @@ async fn handle_events<I: Instance>(
                 // instance serves, once per connection; this account's
                 // devices are read again.
                 lock(&shared.keys).0.clear();
+                lock(&shared.pending).clear();
                 *lock(&shared.own_devices) = None;
                 shared.welcomes_replay_asked.store(false, Ordering::Release);
+                // This account's own key compared with what `me` serves, at
+                // each connection (task 11, S): the alarm of the account.
+                let own = Arc::clone(shared);
+                spawn(shared, async move {
+                    if let Err(error) = own.instance.identity_keys(vec![own.instance.user()]).await
+                    {
+                        tracing::warn!(%error, "cannot compare this account's identity key");
+                    }
+                });
                 let pass = Arc::clone(shared);
                 spawn(shared, async move { full_pass(pass).await });
                 shared.tell(SyncEvent::Gateway(event));
@@ -1658,6 +1896,7 @@ async fn handle_events<I: Instance>(
                 // plan of 10c, minor 6), the list read for a read-only flag
                 // lifted.
                 lock(&shared.keys).0.remove(user_id.as_bytes());
+                lock(&shared.pending).remove(&user_id);
                 *lock(&shared.own_devices) = None;
                 // A missing DM refused with them is created again.
                 lock(&shared.missing_dms_refused).remove(&user_id);
@@ -2301,23 +2540,27 @@ async fn read_messages<I: Instance>(
     let roster = match shared.roster(id, &members).await {
         Keyring::Keys(keys) => keys,
         // Both wait for the next pass, which reads the list first.
-        Keyring::Unavailable | Keyring::MembersUnknown => return Ok(Batch::KeyUnavailable),
+        Keyring::Unavailable | Keyring::MembersUnknown | Keyring::Alarmed => {
+            return Ok(Batch::KeyUnavailable);
+        }
         Keyring::Unreadable => return Ok(Batch::KeysUnreadable),
     };
     let before = current.cursor;
     let (current, messages) = (current.clone(), messages.to_vec());
     let (device, now_ms, minor) = (shared.device, (shared.now)(), shared.known());
+    let me = shared.instance.user();
     let (read, sent, transitioned) = shared
         .store
         .transaction(move |transaction| {
             let pending = kept::pending_commit(transaction, id)?;
+            let trust = Trust::read(transaction, &roster, me)?;
             let reader = read::Reader {
                 device,
                 expected: ExpectedGroup {
                     identity: identity(&current),
                     participants: &members.0,
                 },
-                roster: &roster,
+                roster: &trust,
                 now_ms,
                 neutral,
             };
@@ -2748,6 +2991,10 @@ async fn create<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid) -> Result<(), Fa
                 return Ok(false);
             }
             let current = current.unwrap_or_else(|| Conversation::new(id, State::Creating, now_ms));
+            // Checked against the pins as they are now; the devices claimed
+            // pinned with the creation (task 11, D4).
+            let trust = Trust::read(transaction, &roster, again.instance.user())?;
+            pin_claimed(transaction, &claimed, now_ms)?;
             let made = signed(
                 &again.signing,
                 transaction,
@@ -2759,7 +3006,7 @@ async fn create<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid) -> Result<(), Fa
                         &expected(&current, &members),
                         &sender,
                         &claimed,
-                        &roster,
+                        &trust,
                     )
                 },
             );
@@ -2811,6 +3058,13 @@ async fn claim_all<I: Instance>(
     roster: &Keys,
     again: &(dyn Fn() -> Input + Sync),
 ) -> Result<Claimed, Failure> {
+    // The pins, read now (task 11): the claim's packages are checked
+    // against them, and pinned with the creation that uses them.
+    let (keys, me) = (roster.clone(), shared.instance.user());
+    let trust = shared
+        .store
+        .transaction(move |transaction| Trust::read(transaction, &keys, me))
+        .await?;
     let mut kept = lock(&shared.claimed).remove(&id).unwrap_or_default();
     kept.retain(|user, _| users.contains(user));
     for user in users {
@@ -2819,7 +3073,7 @@ async fn claim_all<I: Instance>(
         }
         match shared
             .instance
-            .claim_key_packages(Uuid::from_bytes(*user), roster.clone())
+            .claim_key_packages(Uuid::from_bytes(*user), trust.clone())
             .await
         {
             Ok(packages) => {
@@ -2857,6 +3111,24 @@ async fn claim_all<I: Instance>(
                     },
                 )
                 .await?;
+                return Ok(Claimed::Handled);
+            }
+            // A device seen before with another key (task 11, P): recorded
+            // once, and the alarm raised.
+            Err(ClientError::DeviceKeyChanged { user, device, key }) => {
+                let now_ms = (shared.now)();
+                let trigger = shared
+                    .store
+                    .transaction(move |transaction| {
+                        Found {
+                            cause: AlarmCause::DeviceChanged,
+                            user: Some(user),
+                            changed: Some((device, key)),
+                        }
+                        .trigger(transaction, now_ms, None)
+                    })
+                    .await?;
+                apply(shared, id, trigger).await?;
                 return Ok(Claimed::Handled);
             }
             // Not reached, failed on its side, or any other refusal: tried
@@ -3125,6 +3397,10 @@ async fn recreate<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid) -> Result<(), 
             }
             let mut target = current.clone();
             target.generation = recreation.target;
+            // Checked against the pins as they are now; the devices claimed
+            // pinned with the creation (task 11, D4).
+            let trust = Trust::read(transaction, &roster, again.instance.user())?;
+            pin_claimed(transaction, &claimed, now_ms)?;
             let made = signed(
                 &again.signing,
                 transaction,
@@ -3141,7 +3417,7 @@ async fn recreate<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid) -> Result<(), 
                         &expected(&target, &members),
                         &sender,
                         &claimed,
-                        &roster,
+                        &trust,
                     )
                 },
             );
@@ -3246,6 +3522,7 @@ async fn build<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid) -> Result<bool, F
             {
                 return Ok((false, None));
             }
+            let roster = Trust::read(transaction, &roster, again.instance.user())?;
             let made = signed(&again.signing, transaction, |provider, signer, _| {
                 let Some(mut group) = Group::load(provider, identity(&current))? else {
                     return Ok(Built::Trigger(Trigger::NoState));
@@ -3285,11 +3562,7 @@ async fn build<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid) -> Result<bool, F
                 Ok(Built::Trigger(trigger)) => trigger,
                 Err(error) => match classify(error) {
                     MlsOutcome::Local(failure) => return Err(failure),
-                    MlsOutcome::Alarm(cause, user) => Trigger::Alarm {
-                        cause,
-                        device: None,
-                        user,
-                    },
+                    MlsOutcome::Alarm(found) => found.trigger(transaction, now_ms, None)?,
                     _ => Trigger::OutOfSync,
                 },
             };
@@ -3580,11 +3853,7 @@ async fn send_outbox<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid) -> Result<(
                     Ok(None) => Trigger::NoState,
                     Err(error) => match classify(error) {
                         MlsOutcome::Local(failure) => return Err(failure),
-                        MlsOutcome::Alarm(cause, user) => Trigger::Alarm {
-                            cause,
-                            device: None,
-                            user,
-                        },
+                        MlsOutcome::Alarm(found) => found.trigger(transaction, now_ms, None)?,
                         _ => Trigger::OutOfSync,
                     },
                 };
@@ -3886,6 +4155,7 @@ async fn join_by_welcome<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid) -> Resu
             }
         }
         let (members, roster) = (members.clone(), roster.clone());
+        let me = shared.instance.user();
         let listed_group = lock(&shared.listed)
             .get(&id)
             .is_some_and(|listed| listed.group.is_some());
@@ -3953,11 +4223,15 @@ async fn join_by_welcome<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid) -> Resu
                     identity,
                     participants: &members.0,
                 };
-                let joined = Group::join(&provider, &payload, &expected, &roster, &sender)
+                // Every leaf checked against the pins as they are now, and
+                // the devices pinned with the join (task 11).
+                let trust = Trust::read(transaction, &roster, me)?;
+                let joined = Group::join(&provider, &payload, &expected, &trust, &sender)
                     .map_err(JoinFailure::Refused)?;
                 if joined.group.identity().map_err(JoinFailure::Refused)? != identity {
                     return Err(JoinFailure::Refused(MlsError::UnexpectedGroup));
                 }
+                pin_group_devices(transaction, &joined.group, now_ms)?;
                 kept::settle_welcome(transaction, welcome_id)?;
                 let transitioned = transition(
                     transaction,
@@ -3998,20 +4272,20 @@ async fn join_by_welcome<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid) -> Resu
             Err(JoinFailure::Local(failure)) => return Err(failure),
             // Refused: dropped, and the state says what follows.
             Err(JoinFailure::Refused(error)) => {
-                let trigger = match classify(error) {
+                let found = match classify(error) {
                     MlsOutcome::Local(failure) => return Err(failure),
-                    MlsOutcome::Alarm(cause, user) => Trigger::Alarm {
-                        cause,
-                        device: None,
-                        user,
-                    },
-                    _ => Trigger::WelcomeFailed,
+                    MlsOutcome::Alarm(found) => Some(found),
+                    _ => None,
                 };
                 let (now_ms, minor) = ((shared.now)(), shared.known());
                 let (before, step) = shared
                     .store
                     .transaction(move |transaction| {
                         kept::settle_welcome(transaction, welcome_id)?;
+                        let trigger = match found {
+                            Some(found) => found.trigger(transaction, now_ms, None)?,
+                            None => Trigger::WelcomeFailed,
+                        };
                         transition(transaction, id, trigger, minor, now_ms)
                     })
                     .await?;
@@ -4120,6 +4394,8 @@ async fn external_commit<I: Instance>(
             if current.state != wanted || kept::pending_commit(transaction, id)?.is_some() {
                 return Ok((false, None));
             }
+            // Every leaf checked against the pins as they are now (task 11).
+            let trust = Trust::read(transaction, &roster, again.instance.user())?;
             let made = signed(
                 &again.signing,
                 transaction,
@@ -4135,13 +4411,15 @@ async fn external_commit<I: Instance>(
                         credential,
                         &group_info.mls_group_info,
                         &expected(&current, &members),
-                        &roster,
+                        &trust,
                         &sender,
                     )
                 },
             );
             let trigger = match made {
-                Ok((_, commit, _)) => {
+                Ok((group, commit, _)) => {
+                    // The devices of the group it joins, pinned (task 11).
+                    pin_group_devices(transaction, &group, now_ms)?;
                     #[cfg(feature = "test-faults")]
                     let commit = corrupted(&again.faults, commit);
                     // Its epoch, kept with it, counts the tries.
@@ -4158,11 +4436,7 @@ async fn external_commit<I: Instance>(
                 }
                 Err(error) => match classify(error) {
                     MlsOutcome::Local(failure) => return Err(failure),
-                    MlsOutcome::Alarm(cause, user) => Trigger::Alarm {
-                        cause,
-                        device: None,
-                        user,
-                    },
+                    MlsOutcome::Alarm(found) => found.trigger(transaction, now_ms, None)?,
                     // A group it cannot join (a leaf outlived its
                     // KeyPackage, or a GroupInfo refused): unjoinable.
                     _ => Trigger::JoinExpired,
@@ -4346,6 +4620,9 @@ mod send_tests;
 #[cfg(test)]
 #[path = "join_tests.rs"]
 mod join_tests;
+#[cfg(test)]
+#[path = "trust_tests.rs"]
+mod trust_tests;
 
 #[cfg(test)]
 #[path = "recreate_tests.rs"]
