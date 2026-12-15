@@ -1,9 +1,10 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
 <script lang="ts">
   import { api, toCommandError, type CommandError } from "../lib/api";
+  import ConfirmDialog from "../lib/ConfirmDialog.svelte";
   import { errorMessage, t, type MessageKey } from "../lib/i18n";
   import PasswordMeter from "../lib/PasswordMeter.svelte";
-  import { applyLogin, session } from "../lib/session.svelte";
+  import { applyLogin, erased, session } from "../lib/session.svelte";
 
   const TABS = ["login", "register", "recover"] as const;
   type Tab = (typeof TABS)[number];
@@ -89,10 +90,41 @@
     working = true;
     error = null;
     notice = null;
+    session.ownKeyPinWrong = null;
+    session.signingIn = handle.trim().toLowerCase();
     try {
       const result = await api.login(handle, password);
       password = "";
       applyLogin(result);
+    } catch (thrown: unknown) {
+      const failure = toCommandError(thrown);
+      if (failure.code === "own_key_pin_wrong") {
+        // Said below, with the one way out.
+        password = "";
+        session.ownKeyPinWrong = session.signingIn;
+      } else {
+        error = failure;
+      }
+    } finally {
+      working = false;
+    }
+  }
+
+  /** Erasing this device awaits confirmation (`own_key_pin_wrong`). */
+  let erasing = $state(false);
+
+  async function erase(): Promise<void> {
+    erasing = false;
+    const stranded = session.ownKeyPinWrong;
+    if (stranded === null || working) {
+      return;
+    }
+    working = true;
+    error = null;
+    try {
+      const remaining = await api.eraseDevice();
+      session.ownKeyPinWrong = null;
+      erased(stranded, remaining);
     } catch (thrown: unknown) {
       error = toCommandError(thrown);
     } finally {
@@ -170,6 +202,14 @@
     {/if}
     {#if notice !== null}
       <p class="alert" role="status">{t(notice)}</p>
+    {/if}
+    {#if session.ownKeyPinWrong !== null}
+      <div class="alert error stack" role="alert">
+        <p>{t("error.own_key_pin_wrong")}</p>
+        <button class="danger" type="button" disabled={working} onclick={() => (erasing = true)}>
+          {t("devices.erase.submit")}
+        </button>
+      </div>
     {/if}
 
     <div class="row" role="tablist" aria-label={t("app.name")}>
@@ -398,3 +438,13 @@
     </div>
   </section>
 </main>
+
+{#if erasing}
+  <ConfirmDialog
+    title={t("devices.erase")}
+    message={t("devices.erase.confirm")}
+    confirmLabel={t("devices.erase.submit")}
+    onconfirm={erase}
+    oncancel={() => (erasing = false)}
+  />
+{/if}

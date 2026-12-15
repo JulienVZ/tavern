@@ -74,6 +74,8 @@ TAVERN_TEST_DATABASE_URL=$(./deploy/scripts/test-db.sh) \
 ./deploy/scripts/test-db.sh --reset    # start again from an empty test database
 ```
 
+`--reset` drops `tavern_test` and the test databases left behind (`tavern_*_test`), never the instance's own: each name is checked before it is dropped. Run it before each whole local run of the end-to-end tests, and **never while tests run**: the databases are dropped `WITH (FORCE)`, which closes the connections of a run under way and stops it.
+
 Create the first administrator invitation, then run the desktop client and enter `http://localhost:8080` as the instance address:
 
 ```bash

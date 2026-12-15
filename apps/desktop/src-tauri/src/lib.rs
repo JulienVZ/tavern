@@ -55,6 +55,12 @@ struct Session {
     /// Counts the engines started: an engine's end of session stops that
     /// engine only, never one started after it.
     syncs_started: u64,
+    /// A client signed in whose engine cannot start: this device pinned
+    /// another identity key for its own account (`own_key_pin_wrong`).
+    /// Kept for one thing only, erasing this device, the one way out
+    /// (final review of task 11, important); its session is already
+    /// forgotten on this computer, so the next start asks for the password.
+    stranded: Option<Client>,
 }
 
 impl Session {
@@ -299,7 +305,19 @@ async fn account_view(client: &Client) -> Result<AccountView> {
 /// tells to the webview. On `SessionEnded` the engine stops at once.
 async fn attach(app: &AppHandle, session: &mut Session, client: Client) -> Result<()> {
     session.stop_sync().await;
-    let (sync, mut events) = client.start_sync().await?;
+    session.stranded = None;
+    let (sync, mut events) = match client.start_sync().await {
+        Ok(started) => started,
+        Err(ClientError::OwnKeyPinWrong) => {
+            // Nothing else works on this device: only its erasure, without
+            // an engine. A resumed session could not tell this from forged
+            // keys: forgotten, the next start unlocks the root secret again.
+            client.forget_session()?;
+            session.stranded = Some(client);
+            return Err(ClientError::OwnKeyPinWrong.into());
+        }
+        Err(error) => return Err(error.into()),
+    };
     session.syncs_started += 1;
     let started = session.syncs_started;
     let app = app.clone();
@@ -545,6 +563,15 @@ async fn logout(shell: State<'_, Shell>) -> Result<()> {
 #[tauri::command]
 async fn erase_device(app: AppHandle, shell: State<'_, Shell>) -> Result<Vec<String>> {
     let mut session = shell.session.lock().await;
+    // Without an engine: this device pinned a wrong key for its own account.
+    if let Some(client) = session.stranded.clone() {
+        client.erase_device().await?;
+        session.stranded = None;
+        return match session.instance.as_ref() {
+            Some(instance) => known_handles(instance),
+            None => Ok(Vec::new()),
+        };
+    }
     let client = session
         .client
         .clone()

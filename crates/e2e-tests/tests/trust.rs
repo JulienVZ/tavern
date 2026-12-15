@@ -418,7 +418,7 @@ async fn a_plain_alarm_lifted_joins_the_group_again() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs PostgreSQL"]
 async fn the_account_s_own_key_served_differently() {
-    let server = Server::spawn().await;
+    let mut server = Server::spawn().await;
     let (_alice, bob, alice_sync, bob_sync, conversation) = joined_dm(&server).await;
     let carol = person(&server, "ca").await;
     befriend(&bob, &carol).await;
@@ -468,18 +468,52 @@ async fn the_account_s_own_key_served_differently() {
     })
     .await;
 
-    // K served again: compared at the next connection, lifting permitted.
+    // K served again: read again at the lifting itself (final review of
+    // task 11), without a new connection.
     serve(&server, bob.user_id(), &own).await;
-    bob_sync.stop().await;
-    let bob_sync = start_connected(&bob).await;
-    until("lifting permitted", LIMIT, || async {
-        bob_sync.sync.lift_account_alarm().await.is_ok()
-    })
-    .await;
+    bob_sync.sync.lift_account_alarm().await.unwrap();
     assert_eq!(account_alarms_open(&bob_sync).await, 0);
     assert_eq!(pinned(&bob, bob.user_id()).await, own);
-    bob_sync.stop().await;
+    assert_eq!(own_served_key(&bob).await, own, "the key read recorded");
+
+    // Another key read at a lifting is recorded, and raises the alarm
+    // again: the lifting is refused.
+    serve(&server, bob.user_id(), &another_key()).await;
+    assert!(matches!(
+        bob_sync.sync.lift_account_alarm().await,
+        Err(ClientError::TrustRefused(
+            TrustRefusal::KeyServedDifferently
+        ))
+    ));
+    assert_eq!(account_alarms_open(&bob_sync).await, 1, "raised again");
+    assert_ne!(own_served_key(&bob).await, own);
+
+    // Offline: refused as such, never as a key served differently; the
+    // alarm stays.
+    serve(&server, bob.user_id(), &own).await;
     carol_sync.stop().await;
+    server.shut_down().await;
+    assert!(matches!(
+        bob_sync.sync.lift_account_alarm().await,
+        Err(ClientError::TrustRefused(TrustRefusal::InstanceUnreachable))
+    ));
+    assert_eq!(account_alarms_open(&bob_sync).await, 1);
+    bob_sync.stop().await;
+}
+
+/// The identity key the instance served last for `person`'s own account,
+/// as its device recorded it.
+async fn own_served_key(person: &Person) -> Vec<u8> {
+    person
+        .client
+        .local_store()
+        .blobs_for_tests(&format!(
+            "SELECT served_key FROM identity_keys WHERE user_id = x'{}'",
+            hex_of(person.user_id().as_bytes())
+        ))
+        .await
+        .unwrap()
+        .remove(0)
 }
 
 /// Section 7 (S): at the unlock of the root secret the account's own key
@@ -497,19 +531,7 @@ async fn the_unlock_compares_the_account_s_key_with_the_pinned_one() {
     // Started once: its certificate kept, as a store that was used.
     start(&bob).await.stop().await;
     let wrong = another_key();
-    bob.client
-        .local_store()
-        .execute_for_tests(&format!(
-            "DROP TRIGGER identity_keys_never_replaced; \
-             UPDATE identity_keys SET identity_key = x'{}' WHERE user_id = x'{}'; \
-             CREATE TRIGGER identity_keys_never_replaced \
-             BEFORE UPDATE OF user_id, identity_key, pinned_at_ms ON identity_keys \
-             BEGIN SELECT RAISE(ABORT, 'a pinned key is never replaced'); END;",
-            hex_of(&wrong),
-            hex_of(bob.user_id().as_bytes())
-        ))
-        .await
-        .unwrap();
+    pin_own_key(&bob, &wrong).await;
     let Person {
         client,
         handle,
@@ -536,5 +558,130 @@ async fn the_unlock_compares_the_account_s_key_with_the_pinned_one() {
             TrustRefusal::KeyServedDifferently
         ))
     ));
+    bob_sync.stop().await;
+}
+
+/// Writes `key` as the identity key `person`'s device pinned for its own
+/// account, as a store from before schema 10 whose pin came from a lying
+/// `me` would hold it (the trigger lifted for the test only).
+async fn pin_own_key(person: &Person, key: &[u8]) {
+    person
+        .client
+        .local_store()
+        .execute_for_tests(&format!(
+            "DROP TRIGGER identity_keys_never_replaced; \
+             UPDATE identity_keys SET identity_key = x'{}' WHERE user_id = x'{}'; \
+             CREATE TRIGGER identity_keys_never_replaced \
+             BEFORE UPDATE OF user_id, identity_key, pinned_at_ms ON identity_keys \
+             BEGIN SELECT RAISE(ABORT, 'a pinned key is never replaced'); END;",
+            hex_of(key),
+            hex_of(person.user_id().as_bytes())
+        ))
+        .await
+        .unwrap();
+}
+
+/// This device's certificate as the instance serves it.
+async fn served_certificate(server: &Server, device: Uuid) -> Vec<u8> {
+    sqlx::query_scalar("SELECT certificate FROM devices WHERE id = $1")
+        .bind(device)
+        .fetch_one(&server.state.db)
+        .await
+        .unwrap()
+}
+
+/// Makes the instance serve `certificate` for `device`.
+async fn serve_certificate(server: &Server, device: Uuid, certificate: &[u8]) {
+    sqlx::query("UPDATE devices SET certificate = $2 WHERE id = $1")
+        .bind(device)
+        .bind(certificate)
+        .execute(&server.state.db)
+        .await
+        .unwrap();
+}
+
+/// Final review of task 11, important: a store never started (no
+/// certificate kept) whose pin of its own key is wrong is no dead end. The
+/// unlock of the root secret knows the account's key: the engine refuses
+/// to start with its own error, a certificate forged by the instance
+/// keeping the error of untrusted keys; and the device can be erased
+/// without an engine, the next sign-in enrolling a new one that starts.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL"]
+async fn a_wrong_pin_of_the_own_key_before_any_start_is_erased() {
+    let server = Server::spawn().await;
+    let bob = person(&server, "bo").await;
+    let own = served(&server, bob.user_id()).await;
+    pin_own_key(&bob, &another_key()).await;
+    let Person {
+        client,
+        handle,
+        store,
+        computer,
+    } = bob;
+    let device = client.device_id();
+    client.logout().await.unwrap();
+    let client = sign_in(&computer, &handle).await;
+    assert_eq!(client.device_id(), device, "the same device");
+    assert_eq!(
+        client
+            .local_store()
+            .blobs_for_tests("SELECT certificate FROM device_certificate")
+            .await
+            .unwrap_or_default(),
+        Vec::<Vec<u8>>::new(),
+        "never started: no certificate kept"
+    );
+
+    // A certificate forged by the instance (verifying under neither key).
+    let certificate = served_certificate(&server, device).await;
+    let mut forged = certificate.clone();
+    if let Some(last) = forged.last_mut() {
+        *last ^= 1;
+    }
+    serve_certificate(&server, device, &forged).await;
+    assert!(matches!(
+        client.start_sync().await.err(),
+        Some(ClientError::UntrustedKeyMaterial)
+    ));
+
+    // The real one: the pin is wrong, said as such.
+    serve_certificate(&server, device, &certificate).await;
+    assert!(matches!(
+        client.start_sync().await.err(),
+        Some(ClientError::OwnKeyPinWrong)
+    ));
+
+    // Erased without an engine: revoked, its record and its store gone.
+    client.erase_device().await.unwrap();
+    assert!(
+        computer
+            .known_accounts()
+            .unwrap()
+            .accounts
+            .iter()
+            .all(|account| account.handle != handle),
+        "its record is gone"
+    );
+    let revoked: bool =
+        sqlx::query_scalar("SELECT revoked_at IS NOT NULL FROM devices WHERE id = $1")
+            .bind(device)
+            .fetch_one(&server.state.db)
+            .await
+            .unwrap();
+    assert!(revoked, "revoked on the instance");
+
+    // The next sign-in enrols a new device, its pin the account's key.
+    let client = sign_in(&computer, &handle).await;
+    assert_ne!(client.device_id(), device);
+    let bob = Person {
+        client,
+        handle,
+        store,
+        computer,
+    };
+    assert_eq!(pinned(&bob, bob.user_id()).await, own);
+    let bob_sync = start(&bob).await;
+    assert_eq!(account_alarms_open(&bob_sync).await, 0);
     bob_sync.stop().await;
 }

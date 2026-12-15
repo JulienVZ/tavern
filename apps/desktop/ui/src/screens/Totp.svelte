@@ -20,6 +20,9 @@
     } catch (thrown: unknown) {
       error = toCommandError(thrown);
       code = "";
+      if (error.code === "own_key_pin_wrong") {
+        session.ownKeyPinWrong = session.signingIn;
+      }
       // Only a wrong code can be retried; anything else restarts the sign-in.
       if (error.code !== "totp_invalid") {
         session.screen = "auth";

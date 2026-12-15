@@ -62,6 +62,15 @@ pub enum ClientError {
     /// data is corrupted or the instance is misbehaving.
     #[error("the instance returned invalid key material")]
     UntrustedKeyMaterial,
+    /// This device pinned another identity key for its own account than
+    /// the account's, as the unlock of the root secret found it, and its
+    /// certificate verifies under the account's key only (final review of
+    /// task 11, important): the pin is wrong, never replaced, so this
+    /// device's store cannot be used. The only way out is to erase this
+    /// device. A certificate that verifies under neither key stays
+    /// [`ClientError::UntrustedKeyMaterial`].
+    #[error("this device pinned another identity key for its own account")]
+    OwnKeyPinWrong,
     /// A KeyPackage claimed for a device this device saw before carries
     /// another key than the one it pinned (ADR 0019, task 11): an alarm.
     #[error("a device seen before shows up with another key")]
@@ -152,4 +161,7 @@ pub enum TrustRefusal {
     KeyServedDifferently,
     /// No identity key is pinned for this user on this device.
     NoKeyPinned,
+    /// The instance cannot be reached: the identity key it serves for this
+    /// account cannot be read again, so the alarm of the account stays.
+    InstanceUnreachable,
 }

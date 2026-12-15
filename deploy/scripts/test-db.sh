@@ -20,6 +20,9 @@
 # database (POSTGRES_DB); the script stops if that one has a test's name.
 # Run it before each whole local run of the end-to-end tests, as the CI
 # starts from an empty service.
+#
+# Never run --reset while tests run: the databases are dropped WITH (FORCE),
+# which closes the connections of a run under way and stops it.
 
 set -eu
 

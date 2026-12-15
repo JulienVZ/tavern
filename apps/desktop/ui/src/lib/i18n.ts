@@ -276,6 +276,8 @@ const en = {
     "This account's data on this computer was written by a newer version of Tavern. Update Tavern, then try again.",
   "error.untrusted_key_material":
     "The instance returned keys that do not match this account. Do not continue; contact the administrator.",
+  "error.own_key_pin_wrong":
+    "This device keeps another key for this account than the account's own, so it cannot be used any more. The only way out is to erase this device: it is signed out and its data on this computer deleted, and the next sign-in adds it again as a new device, without its history.",
   "error.profile_in_use":
     "Tavern is already open with this profile in another window. Use that window, or close it first.",
   "error.clock_skew":
@@ -568,6 +570,8 @@ const fr: Catalogue = {
     "Les données de ce compte sur cet ordinateur ont été écrites par une version plus récente de Tavern. Mettez Tavern à jour, puis réessayez.",
   "error.untrusted_key_material":
     "L'instance a renvoyé des clés qui ne correspondent pas à ce compte. Ne continuez pas ; contactez l'administrateur.",
+  "error.own_key_pin_wrong":
+    "Cet appareil garde pour ce compte une autre clé que celle du compte : il ne peut plus être utilisé. La seule sortie est d'effacer cet appareil : il est déconnecté, ses données sur cet ordinateur sont supprimées, et la connexion suivante l'ajoute de nouveau comme un nouvel appareil, sans son historique.",
   "error.profile_in_use":
     "Tavern est déjà ouvert avec ce profil dans une autre fenêtre. Utilisez cette fenêtre, ou fermez-la d'abord.",
   "error.clock_skew":

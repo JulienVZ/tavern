@@ -757,16 +757,30 @@ impl SyncEngine {
         Ok(kept.into_iter().map(AlarmView::from).collect())
     }
 
-    /// The user lifts the alarm of the account (task 11, m3): refused while
-    /// the instance serves another identity key for this account than the
-    /// one pinned. Never pins another key.
+    /// The user lifts the alarm of the account (task 11, m3): the key the
+    /// instance serves for this account is read now, from `me`, and
+    /// recorded as any reading of it (a key other than the pinned one keeps
+    /// the alarm open, raising it again if it was lifted); then compared and
+    /// the alarm lifted in one transaction, refused while the instance
+    /// serves another key than the one pinned (final review of task 11).
+    /// Offline, refused as such. Never pins another key.
     pub async fn lift_account_alarm(&self) -> Result<(), ClientError> {
-        let (me, now) = (self.live.client.user_id(), now_ms());
-        let lifted = self
-            .live
-            .client
+        let client = &self.live.client;
+        let me = client.user_id();
+        let served = match client.me().await {
+            Ok(account) => account.identity_key.0,
+            Err(ClientError::Unreachable(_)) => {
+                return Err(ClientError::TrustRefused(TrustRefusal::InstanceUnreachable));
+            }
+            Err(error) => return Err(error),
+        };
+        let now = now_ms();
+        let lifted = client
             .local_store()
-            .transaction(move |transaction| kept::lift_own_alarm(transaction, me, now))
+            .transaction(move |transaction| {
+                record_served(transaction, &[(me, served)], &[], me, now)?;
+                kept::lift_own_alarm(transaction, me, now)
+            })
             .await?;
         if lifted {
             Ok(())

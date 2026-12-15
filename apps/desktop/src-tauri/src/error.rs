@@ -105,6 +105,8 @@ impl From<ClientError> for CommandError {
             ClientError::UntrustedKeyMaterial | ClientError::DeviceKeyChanged { .. } => {
                 Self::code("untrusted_key_material")
             }
+            // Its own text: the one way out is to erase this device.
+            ClientError::OwnKeyPinWrong => Self::code("own_key_pin_wrong"),
             ClientError::AccountTooOld => Self::code("account_too_old"),
             ClientError::TrustRefused(refusal) => Self::detailed(
                 "trust_refused",
@@ -113,6 +115,7 @@ impl From<ClientError> for CommandError {
                     TrustRefusal::NoSuchAlarm => "no_such_alarm",
                     TrustRefusal::KeyServedDifferently => "key_served_differently",
                     TrustRefusal::NoKeyPinned => "no_key_pinned",
+                    TrustRefusal::InstanceUnreachable => "instance_unreachable",
                 },
             ),
             ClientError::Store(_) => Self::code("keychain_unavailable"),
@@ -192,6 +195,19 @@ mod tests {
                 "server_error",
                 "client_too_old"
             ]
+        );
+    }
+
+    #[test]
+    fn a_wrong_pin_of_the_own_key_is_told_from_forged_keys() {
+        assert!(CommandError::from(ClientError::OwnKeyPinWrong).is("own_key_pin_wrong"));
+        assert!(CommandError::from(ClientError::UntrustedKeyMaterial).is("untrusted_key_material"));
+        assert_eq!(
+            serde_json::to_string(&CommandError::from(ClientError::TrustRefused(
+                TrustRefusal::InstanceUnreachable
+            )))
+            .unwrap(),
+            r#"{"code":"trust_refused","detail":"instance_unreachable"}"#
         );
     }
 

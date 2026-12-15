@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // @vitest-environment jsdom
-import { fireEvent, render, screen } from "@testing-library/svelte";
+import { fireEvent, render, screen, within } from "@testing-library/svelte";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { setLocale } from "../lib/i18n";
@@ -28,6 +28,8 @@ beforeEach(() => {
   session.rememberedHandle = "ann";
   session.knownHandles = ["ann", "bob"];
   session.endedMessage = null;
+  session.ownKeyPinWrong = null;
+  session.signingIn = "";
 });
 
 describe("the accounts known on this computer", () => {
@@ -109,6 +111,59 @@ describe("a sign-in that the keys of the account stop", () => {
     expect(text).toContain("keys that do not match this account");
     expect(text).toContain("Do not continue");
     expect(text).not.toContain("too old");
+  });
+});
+
+describe("a device that pinned another key for its own account", () => {
+  async function signInStranded(): Promise<HTMLElement> {
+    onCommand("login", () => {
+      throw { code: "own_key_pin_wrong" };
+    });
+    render(Auth);
+    await fireEvent.input(screen.getByLabelText("Password"), {
+      target: { value: "tournesol-vexant-42-brume" },
+    });
+    await fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+    return await screen.findByText(/The only way out is to erase this device/);
+  }
+
+  it("is told the one way out, not that the instance's keys are forged", async () => {
+    const text = await signInStranded();
+
+    expect(text.textContent).not.toContain("contact the administrator");
+    expect(session.ownKeyPinWrong).toBe("ann");
+    expect(screen.getByRole("button", { name: "Erase this device" })).toBeTruthy();
+  });
+
+  it("erases the device, confirmed first, and forgets the account", async () => {
+    onCommand("erase_device", () => ["bob"]);
+    await signInStranded();
+    await fireEvent.click(screen.getByRole("button", { name: "Erase this device" }));
+    const dialog = screen.getByRole("alertdialog");
+    expect(callsTo("erase_device")).toEqual([]);
+    await fireEvent.click(within(dialog).getByRole("button", { name: "Erase this device" }));
+
+    await vi.waitFor(() => {
+      expect(callsTo("erase_device")).toHaveLength(1);
+    });
+    expect(session.endedMessage).toEqual({ key: "ended.erased", params: { handle: "ann" } });
+    expect(session.knownHandles).toEqual(["bob"]);
+    expect(session.ownKeyPinWrong).toBeNull();
+    expect(screen.queryByText(/The only way out is to erase this device/)).toBeNull();
+  });
+
+  it("keeps the way out, with the error, when the erasure fails", async () => {
+    onCommand("erase_device", () => {
+      throw { code: "unreachable" };
+    });
+    await signInStranded();
+    await fireEvent.click(screen.getByRole("button", { name: "Erase this device" }));
+    const dialog = screen.getByRole("alertdialog");
+    await fireEvent.click(within(dialog).getByRole("button", { name: "Erase this device" }));
+
+    expect(await screen.findByText(/The instance cannot be reached/)).toBeTruthy();
+    expect(session.ownKeyPinWrong).toBe("ann");
+    expect(screen.getByRole("button", { name: "Erase this device" })).toBeTruthy();
   });
 });
 

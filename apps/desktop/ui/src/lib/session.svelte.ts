@@ -61,6 +61,13 @@ export const session = $state({
   securityNotices: [] as SecurityNotice[],
   /** Why the user is back on the sign-in screen, if the session ended. */
   endedMessage: null as EndedMessage | null,
+  /** The handle of the sign-in under way, for the screens that follow it. */
+  signingIn: "",
+  /**
+   * The account whose device pinned another key for it than its own
+   * (`own_key_pin_wrong`): the one way out is to erase this device.
+   */
+  ownKeyPinWrong: null as string | null,
 });
 
 /** Applies the result of `login` or `submit_totp`. */
@@ -77,6 +84,7 @@ export function applyLogin(result: LoginResult): void {
   }
   session.registration = null;
   session.endedMessage = null;
+  session.ownKeyPinWrong = null;
   session.newDevices = [];
   session.securityNotices = [];
   session.offline = false;

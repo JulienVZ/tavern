@@ -525,6 +525,7 @@ impl InstanceClient {
                 local,
                 key_packages: Arc::default(),
                 clock_skew: Arc::new(std::sync::atomic::AtomicI64::new(i64::MIN)),
+                unlocked_identity_key: Some(expected.to_bytes()),
             },
             new_device,
             store_reset: key_reset || store_reset,
@@ -732,6 +733,7 @@ impl InstanceClient {
                 local,
                 key_packages: Arc::default(),
                 clock_skew: Arc::new(std::sync::atomic::AtomicI64::new(i64::MIN)),
+                unlocked_identity_key: None,
             },
             new_device: false,
             store_reset,
@@ -771,6 +773,11 @@ pub struct Client {
     /// The instance's clock minus this device's, in milliseconds, measured
     /// at each connection of the gateway; `i64::MIN` until then.
     clock_skew: Arc<std::sync::atomic::AtomicI64>,
+    /// The account's identity key as the unlock of the root secret verified
+    /// it, at a sign-in with the password; unknown for a resumed session.
+    /// Tells a wrong pin from a forged certificate (final review of task
+    /// 11, important).
+    unlocked_identity_key: Option<[u8; 32]>,
 }
 
 impl std::fmt::Debug for Client {
@@ -819,13 +826,28 @@ impl Client {
             .0;
         // Under the key pinned for this account (task 11, m2), from the
         // unlock of the root secret: never what `me` serves now.
-        key_packages::check_certificate(
-            &self.own_identity_key().await?,
-            &certificate,
-            self.user_id,
-            self.device_id,
-            &self.device_key()?,
-        )?;
+        let pinned = self.own_identity_key().await?;
+        let device_key = self.device_key()?;
+        let checked = |key: &[u8]| {
+            key_packages::check_certificate(
+                key,
+                &certificate,
+                self.user_id,
+                self.device_id,
+                &device_key,
+            )
+        };
+        if let Err(error) = checked(&pinned) {
+            // A pin that differs from the account's key, as this sign-in
+            // unlocked it, and a certificate of that key: the pin is wrong,
+            // never the certificate (final review of task 11, important).
+            return Err(match self.unlocked_identity_key {
+                Some(unlocked) if unlocked[..] != pinned[..] && checked(&unlocked).is_ok() => {
+                    ClientError::OwnKeyPinWrong
+                }
+                _ => error,
+            });
+        }
         self.local.set_certificate(certificate.clone()).await?;
         Ok(certificate)
     }
@@ -1541,6 +1563,7 @@ impl Client {
             local: self.local.clone(),
             key_packages: Arc::clone(&self.key_packages),
             clock_skew: Arc::clone(&self.clock_skew),
+            unlocked_identity_key: self.unlocked_identity_key,
         }
     }
 
