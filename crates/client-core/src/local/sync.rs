@@ -1557,6 +1557,96 @@ pub(crate) fn keep_pinned(
         .map_err(|error| database(&error))
 }
 
+/// What this device holds about a user's identity key (task 11, V): the
+/// key pinned and when, the key served last, the key the user marked
+/// verified, and whether the user waits on a change of key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UserTrust {
+    pub(crate) pinned: Vec<u8>,
+    pub(crate) pinned_at_ms: u64,
+    pub(crate) served: Option<Vec<u8>>,
+    pub(crate) verified: Option<Vec<u8>>,
+    pub(crate) pending: bool,
+}
+
+/// What this device holds about `user`'s identity key; `None` before it
+/// pinned one.
+pub(crate) fn user_trust(
+    connection: &Connection,
+    user: Uuid,
+) -> Result<Option<UserTrust>, LocalStoreError> {
+    let Some(mut trust) = connection
+        .query_row(
+            "SELECT identity_key, pinned_at_ms, served_key, verified_key \
+             FROM identity_keys WHERE user_id = ?1",
+            [user.as_bytes().as_slice()],
+            |row| {
+                Ok(UserTrust {
+                    pinned: row.get(0)?,
+                    pinned_at_ms: unsigned(row.get(1)?)?,
+                    served: row.get(2)?,
+                    verified: row.get(3)?,
+                    pending: false,
+                })
+            },
+        )
+        .optional()
+        .map_err(|error| database(&error))?
+    else {
+        return Ok(None);
+    };
+    trust.pending = identity_pending(connection, user)?;
+    Ok(Some(trust))
+}
+
+/// The user compared the safety numbers with `user` (task 11, D5): the key
+/// pinned for `user` is marked verified on this device, with its date. Returns
+/// whether a key is pinned for `user`.
+pub(crate) fn mark_verified(
+    connection: &Connection,
+    user: Uuid,
+    now_ms: u64,
+) -> Result<bool, LocalStoreError> {
+    connection
+        .execute(
+            "UPDATE identity_keys SET verified_key = identity_key, verified_at_ms = ?2 \
+             WHERE user_id = ?1",
+            params![user.as_bytes().as_slice(), int(now_ms)],
+        )
+        .map(|updated| updated == 1)
+        .map_err(|error| database(&error))
+}
+
+/// The user lifts the alarm of the account (task 11, m3): only once the
+/// instance serves `me`'s pinned identity key again (or never served
+/// another one). Returns whether it was lifted; `false` while the key
+/// served last differs from the pinned one, and nothing changes.
+pub(crate) fn lift_own_alarm(
+    connection: &Connection,
+    me: Uuid,
+    now_ms: u64,
+) -> Result<bool, LocalStoreError> {
+    let served_right: bool = connection
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM identity_keys WHERE user_id = ?1 \
+                 AND (served_key IS NULL OR served_key = identity_key))",
+            [me.as_bytes().as_slice()],
+            |row| row.get(0),
+        )
+        .map_err(|error| database(&error))?;
+    if !served_right {
+        return Ok(false);
+    }
+    connection
+        .execute(
+            "UPDATE alarms SET lifted = 1, lifted_at_ms = ?1 \
+             WHERE conversation_id IS NULL AND cause = 7 AND lifted = 0",
+            [int(now_ms)],
+        )
+        .map_err(|error| database(&error))?;
+    Ok(true)
+}
+
 /// The name, in `client_state`, of the version of the client that ran last
 /// (issue #13, D6).
 const CLIENT_VERSION: &str = "client_version";
@@ -1620,10 +1710,6 @@ pub(crate) fn mark_store_reset(
 }
 
 /// When this device's store last replaced one it had, if ever.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "read by the trust state, task 11, commit 4")
-)]
 pub(crate) fn store_reset_at(connection: &Connection) -> Result<Option<u64>, LocalStoreError> {
     connection
         .query_row(
@@ -1637,23 +1723,20 @@ pub(crate) fn store_reset_at(connection: &Connection) -> Result<Option<u64>, Loc
         .transpose()
 }
 
-/// The alarms of `conversation`, oldest first.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "read by the alarm's screen, task 11 of M2")
-)]
+/// The alarms of `conversation` (`None`: of the account), oldest first.
 pub(crate) fn alarms(
     connection: &Connection,
-    conversation: Uuid,
+    conversation: impl Into<Option<Uuid>>,
 ) -> Result<Vec<AlarmRecord>, LocalStoreError> {
+    let conversation: Option<Uuid> = conversation.into();
     let mut statement = connection
         .prepare(
             "SELECT cause, device_id, user_id, at_ms, lifted FROM alarms \
-             WHERE conversation_id = ?1 ORDER BY id",
+             WHERE conversation_id IS ?1 ORDER BY id",
         )
         .map_err(|error| database(&error))?;
     statement
-        .query_map([conversation.as_bytes().as_slice()], |row| {
+        .query_map([conversation.map(|id| id.as_bytes().to_vec())], |row| {
             let device: Option<Vec<u8>> = row.get(1)?;
             let user: Option<Vec<u8>> = row.get(2)?;
             Ok(AlarmRecord {

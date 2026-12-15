@@ -1933,15 +1933,19 @@ fn no_generation_kept_is_joined_again() {
             (State::Outside, vec![ReadList])
         );
     }
-    // The external commit's GroupInfo at the generation kept.
+    // The external commit's GroupInfo at the generation kept: never tried
+    // again at that epoch (a list of a later generation would else start
+    // the same external commit again and again).
+    let stale = step_of(
+        &kept_at_5(State::Joining),
+        Some(CommitKind::Join),
+        Trigger::KeptGeneration { epoch: 7 },
+    );
     assert_eq!(
-        after(
-            &kept_at_5(State::Joining),
-            Some(CommitKind::Join),
-            Trigger::KeptGeneration
-        ),
+        (stale.conversation.state, stale.actions),
         (State::Outside, vec![DropPendingCommit, ReadList])
     );
+    assert_eq!(stale.conversation.failed_epoch, Some(7));
     // A GroupInfo or an adoption up to it, from a generation before it.
     for trigger in [
         Trigger::LaterGroupInfo { generation: 5 },

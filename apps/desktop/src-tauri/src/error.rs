@@ -6,7 +6,7 @@
 use serde::Serialize;
 use tavern_client_core::local::LocalStoreError;
 use tavern_client_core::password::PasswordIssue;
-use tavern_client_core::{ClientError, InstanceUrlError};
+use tavern_client_core::{ClientError, InstanceUrlError, TrustRefusal};
 use tavern_protocol::handle::HandleError;
 
 /// Failure of a command.
@@ -106,6 +106,15 @@ impl From<ClientError> for CommandError {
                 Self::code("untrusted_key_material")
             }
             ClientError::AccountTooOld => Self::code("account_too_old"),
+            ClientError::TrustRefused(refusal) => Self::detailed(
+                "trust_refused",
+                match refusal {
+                    TrustRefusal::KeepThePinnedKey => "keep_the_pinned_key",
+                    TrustRefusal::NoSuchAlarm => "no_such_alarm",
+                    TrustRefusal::KeyServedDifferently => "key_served_differently",
+                    TrustRefusal::NoKeyPinned => "no_key_pinned",
+                },
+            ),
             ClientError::Store(_) => Self::code("keychain_unavailable"),
             ClientError::LocalStore(LocalStoreError::TooNew { .. }) => {
                 Self::code("local_store_too_new")

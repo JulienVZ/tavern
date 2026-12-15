@@ -193,12 +193,24 @@ pub fn verify_leaf(
         .map_err(|error| match error {
             CryptoError::UnsupportedVersion => LeafError::NewerVersion(claimed_user),
             // Under a key recorded as served for that user: a changed
-            // identity; under none known, a forgery (task 11, Im1).
+            // identity; under none known, a forgery (task 11, Im1). Read up
+            // to the same version, and a later one counts (its signature
+            // verified first): a later client's leaf certified by a changed
+            // key is a changed identity, never `Leaf` (mid-way review of
+            // task 11, minor 1).
             CryptoError::InvalidSignature
                 if roster
                     .recorded_identity_keys(&claimed_user)
                     .iter()
-                    .any(|key| key.verify_device_certificate(certificate).is_ok()) =>
+                    .any(|key| {
+                        matches!(
+                            key.verify_device_certificate_up_to(
+                                certificate,
+                                roster.newest_certificate_version()
+                            ),
+                            Ok(_) | Err(CryptoError::UnsupportedVersion)
+                        )
+                    }) =>
             {
                 LeafError::ChangedIdentity(claimed_user)
             }

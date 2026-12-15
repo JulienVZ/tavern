@@ -70,6 +70,10 @@ pub enum ClientError {
         device: uuid::Uuid,
         key: [u8; 32],
     },
+    /// A decision of trust the state of this device does not allow (ADR
+    /// 0019, task 11).
+    #[error("this decision of trust is refused: {0:?}")]
+    TrustRefused(TrustRefusal),
     /// The account's keys are stored in a format that this client no longer
     /// reads: the account was created by a much older version of Tavern and
     /// cannot be used any more. Not a sign of tampering.
@@ -133,4 +137,19 @@ impl From<CryptoError> for ClientError {
             other => Self::Crypto(other),
         }
     }
+}
+
+/// Why a decision of trust is refused (ADR 0019, task 11).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrustRefusal {
+    /// An alarm about a changed identity key or device key is open in the
+    /// conversation: only keeping the pinned key lifts it (D3').
+    KeepThePinnedKey,
+    /// No such alarm is open.
+    NoSuchAlarm,
+    /// The instance still serves another identity key for this account than
+    /// the pinned one: the alarm of the account stays (m3).
+    KeyServedDifferently,
+    /// No identity key is pinned for this user on this device.
+    NoKeyPinned,
 }

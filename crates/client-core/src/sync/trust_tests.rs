@@ -372,3 +372,109 @@ async fn a_package_of_a_later_client_is_left_out() {
     };
     assert_eq!(messages_lost_from(Some(unknown), Some(30)), None);
 }
+
+/// Mid-way review of task 11, minor 1: a later client's package certified
+/// under a key recorded for its user is a changed identity (left out of a
+/// claim), never a forgery: its signature verified first.
+#[tokio::test]
+async fn a_later_package_under_a_changed_identity_is_left_out() {
+    let (k, f) = (root(), root());
+    let alice = Device::new(1, &root());
+    let bob = Device::new(2, &k);
+    let later = Device::with_certificate(2, 9, &f, Some(2));
+    let bytes = later.package_bytes().await;
+    let recorded = trust(&alice, &bob, &k, vec![identity_of(&f)], None, vec![]).await;
+    let checked = key_package::validate_claimed(&bytes, later.leaf(), &recorded);
+    assert!(
+        matches!(
+            checked,
+            Err(key_package::KeyPackageError::Leaf(
+                LeafError::ChangedIdentity(_)
+            ))
+        ),
+        "{checked:?}"
+    );
+    assert!(claimed_package(checked, &recorded).unwrap().is_none());
+}
+
+/// Task 11 (m3; mid-way review, test 6): the alarm of the account is lifted
+/// by the user only once the instance serves the pinned key again; while it
+/// serves another, refused, nothing changes; the pinned key never replaced.
+#[tokio::test]
+async fn the_alarm_of_the_account_waits_for_the_pinned_key_served() {
+    let alice = Device::new(1, &root());
+    let me = alice.user_id;
+    let (k, f) = (identity_of(&root()), identity_of(&root()));
+    served(&alice, vec![(me, k.clone())], vec![me], NOW_MS).await;
+    served(&alice, vec![(me, f.clone())], vec![me], NOW_MS + 1).await;
+    let store = &alice.store;
+    let lift = |at: u64| async move {
+        store
+            .transaction(move |transaction| kept::lift_own_alarm(transaction, me, at))
+            .await
+            .unwrap()
+    };
+    assert!(!lift(NOW_MS + 2).await, "refused while F is served");
+    let open = "SELECT count(*) FROM alarms WHERE cause = 7 AND lifted = 0";
+    assert_eq!(count(&alice, open).await, 1);
+    served(&alice, vec![(me, k.clone())], vec![me], NOW_MS + 3).await;
+    assert!(lift(NOW_MS + 4).await);
+    assert_eq!(count(&alice, open).await, 0);
+    let pinned = alice
+        .store
+        .transaction(move |transaction| kept::pinned_identity_keys(transaction, &[me]))
+        .await
+        .unwrap();
+    assert_eq!(pinned, [(me, k)], "never pinned again");
+}
+
+/// Task 11 (V, D5, I7; review of plan v2, Cr1): where this device stands
+/// with a user's key: not verified, then verified once marked; a change
+/// waiting comes first; pinned again after a reset of the store, until
+/// verified.
+#[tokio::test]
+async fn where_this_device_stands_with_a_user_s_key() {
+    let alice = Device::new(1, &root());
+    let bob = Uuid::from_u128(2);
+    let (k, f) = (identity_of(&root()), identity_of(&root()));
+    served(&alice, vec![(bob, k.clone())], vec![bob], NOW_MS).await;
+    let level = || async {
+        alice
+            .store
+            .transaction(move |transaction| {
+                let trust = kept::user_trust(transaction, bob)?.unwrap();
+                let reset_at = kept::store_reset_at(transaction)?;
+                Ok::<_, LocalStoreError>(super::live::trust_level(&trust, reset_at))
+            })
+            .await
+            .unwrap()
+    };
+    assert_eq!(level().await, TrustLevel::Unverified);
+    let store = &alice.store;
+    let mark = |user: Uuid| async move {
+        store
+            .transaction(move |transaction| kept::mark_verified(transaction, user, NOW_MS + 1))
+            .await
+            .unwrap()
+    };
+    assert!(mark(bob).await);
+    assert!(!mark(Uuid::from_u128(9)).await, "no key pinned");
+    assert_eq!(level().await, TrustLevel::Verified);
+    served(&alice, vec![(bob, f)], vec![bob], NOW_MS + 2).await;
+    assert_eq!(level().await, TrustLevel::KeyChanged);
+    served(&alice, vec![(bob, k)], vec![bob], NOW_MS + 3).await;
+    assert_eq!(level().await, TrustLevel::Verified);
+    // A store reset after the pin (here, at the pin's time).
+    alice
+        .store
+        .transaction(|transaction| kept::mark_store_reset(transaction, NOW_MS))
+        .await
+        .unwrap();
+    assert_eq!(level().await, TrustLevel::Verified, "verified since");
+    alice
+        .store
+        .execute_for_tests("UPDATE identity_keys SET verified_key = NULL, verified_at_ms = NULL")
+        .await
+        .unwrap();
+    assert_eq!(level().await, TrustLevel::Repinned);
+}

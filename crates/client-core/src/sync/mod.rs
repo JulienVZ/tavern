@@ -14,11 +14,11 @@ pub(crate) mod state;
 
 pub(crate) mod read;
 
-pub(crate) use self::live::{Checked, Live, trusted_identity_keys};
 pub use self::live::{
-    ConversationState, ConversationView, GenerationCause, MessageContent, MessageView,
-    OutgoingStatus, OutgoingView, SyncEngine,
+    AlarmKind, AlarmView, ConversationState, ConversationView, GenerationCause, MessageContent,
+    MessageView, OutgoingStatus, OutgoingView, SyncEngine, TrustLevel, UserTrustView,
 };
+pub(crate) use self::live::{Checked, Live, trusted_identity_keys};
 #[cfg(test)]
 pub(crate) mod testing;
 
@@ -493,6 +493,9 @@ pub enum CrashPoint {
     CommitAccepted(FaultCommit),
     /// A report marked sent, before `ReportUnjoinable`.
     ReportMarked,
+    /// A claim's device with another key: the change noted and its alarm
+    /// recorded, in one transaction, before what the transition does next.
+    DeviceChangeRaised,
 }
 
 /// The kinds of commits of [`CrashPoint`].
@@ -762,6 +765,11 @@ struct Shared<I: Instance> {
     keys: Mutex<Keys>,
     /// The users read so far waiting on a change of key (task 11, Cr1).
     pending: Mutex<HashSet<Uuid>>,
+    /// Counts what made [`Shared::keys`] and [`Shared::pending`] stale (a
+    /// connection, a friendship, a decision of trust), changed under the
+    /// lock of `keys`: a reading begun before is not kept (mid-way review
+    /// of task 11, point 3).
+    trust_epoch: AtomicU64,
     /// The number of the last barrier sent.
     barriers: AtomicU64,
     /// Barriers answered, to the reader of events.
@@ -844,6 +852,7 @@ impl<I: Instance> Engine<I> {
             reserved_early: Mutex::new(HashSet::new()),
             keys: Mutex::new(Keys::default()),
             pending: Mutex::new(HashSet::new()),
+            trust_epoch: AtomicU64::new(0),
             barriers: AtomicU64::new(0),
             tokens,
             welcomes_replay_asked: std::sync::atomic::AtomicBool::new(false),
@@ -973,12 +982,23 @@ impl<I: Instance> Engine<I> {
             .send(conversation, Input::Trigger(Trigger::RecreateRequested));
     }
 
-    /// The user lifted the alarm of `conversation`: the user's action is
-    /// task 11's; tests make it.
-    #[cfg(any(test, feature = "test-faults"))]
+    /// The user lifted the alarms of `conversation` that a plain lifting
+    /// lifts (task 11, D3'): refused by the transition while one that only
+    /// keeping the pinned key lifts is open.
     pub(crate) fn lift_alarm(&self, conversation: Uuid) {
         self.shared
             .send(conversation, Input::Trigger(Trigger::AlarmLifted));
+    }
+
+    /// The user keeps the pinned key of `user` for the alarms of `cause`
+    /// in `conversation` (task 11, C1): its changes kept for the whole
+    /// account, the alarms of that user and cause lifted in this
+    /// conversation, and its group recreated with the pinned keys.
+    pub(crate) fn keep_pinned(&self, conversation: Uuid, user: Uuid, cause: AlarmCause) {
+        self.shared.send(
+            conversation,
+            Input::Trigger(Trigger::KeptPinned { user, cause }),
+        );
     }
 
     /// This device reserved `conversation` (`POST /v1/conversations`) with
@@ -1436,6 +1456,27 @@ impl<I: Instance> Shared<I> {
         Some(inputs)
     }
 
+    /// Forgets the identity keys read and the users waiting on a change, of
+    /// `user` (all if `None`): read again at their next use. A decision of
+    /// trust does it in its own step (task 11, C and invariant 8; mid-way
+    /// review, point 3), so that a user whose changed key was kept is
+    /// never taken for one still waiting on it.
+    fn forget_trust(&self, user: Option<Uuid>) {
+        let mut keys = lock(&self.keys);
+        self.trust_epoch.fetch_add(1, Ordering::AcqRel);
+        let mut pending = lock(&self.pending);
+        match user {
+            Some(user) => {
+                keys.0.remove(user.as_bytes());
+                pending.remove(&user);
+            }
+            None => {
+                keys.0.clear();
+                pending.clear();
+            }
+        }
+    }
+
     fn send(self: &Arc<Self>, conversation: Uuid, input: Input) {
         if let Some(actor) = self.actor(conversation) {
             let _ = actor.send(input);
@@ -1498,16 +1539,25 @@ impl<I: Instance> Shared<I> {
                 .collect()
         };
         if !missing.is_empty() {
+            let epoch = self.trust_epoch.load(Ordering::Acquire);
             match self.instance.identity_keys(missing.clone()).await {
                 Ok(found) => {
-                    lock(&self.keys).0.extend(found.keys.0);
-                    {
-                        let mut pending = lock(&self.pending);
-                        for user in &missing {
-                            pending.remove(user);
+                    // Kept only if nothing made them stale meanwhile (a
+                    // decision of trust): a user kept waiting in memory
+                    // would raise its alarm again and again.
+                    let stale = {
+                        let mut keys = lock(&self.keys);
+                        let stale = self.trust_epoch.load(Ordering::Acquire) != epoch;
+                        if !stale {
+                            keys.0.extend(found.keys.0);
+                            let mut pending = lock(&self.pending);
+                            for user in &missing {
+                                pending.remove(user);
+                            }
+                            pending.extend(found.pending.iter().copied());
                         }
-                        pending.extend(found.pending.iter().copied());
-                    }
+                        stale
+                    };
                     // A key changed (review of 10b, important 1; task 11,
                     // Im2): at its insertion, an alarm in every
                     // conversation of that user, the pinned key kept.
@@ -1524,6 +1574,10 @@ impl<I: Instance> Shared<I> {
                             self.send(conversation, Input::Trigger(Trigger::CircumstancesChanged));
                             self.send(conversation, Input::Trigger(Trigger::RecreationDue));
                         }
+                    }
+                    // Read again, as things stand now.
+                    if stale {
+                        return Box::pin(self.roster(id, members)).await;
                     }
                 }
                 Err(error) => {
@@ -1896,8 +1950,7 @@ async fn handle_events<I: Instance>(
                 // The identity keys are compared again with what the
                 // instance serves, once per connection; this account's
                 // devices are read again.
-                lock(&shared.keys).0.clear();
-                lock(&shared.pending).clear();
+                shared.forget_trust(None);
                 *lock(&shared.own_devices) = None;
                 shared.welcomes_replay_asked.store(false, Ordering::Release);
                 // This account's own key compared with what `me` serves, at
@@ -1951,8 +2004,7 @@ async fn handle_events<I: Instance>(
                 // recreation's conditions are checked again (review of the
                 // plan of 10c, minor 6), the list read for a read-only flag
                 // lifted.
-                lock(&shared.keys).0.remove(user_id.as_bytes());
-                lock(&shared.pending).remove(&user_id);
+                shared.forget_trust(Some(user_id));
                 *lock(&shared.own_devices) = None;
                 // A missing DM refused with them is created again.
                 lock(&shared.missing_dms_refused).remove(&user_id);
@@ -2693,7 +2745,8 @@ enum OldSequence {
     /// Read to its end.
     Read,
     /// Not now: tried again later and later (not sent, unanswered, keys
-    /// that cannot be read now), or at the next pass (a key unavailable).
+    /// that cannot be read now), at the next pass (a key unavailable), or
+    /// once the client is updated (a certificate of a later client).
     Later,
     /// An alarm stopped it: nothing follows.
     Stopped,
@@ -2787,6 +2840,12 @@ async fn read_to_end<I: Instance>(
         let read = conversation(shared, id, (shared.now)()).await?;
         if read.state != current.state {
             return Ok(OldSequence::Stopped);
+        }
+        // Stopped by a certificate of a later client (issue #13; mid-way
+        // review of task 11, minor 4): not read to its end. Taken up again
+        // once the client is updated, by the pass that follows.
+        if read.client_outdated.is_some() {
+            return Ok(OldSequence::Later);
         }
         if read.cursor == current.cursor || !batch.more {
             break;
@@ -2913,8 +2972,10 @@ fn perform<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid, before: &Conversation
             | Action::RecordResync
             | Action::RecordAlarm { .. }
             | Action::LiftAlarms
-            | Action::KeepPinned { .. }
             | Action::DropWelcomes => {}
+            // Kept in the transaction; the keys read of that user are
+            // forgotten in the same step (task 11, invariant 8).
+            Action::KeepPinned { user, .. } => shared.forget_trust(Some(user)),
             // The outbox sends only in `Joined` without a pending commit:
             // the state is the pause.
             Action::PauseOutbox => {}
@@ -3192,21 +3253,25 @@ async fn claim_all<I: Instance>(
                 return Ok(Claimed::Handled);
             }
             // A device seen before with another key (task 11, P): recorded
-            // once, and the alarm raised.
+            // once, and the alarm raised, in one transaction (mid-way
+            // review of task 11, important): never a change noted without
+            // its alarm, which later claims would leave out silently.
             Err(ClientError::DeviceKeyChanged { user, device, key }) => {
-                let now_ms = (shared.now)();
-                let trigger = shared
+                let (now_ms, known) = ((shared.now)(), shared.known());
+                let (before, step) = shared
                     .store
                     .transaction(move |transaction| {
-                        Found {
+                        let trigger = Found {
                             cause: AlarmCause::DeviceChanged,
                             user: Some(user),
                             changed: Some((device, key)),
                         }
-                        .trigger(transaction, now_ms, None)
+                        .trigger(transaction, now_ms, None)?;
+                        transition(transaction, id, trigger, known, now_ms)
                     })
                     .await?;
-                apply(shared, id, trigger).await?;
+                shared.crash_point(CrashPoint::DeviceChangeRaised).await;
+                perform(shared, id, &before, step);
                 return Ok(Claimed::Handled);
             }
             // Not reached, failed on its side, or any other refusal: tried
@@ -4281,7 +4346,13 @@ async fn join_by_welcome<I: Instance>(shared: &Arc<Shared<I>>, id: Uuid) -> Resu
                 // The generation joined is dropped too while the device reads
                 // up to its removal: its group is still the one it reads
                 // with (review of a8b802d..da59e63, minor 3).
+                // A generation up to the one at which the user kept the
+                // pinned keys is never joined again (task 11; review of plan
+                // v2, Im5): its group holds the key the user refused.
                 if current.state == State::Broken(kept::BrokenCause::Alarm)
+                    || current
+                        .recreate_pinned
+                        .is_some_and(|kept| generation <= kept)
                     || generation < current.generation
                     || (generation == current.generation
                         && matches!(current.state, State::Joined | State::BeingRemoved { .. }))
@@ -4450,11 +4521,28 @@ async fn external_commit<I: Instance>(
             return Ok(());
         }
     };
+    // A GroupInfo of a generation up to the one at which the user kept the
+    // pinned keys (task 11; review of plan v2, Im5): never joined; the list
+    // decides (a later generation, or the recreation with the pinned keys).
+    let of = tavern_crypto::mls::group_info_group(&group_info.mls_group_info)
+        .ok()
+        .filter(|of| of.conversation_id == *id.as_bytes());
+    if let (Some(kept), Some(of)) = (current.recreate_pinned, of)
+        && u64::from(of.generation) <= kept
+    {
+        return apply(
+            shared,
+            id,
+            Trigger::KeptGeneration {
+                epoch: group_info.epoch,
+            },
+        )
+        .await;
+    }
     // A GroupInfo of a later generation (task 10c, I8): the device enters it
     // first, then the external commit is built at it, never refused as of
     // another group.
-    if let Ok(of) = tavern_crypto::mls::group_info_group(&group_info.mls_group_info)
-        && of.conversation_id == *id.as_bytes()
+    if let Some(of) = of
         && u64::from(of.generation) > current.generation
     {
         return apply(
@@ -4712,6 +4800,9 @@ mod engine_tests;
 #[path = "send_tests.rs"]
 mod send_tests;
 
+#[cfg(test)]
+#[path = "decision_tests.rs"]
+mod decision_tests;
 #[cfg(test)]
 #[path = "join_tests.rs"]
 mod join_tests;

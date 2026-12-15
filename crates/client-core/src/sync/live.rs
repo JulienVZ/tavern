@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use tavern_crypto::identity::{IdentityPublicKey, PUBLIC_KEY_LEN};
 use tavern_crypto::mls::ClaimedKeyPackage;
+use tavern_crypto::mls::safety_number::{self, Party};
 use tavern_protocol::gateway::v1::client_frame::Payload as ClientPayload;
 use tavern_protocol::gateway::v1::server_frame::Payload as ServerPayload;
 use tavern_protocol::rest;
@@ -18,8 +19,9 @@ use uuid::Uuid;
 use super::{Engine, Instance, Trust, TrustedKeys};
 use crate::account::{Client, now_ms};
 use crate::error::ClientError;
+use crate::error::TrustRefusal;
 use crate::gateway::{Gateway, RequestError};
-use crate::local::sync::{self as kept, BrokenCause, MessageKind, OutboxStatus, State};
+use crate::local::sync::{self as kept, AlarmCause, BrokenCause, MessageKind, OutboxStatus, State};
 
 /// The connection whose instance generation the client checked last (task
 /// 10c, C): the transmitter sets it once that check passed, before it hands
@@ -399,6 +401,161 @@ pub struct MessageView {
     pub content: MessageContent,
 }
 
+/// What an alarm is about (ADR 0019, task 11).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AlarmKind {
+    /// A leaf that is not a verified device of a participant.
+    Leaf,
+    /// A commit that breaks Tavern's policy.
+    Policy,
+    /// A commit that refers to a proposal this device does not have.
+    UnknownProposal,
+    /// A commit the instance should have refused.
+    InvalidCommit,
+    /// A device seen before shows up with another key.
+    DeviceChanged,
+    /// A user's identity key is served differently from the one pinned, or a
+    /// leaf is certified by such a key.
+    IdentityChanged,
+    /// This account's own identity key is served, or was pinned,
+    /// differently from the account's: an alarm of the account.
+    OwnIdentityChanged,
+}
+
+impl AlarmKind {
+    /// Whether only keeping the pinned key lifts it.
+    pub fn kept_only(self) -> bool {
+        AlarmCause::from(self).kept_only()
+    }
+}
+
+impl From<AlarmCause> for AlarmKind {
+    fn from(cause: AlarmCause) -> Self {
+        match cause {
+            AlarmCause::Leaf => Self::Leaf,
+            AlarmCause::Policy => Self::Policy,
+            AlarmCause::UnknownProposal => Self::UnknownProposal,
+            AlarmCause::InvalidCommit => Self::InvalidCommit,
+            AlarmCause::DeviceChanged => Self::DeviceChanged,
+            AlarmCause::IdentityChanged => Self::IdentityChanged,
+            AlarmCause::OwnIdentityChanged => Self::OwnIdentityChanged,
+        }
+    }
+}
+
+impl From<AlarmKind> for AlarmCause {
+    fn from(kind: AlarmKind) -> Self {
+        match kind {
+            AlarmKind::Leaf => Self::Leaf,
+            AlarmKind::Policy => Self::Policy,
+            AlarmKind::UnknownProposal => Self::UnknownProposal,
+            AlarmKind::InvalidCommit => Self::InvalidCommit,
+            AlarmKind::DeviceChanged => Self::DeviceChanged,
+            AlarmKind::IdentityChanged => Self::IdentityChanged,
+            AlarmKind::OwnIdentityChanged => Self::OwnIdentityChanged,
+        }
+    }
+}
+
+/// An alarm, as this device keeps it: never erased, lifted by the user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlarmView {
+    pub kind: AlarmKind,
+    /// The user it is about, when known.
+    pub user: Option<Uuid>,
+    /// The device it is about, when known.
+    pub device: Option<Uuid>,
+    pub at_ms: u64,
+    pub lifted: bool,
+}
+
+impl From<kept::AlarmRecord> for AlarmView {
+    fn from(alarm: kept::AlarmRecord) -> Self {
+        Self {
+            kind: alarm.cause.into(),
+            user: alarm.user,
+            device: alarm.device,
+            at_ms: alarm.at_ms,
+            lifted: alarm.lifted,
+        }
+    }
+}
+
+/// Where this device stands with a user's identity key (task 11, V).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrustLevel {
+    /// Pinned on first use; the safety numbers were not compared.
+    Unverified,
+    /// The user compared the safety numbers of the pinned key on this device.
+    Verified,
+    /// The instance serves another key than the pinned one, not kept: an
+    /// alarm; "contact the instance's administrator".
+    KeyChanged,
+    /// Pinned again after this device's store was reset or set aside, not
+    /// verified since: "the keys were pinned again, compare the safety
+    /// numbers again" (I7).
+    Repinned,
+}
+
+/// A user's identity key as this device trusts it: the safety number of
+/// the two keys pinned on this device, and where it stands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserTrustView {
+    pub user_id: Uuid,
+    /// 60 digits, to compare with the user's.
+    pub safety_number: String,
+    /// What a QR code of the two keys holds (shown, not scanned, issue #19).
+    pub qr_payload: Vec<u8>,
+    pub level: TrustLevel,
+}
+
+/// Where this device stands with `user`'s key (task 11, V; review of plan
+/// v2, Cr1): waiting on a change first; verified when the key marked is the
+/// one pinned; pinned again after a reset of the store and not verified
+/// since; else not verified.
+pub(crate) fn trust_level(theirs: &kept::UserTrust, reset_at: Option<u64>) -> TrustLevel {
+    if theirs.pending {
+        TrustLevel::KeyChanged
+    } else if theirs.verified.as_ref() == Some(&theirs.pinned) {
+        TrustLevel::Verified
+    } else if reset_at.is_some_and(|reset_at| theirs.pinned_at_ms >= reset_at) {
+        TrustLevel::Repinned
+    } else {
+        TrustLevel::Unverified
+    }
+}
+
+fn user_trust_view(
+    me: Uuid,
+    mine: &kept::UserTrust,
+    user: Uuid,
+    theirs: &kept::UserTrust,
+    reset_at: Option<u64>,
+) -> Result<UserTrustView, ClientError> {
+    let key = |trust: &kept::UserTrust| {
+        IdentityPublicKey::from_bytes(&trust.pinned).map_err(|_| ClientError::UntrustedKeyMaterial)
+    };
+    let (my_key, their_key) = (key(mine)?, key(theirs)?);
+    let parties = (
+        Party {
+            user_id: me.as_bytes(),
+            identity_key: &my_key,
+        },
+        Party {
+            user_id: user.as_bytes(),
+            identity_key: &their_key,
+        },
+    );
+    Ok(UserTrustView {
+        user_id: user,
+        safety_number: safety_number::safety_number(parties.0, parties.1)
+            .digits()
+            .to_owned(),
+        qr_payload: safety_number::qr_payload(parties.0, parties.1).to_vec(),
+        level: trust_level(theirs, reset_at),
+    })
+}
+
 fn text(body: &[u8]) -> String {
     String::from_utf8_lossy(body).into_owned()
 }
@@ -529,10 +686,135 @@ impl SyncEngine {
         self.engine.recreate_conversation(conversation);
     }
 
-    /// The user lifted the alarm of `conversation` (task 11's action).
-    #[cfg(feature = "test-faults")]
-    pub fn lift_alarm(&self, conversation: Uuid) {
+    /// The alarms of `conversation`, lifted or not, oldest first.
+    pub async fn alarms(&self, conversation: Uuid) -> Result<Vec<AlarmView>, ClientError> {
+        let kept = self
+            .live
+            .client
+            .local_store()
+            .transaction(move |transaction| kept::alarms(transaction, conversation))
+            .await?;
+        Ok(kept.into_iter().map(AlarmView::from).collect())
+    }
+
+    /// The user lifts the alarms of `conversation` that a plain lifting
+    /// lifts (task 11, D3'; review of plan v2, Im4): those about a leaf, a
+    /// policy, an unknown proposal or an invalid commit. Returns them.
+    /// Refused while an alarm about a changed identity key or device key is
+    /// open there: only keeping the pinned key lifts it.
+    pub async fn lift_alarm(&self, conversation: Uuid) -> Result<Vec<AlarmView>, ClientError> {
+        let open: Vec<AlarmView> = self
+            .alarms(conversation)
+            .await?
+            .into_iter()
+            .filter(|alarm| !alarm.lifted)
+            .collect();
+        if open.iter().any(|alarm| alarm.kind.kept_only()) {
+            return Err(ClientError::TrustRefused(TrustRefusal::KeepThePinnedKey));
+        }
+        if open.is_empty() {
+            return Err(ClientError::TrustRefused(TrustRefusal::NoSuchAlarm));
+        }
         self.engine.lift_alarm(conversation);
+        Ok(open)
+    }
+
+    /// The user keeps the pinned key of `user` against the alarm of `kind`
+    /// (a changed identity key, or a changed device key) open in
+    /// `conversation` (task 11, C1): the changes of that user's keys are
+    /// kept for the whole account, never accepted; the alarms of that user
+    /// and kind are lifted in this conversation only (each other
+    /// conversation of that user asks for its own decision); the group is
+    /// recreated with the pinned keys.
+    pub async fn keep_pinned_key(
+        &self,
+        conversation: Uuid,
+        user: Uuid,
+        kind: AlarmKind,
+    ) -> Result<(), ClientError> {
+        let open = self
+            .alarms(conversation)
+            .await?
+            .into_iter()
+            .any(|alarm| !alarm.lifted && alarm.kind == kind && alarm.user == Some(user));
+        if !open || !kind.kept_only() {
+            return Err(ClientError::TrustRefused(TrustRefusal::NoSuchAlarm));
+        }
+        self.engine.keep_pinned(conversation, user, kind.into());
+        Ok(())
+    }
+
+    /// The alarms of this account (its own identity key served differently
+    /// from the one pinned, or this device's certificate not verifying under
+    /// it), lifted or not, oldest first.
+    pub async fn account_alarms(&self) -> Result<Vec<AlarmView>, ClientError> {
+        let kept = self
+            .live
+            .client
+            .local_store()
+            .transaction(|transaction| kept::alarms(transaction, None))
+            .await?;
+        Ok(kept.into_iter().map(AlarmView::from).collect())
+    }
+
+    /// The user lifts the alarm of the account (task 11, m3): refused while
+    /// the instance serves another identity key for this account than the
+    /// one pinned. Never pins another key.
+    pub async fn lift_account_alarm(&self) -> Result<(), ClientError> {
+        let (me, now) = (self.live.client.user_id(), now_ms());
+        let lifted = self
+            .live
+            .client
+            .local_store()
+            .transaction(move |transaction| kept::lift_own_alarm(transaction, me, now))
+            .await?;
+        if lifted {
+            Ok(())
+        } else {
+            Err(ClientError::TrustRefused(
+                TrustRefusal::KeyServedDifferently,
+            ))
+        }
+    }
+
+    /// Where this device stands with `user`'s identity key (task 11, V):
+    /// the safety number of the two keys pinned on this device, to compare
+    /// with `user`'s, and its state.
+    pub async fn trust(&self, user: Uuid) -> Result<UserTrustView, ClientError> {
+        let me = self.live.client.user_id();
+        let (mine, theirs, reset_at) = self
+            .live
+            .client
+            .local_store()
+            .transaction(move |transaction| {
+                Ok::<_, crate::local::LocalStoreError>((
+                    kept::user_trust(transaction, me)?,
+                    kept::user_trust(transaction, user)?,
+                    kept::store_reset_at(transaction)?,
+                ))
+            })
+            .await?;
+        let (Some(mine), Some(theirs)) = (mine, theirs) else {
+            return Err(ClientError::TrustRefused(TrustRefusal::NoKeyPinned));
+        };
+        user_trust_view(me, &mine, user, &theirs, reset_at)
+    }
+
+    /// The user compared the safety numbers with `user` and they match
+    /// (task 11, D5): the pinned key is marked verified on this device.
+    pub async fn mark_verified(&self, user: Uuid) -> Result<(), ClientError> {
+        let now = now_ms();
+        let marked = self
+            .live
+            .client
+            .local_store()
+            .transaction(move |transaction| kept::mark_verified(transaction, user, now))
+            .await?;
+        if marked {
+            Ok(())
+        } else {
+            Err(ClientError::TrustRefused(TrustRefusal::NoKeyPinned))
+        }
     }
 
     /// Acknowledges the devices the user saw, as listed at connection.

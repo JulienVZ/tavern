@@ -247,30 +247,15 @@ pub(crate) enum Trigger {
     /// The user lifted the alarms of the conversation that a plain lifting
     /// lifts (task 11, D3'): refused while one that only keeping the
     /// pinned key lifts is open (`Context::alarms_left`).
-    #[cfg_attr(
-        not(any(test, feature = "test-faults")),
-        expect(dead_code, reason = "produced by the user's action, task 11, commit 4")
-    )]
     AlarmLifted,
     /// The user kept the pinned key of `user` for the alarms of `cause`
     /// (task 11, C1): every change of that user for that cause kept, its
     /// alarms lifted, and the pinned keys recreate the group.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "produced by the user's action, task 11, commit 4")
-    )]
     KeptPinned { user: Uuid, cause: AlarmCause },
-    /// The GroupInfo of an external commit is of a generation up to the one
-    /// at which the user kept the pinned keys: never joined (review of plan
-    /// v2, Im5).
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "produced by the external commit, task 11, commit 4"
-        )
-    )]
-    KeptGeneration,
+    /// The GroupInfo of an external commit, at `epoch`, is of a generation
+    /// up to the one at which the user kept the pinned keys: never joined
+    /// (review of plan v2, Im5), nor tried again before another epoch.
+    KeptGeneration { epoch: u64 },
     /// A certificate of a later version than this client reads (issue #13):
     /// the conversation waits for an update; `from_ms`, when the first
     /// message it cannot read was sent (or its Welcome received).
@@ -882,7 +867,11 @@ fn kept_pinned(
         {
             Some(outside(conversation))
         }
-        Trigger::KeptGeneration => Some(outside(conversation)),
+        Trigger::KeptGeneration { epoch } => {
+            let mut step = outside(conversation);
+            step.conversation.failed_epoch = Some(epoch);
+            Some(step)
+        }
         Trigger::LaterGroupInfo { generation } | Trigger::Adopt { generation, .. }
             if generation <= kept =>
         {
