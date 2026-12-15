@@ -19,8 +19,8 @@ use std::time::Duration;
 
 use tavern_client_core::local::ProfileLock;
 use tavern_client_core::{
-    ConversationState, CrashPoint, FaultCommit, InstanceClient, InstanceUrl, MemoryStore,
-    MessageContent, SyncEngine,
+    AlarmKind, ConversationState, CrashPoint, FaultCommit, InstanceClient, InstanceUrl,
+    MemoryStore, MessageContent, SyncEngine,
 };
 use tavern_e2e_tests::Server;
 use tavern_e2e_tests::messaging::{
@@ -863,6 +863,181 @@ async fn row_15_killed_after_a_recreation_accepted() {
     };
     let alice_sync = start(&alice).await;
     let bob_sync = recreated_once(&server, &bob, &alice_sync, conversation).await;
+    alice_sync.stop().await;
+    bob_sync.stop().await;
+}
+
+// --- Task 11: the pinned key kept, a real `kill -9` ---------------------------------
+
+const CHILD_KEEP: &str = "TAVERN_E2E_CRASH_CHILD_KEEP";
+
+/// The child process's part (nothing without [`CHILD_KEEP`]): Alice signed
+/// in again from her secrets, her DM in its alarm; she keeps Bob's pinned
+/// key, and stops once the decision is written, before reading the list.
+/// The parent then kills the process.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL"]
+async fn child_keep() {
+    let Ok(path) = std::env::var(CHILD_KEEP) else {
+        return;
+    };
+    let config = std::fs::read_to_string(path).unwrap();
+    let (ids, config) = config.split_once('\n').unwrap();
+    let (conversation, bob) = ids.split_once(',').unwrap();
+    let (conversation, bob) = (
+        Uuid::parse_str(conversation).unwrap(),
+        Uuid::parse_str(bob).unwrap(),
+    );
+    let (addr, data, entries) = parse_config(config);
+    let store = Arc::new(MemoryStore::from_entries(entries));
+    let url = InstanceUrl::parse(&format!("http://{addr}")).unwrap();
+    let lock = Arc::new(ProfileLock::acquire(&data, None).unwrap());
+    let computer = InstanceClient::new(url, store, lock).unwrap();
+    let client = computer.resume().await.unwrap().unwrap().client;
+    let (sync, mut events) = client.start_sync().await.unwrap();
+    tokio::spawn(async move { while events.recv().await.is_some() {} });
+    tokio::time::timeout(LIMIT, async {
+        while sync
+            .conversation(conversation)
+            .await
+            .unwrap()
+            .is_none_or(|view| view.state != ConversationState::BrokenByAlarm)
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    sync.crash_at(CrashPoint::Decided);
+    sync.keep_pinned_key(conversation, bob, AlarmKind::IdentityChanged)
+        .await
+        .unwrap();
+    tokio::time::timeout(LIMIT, async {
+        while sync.crashed().await != CrashPoint::Decided {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    writeln!(std::io::stdout(), "CHILD CRASHED").unwrap();
+    std::io::stdout().flush().unwrap();
+    // Killed here.
+    std::future::pending::<()>().await;
+}
+
+/// Task 11, section 7, a real `kill -9`: the instance serves another key
+/// for Bob, Alice's DM in its alarm; she keeps the pinned key, the process
+/// killed once the decision is written, before the list is read. Bob's
+/// pinned key served again, at the restart the pass makes the recreation
+/// with the pinned keys, once; no new alarm; Bob joins, messages go on.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL"]
+async fn row_16_killed_after_the_pinned_key_kept() {
+    let server = Server::spawn().await;
+    let (alice, bob, alice_sync, bob_sync, conversation) = joined(&server).await;
+    alice_sync.stop().await;
+    let trusted: Vec<u8> = sqlx::query_scalar("SELECT identity_key FROM users WHERE id = $1")
+        .bind(bob.user_id())
+        .fetch_one(&server.state.db)
+        .await
+        .unwrap();
+    let serve = |key: Vec<u8>| {
+        let db = server.state.db.clone();
+        let bob = bob.user_id();
+        async move {
+            sqlx::query("UPDATE users SET identity_key = $2 WHERE id = $1")
+                .bind(bob)
+                .bind(key)
+                .execute(&db)
+                .await
+                .unwrap();
+        }
+    };
+    serve(
+        tavern_crypto::identity::AccountRootSecret::generate()
+            .identity_key()
+            .unwrap()
+            .public()
+            .to_bytes()
+            .to_vec(),
+    )
+    .await;
+    let alice_sync = start(&alice).await;
+    alice_sync
+        .reaches(conversation, ConversationState::BrokenByAlarm)
+        .await;
+    alice_sync.stop().await;
+    // Alice's computer handed to the child process.
+    let data = server.local_data(&alice.store);
+    let config = format!(
+        "{conversation},{}\n{}",
+        bob.user_id(),
+        child_config(server.addr, &data, &alice.store)
+    );
+    let handle = alice.handle.clone();
+    let entries = alice.store.entries();
+    server.release(&alice.store, None);
+    drop(alice);
+    let config_file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(config_file.path(), config).unwrap();
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            "child_keep",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(CHILD_KEEP, config_file.path())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines();
+    tokio::task::spawn_blocking(move || {
+        for line in lines.by_ref() {
+            if line.unwrap().contains("CHILD CRASHED") {
+                return;
+            }
+        }
+        panic!("the child ended before CHILD CRASHED");
+    })
+    .await
+    .unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert_eq!(groups_at(&server, conversation, 1).await, 0, "nothing sent");
+
+    // Bob's pinned key served again; Alice's computer again, here.
+    serve(trusted).await;
+    let store = Arc::new(MemoryStore::from_entries(entries));
+    let computer = server.computer_in(&store, &data);
+    let client = computer.resume().await.unwrap().unwrap().client;
+    let alice = Person {
+        client,
+        handle,
+        store,
+        computer,
+    };
+    let alice_sync = start(&alice).await;
+    until("recreated", LIMIT, || async {
+        groups_at(&server, conversation, 1).await == 1
+    })
+    .await;
+    alice_sync
+        .reaches(conversation, ConversationState::Joined)
+        .await;
+    settled(&alice_sync, &bob_sync, conversation).await;
+    let creations: Vec<String> = alice_sync
+        .sync
+        .commits_sent()
+        .into_iter()
+        .filter(|sent| sent.kind == FaultCommit::Creation)
+        .map(|sent| sent.outcome)
+        .collect();
+    assert_eq!(creations, ["accepted"], "once");
+    let alarms = alice_sync.sync.alarms(conversation).await.unwrap();
+    assert_eq!(alarms.len(), 1, "no new alarm");
+    assert!(alarms[0].lifted);
     alice_sync.stop().await;
     bob_sync.stop().await;
 }

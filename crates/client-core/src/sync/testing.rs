@@ -1084,7 +1084,17 @@ impl Instance for FakeInstance {
         let keys = self.keys.lock().unwrap();
         let changed = self.changed_keys.lock().unwrap().clone();
         let pending = self.pending_keys.lock().unwrap().clone();
-        let restored = std::mem::take(&mut *self.restored_keys.lock().unwrap());
+        // Told once, to the read that includes the user.
+        let restored: Vec<Uuid> = {
+            let mut restored = self.restored_keys.lock().unwrap();
+            let read: Vec<Uuid> = restored
+                .iter()
+                .filter(|user| users.contains(user))
+                .copied()
+                .collect();
+            restored.retain(|user| !users.contains(user));
+            read
+        };
         let only = |list: &[Uuid]| -> Vec<Uuid> {
             users
                 .iter()

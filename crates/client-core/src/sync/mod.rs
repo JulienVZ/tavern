@@ -496,6 +496,9 @@ pub enum CrashPoint {
     /// A claim's device with another key: the change noted and its alarm
     /// recorded, in one transaction, before what the transition does next.
     DeviceChangeRaised,
+    /// A decision of the user (a lifting, the pinned key kept) written,
+    /// before what it does next (reading the list).
+    Decided,
 }
 
 /// The kinds of commits of [`CrashPoint`].
@@ -2404,7 +2407,17 @@ async fn handle<I: Instance>(
     match input {
         Input::Listed(listed, members) => {
             lock(&shared.members).insert(id, members.clone());
-            conversation(shared, id, (shared.now)()).await?;
+            let current = conversation(shared, id, (shared.now)()).await?;
+            // A recreation with the pinned keys given up (Im6) makes no MLS
+            // step that would read the keys served: read here at each pass
+            // (the keys are read again after each `Connected`), so that the
+            // pinned key served again is a change of circumstances.
+            if current.state == State::NeedsRecreation
+                && current.recreate_pinned.is_some()
+                && current.creation_failed()
+            {
+                shared.roster(id, members).await;
+            }
             apply(shared, id, Trigger::Listed(*listed)).await
         }
         Input::Trigger(trigger) => {
@@ -2903,6 +2916,9 @@ async fn apply<I: Instance>(
         .store
         .transaction(move |transaction| transition(transaction, id, trigger, minor, now_ms))
         .await?;
+    if matches!(trigger, Trigger::AlarmLifted | Trigger::KeptPinned { .. }) {
+        shared.crash_point(CrashPoint::Decided).await;
+    }
     perform(shared, id, &before, step);
     Ok(())
 }

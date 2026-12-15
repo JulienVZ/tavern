@@ -527,3 +527,194 @@ async fn an_old_sequence_stopped_by_a_later_client_is_read_again_once_updated() 
     .await;
     stop(updated.engine).await;
 }
+
+/// Task 11, section 6 (crash points): the pinned key kept (its change kept,
+/// the recreation noted, the alarm lifted), the engine stopped before it
+/// reads the list; at the restart, the pass makes the recreation with the
+/// pinned keys, once.
+#[cfg(feature = "test-faults")]
+#[tokio::test(start_paused = true)]
+async fn a_pinned_key_kept_before_the_list_is_recreated_at_the_pass() {
+    let dm = Dm::new().await;
+    joined(&dm).await;
+    let instance = instance_of(&dm, vec![dm.listed().await]).await;
+    instance.changed_keys.lock().unwrap().push(dm.bob.user_id);
+    instance.pending_keys.lock().unwrap().push(dm.bob.user_id);
+    let running = connected_on(&dm, &instance).await;
+    until("the alarm", || async {
+        alarmed(&kept_conversation(&dm).await)
+    })
+    .await;
+    instance.changed_keys.lock().unwrap().clear();
+    instance.pending_keys.lock().unwrap().clear();
+    running.engine.crash_at(CrashPoint::Decided);
+    running.engine.keep_pinned(
+        CONVERSATION,
+        dm.bob.user_id,
+        kept::AlarmCause::IdentityChanged,
+    );
+    assert_eq!(running.engine.crashed().await, CrashPoint::Decided);
+    stop(running.engine).await;
+    let kept = kept_conversation(&dm).await.unwrap();
+    assert_eq!(
+        (kept.state, kept.recreate_pinned),
+        (State::Outside, Some(0))
+    );
+    assert!(alarms_of(&dm, CONVERSATION).await[0].lifted);
+    let again = connected_on(&dm, &instance).await;
+    until("recreated with the pinned keys", || async {
+        kept_conversation(&dm)
+            .await
+            .is_some_and(|kept| kept.state == State::Joined && kept.generation == 1)
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    let creations = instance
+        .submitted
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|commit| commit.epoch == 0)
+        .count();
+    assert_eq!(creations, 1, "once");
+    assert_eq!(alarms_of(&dm, CONVERSATION).await.len(), 1, "no new alarm");
+    stop(again.engine).await;
+}
+
+/// Task 11, section 6 (crash points): a plain lifting written, the engine
+/// stopped before it reads the list; at the restart the conversation is
+/// outside, and the pass's list decides (here, a group to join from
+/// outside: an external commit).
+#[cfg(feature = "test-faults")]
+#[tokio::test(start_paused = true)]
+async fn a_lifting_before_the_list_is_taken_up_at_the_pass() {
+    let dm = Dm::new().await;
+    joined(&dm).await;
+    let mut broken = kept_conversation(&dm).await.unwrap();
+    broken.state = State::Broken(BrokenCause::Alarm);
+    put(&dm, broken).await;
+    let bob = dm.bob.user_id;
+    dm.alice
+        .store
+        .transaction(move |transaction| {
+            kept::record_alarm(
+                transaction,
+                Some(CONVERSATION),
+                &AlarmRecord {
+                    cause: kept::AlarmCause::Policy,
+                    device: None,
+                    user: Some(bob),
+                    at_ms: NOW_MS,
+                    lifted: false,
+                },
+            )
+        })
+        .await
+        .unwrap();
+    let mut listed = dm.listed().await;
+    listed.joined = false;
+    let instance = instance_of(&dm, vec![listed]).await;
+    *instance.group_info.lock().unwrap() = Some(dm.creation_group_info());
+    let running = connected_on(&dm, &instance).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    running.engine.crash_at(CrashPoint::Decided);
+    running.engine.lift_alarm(CONVERSATION);
+    assert_eq!(running.engine.crashed().await, CrashPoint::Decided);
+    stop(running.engine).await;
+    assert_eq!(kept_conversation(&dm).await.unwrap().state, State::Outside);
+    assert!(alarms_of(&dm, CONVERSATION).await[0].lifted);
+    assert!(!has_group(&dm, CONVERSATION, 0).await, "deleted with it");
+    let again = connected_on(&dm, &instance).await;
+    until("an external commit", || async {
+        instance
+            .submitted
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|commit| commit.epoch == 1)
+    })
+    .await;
+    stop(again.engine).await;
+}
+
+/// Section 7, Im6, on the fake instance: the pinned key kept while the
+/// instance still serves another; the recreation refused `INVALID_COMMIT`,
+/// made again once, given up; a new connection with the key still served
+/// differently makes nothing. The pinned key served again: the pass reads
+/// the keys of the conversation given up, the change of circumstances
+/// makes the recreation again, accepted.
+#[tokio::test(start_paused = true)]
+async fn a_recreation_given_up_goes_again_once_the_pinned_key_is_served() {
+    let dm = Dm::new().await;
+    joined(&dm).await;
+    let instance = instance_of(&dm, vec![dm.listed().await]).await;
+    let turns = vec![
+        vec![dm.bob.claimed(&dm.keys).await],
+        vec![dm.bob.claimed(&dm.keys).await],
+        vec![dm.bob.claimed(&dm.keys).await],
+    ];
+    instance
+        .claims
+        .lock()
+        .unwrap()
+        .insert(dm.bob.user_id, turns);
+    instance.changed_keys.lock().unwrap().push(dm.bob.user_id);
+    instance.pending_keys.lock().unwrap().push(dm.bob.user_id);
+    let running = connected_on(&dm, &instance).await;
+    until("the alarm", || async {
+        alarmed(&kept_conversation(&dm).await)
+    })
+    .await;
+    // Kept: the change no longer waits; the instance still refuses the
+    // leaves under the pinned key.
+    instance.changed_keys.lock().unwrap().clear();
+    instance.pending_keys.lock().unwrap().clear();
+    let refusal = || {
+        Err(RequestError::Refused {
+            code: proto::ErrorCode::InvalidCommit,
+            retry_after_ms: 0,
+            current_epoch: 0,
+        })
+    };
+    instance
+        .answers
+        .lock()
+        .unwrap()
+        .extend([refusal(), refusal()]);
+    // The creations sent (epoch 0), from here on.
+    let before = instance.submitted.lock().unwrap().len();
+    let submitted = || {
+        instance.submitted.lock().unwrap()[before..]
+            .iter()
+            .filter(|commit| commit.epoch == 0)
+            .count()
+    };
+    running.engine.keep_pinned(
+        CONVERSATION,
+        dm.bob.user_id,
+        kept::AlarmCause::IdentityChanged,
+    );
+    until("given up", || async {
+        kept_conversation(&dm)
+            .await
+            .is_some_and(|kept| kept.creation_failed())
+    })
+    .await;
+    assert_eq!(submitted(), 2, "made again once");
+    // A new connection, the key still served differently: nothing.
+    running.gateway.send(connected(9)).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert_eq!(submitted(), 2, "not made again");
+    // The pinned key served again, seen at the next connection.
+    instance.restored_keys.lock().unwrap().push(dm.bob.user_id);
+    running.gateway.send(connected(9)).await.unwrap();
+    until("recreated with the pinned keys", || async {
+        kept_conversation(&dm)
+            .await
+            .is_some_and(|kept| kept.state == State::Joined && kept.generation == 1)
+    })
+    .await;
+    assert_eq!(submitted(), 3);
+    assert_eq!(alarms_of(&dm, CONVERSATION).await.len(), 1, "no new alarm");
+    stop(running.engine).await;
+}

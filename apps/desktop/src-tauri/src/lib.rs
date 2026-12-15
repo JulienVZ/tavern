@@ -13,17 +13,17 @@ mod error;
 
 use std::sync::Arc;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tavern_client_core::local::{LocalStoreError, ProfileLock};
 use tavern_client_core::password::{self, PasswordStrength};
 use tavern_client_core::qr::{self, QrMatrix};
 use tavern_client_core::{
-    Client, ClientError, Compatibility, ConversationState, ConversationView, GatewayEvent,
-    GenerationCause, InstanceClient, InstanceUrl, KeychainStore, LoginStep, MessageContent,
-    MessageView, NewAccount, OutgoingStatus, PendingTotp, SecretStore, SecurityNotice,
-    SecurityNoticeKind, SessionEnd, SignedIn, SyncEngine, SyncEvent, compatibility, fetch_health,
-    fetch_version,
+    AlarmKind, AlarmView, Client, ClientError, Compatibility, ConversationState, ConversationView,
+    GatewayEvent, GenerationCause, InstanceClient, InstanceUrl, KeychainStore, LoginStep,
+    MessageContent, MessageView, NewAccount, OutgoingStatus, PendingTotp, SecretStore,
+    SecurityNotice, SecurityNoticeKind, SessionEnd, SignedIn, SyncEngine, SyncEvent, TrustLevel,
+    UserTrustView, compatibility, fetch_health, fetch_version,
 };
 use tavern_protocol::rest::{
     AdminUser, CreatedInvite, DeviceInfo, HealthResponse, InviteInfo, Platform,
@@ -665,6 +665,12 @@ struct ConversationItem {
     continuation_of: Option<Uuid>,
     /// The DM that continues this one: read only, sending goes there.
     continued_by: Option<Uuid>,
+    /// A device of a later client is in the conversation (issue #13): this
+    /// client must be updated; since when.
+    client_outdated_since_ms: Option<u64>,
+    /// From when the messages this client cannot read yet are lost if it is
+    /// not updated.
+    messages_lost_from_ms: Option<u64>,
 }
 
 /// A message of this device not yet in the conversation's sequence.
@@ -732,6 +738,8 @@ impl From<ConversationView> for ConversationItem {
             keys_unavailable: view.keys_unavailable,
             continuation_of: view.continuation_of,
             continued_by: view.continued_by,
+            client_outdated_since_ms: view.client_outdated_since_ms,
+            messages_lost_from_ms: view.messages_lost_from_ms,
             outgoing: view
                 .outgoing
                 .into_iter()
@@ -826,6 +834,155 @@ async fn retry_creation(shell: State<'_, Shell>, conversation_id: Uuid) -> Resul
     let session = shell.session.lock().await;
     sync(&session)?.retry_creation(conversation_id);
     Ok(())
+}
+
+// --- Trust between users (ADR 0019, task 11; commands without screens, D8) -------------
+
+/// An alarm, as displayed.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AlarmItem {
+    kind: &'static str,
+    user_id: Option<Uuid>,
+    device_id: Option<Uuid>,
+    at_ms: u64,
+    lifted: bool,
+}
+
+fn alarm_kind(kind: AlarmKind) -> &'static str {
+    match kind {
+        AlarmKind::Leaf => "leaf",
+        AlarmKind::Policy => "policy",
+        AlarmKind::UnknownProposal => "unknown_proposal",
+        AlarmKind::InvalidCommit => "invalid_commit",
+        AlarmKind::DeviceChanged => "device_changed",
+        AlarmKind::IdentityChanged => "identity_changed",
+        AlarmKind::OwnIdentityChanged => "own_identity_changed",
+    }
+}
+
+impl From<AlarmView> for AlarmItem {
+    fn from(view: AlarmView) -> Self {
+        Self {
+            kind: alarm_kind(view.kind),
+            user_id: view.user,
+            device_id: view.device,
+            at_ms: view.at_ms,
+            lifted: view.lifted,
+        }
+    }
+}
+
+/// What keeping the pinned key answers.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum KeptAlarm {
+    IdentityChanged,
+    DeviceChanged,
+}
+
+/// A user's identity key as this device trusts it.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UserTrustItem {
+    user_id: Uuid,
+    /// 60 digits, to compare with the user's.
+    safety_number: String,
+    /// What a QR code of the two keys holds, in hexadecimal (shown, not
+    /// scanned, issue #19).
+    qr_payload: String,
+    level: &'static str,
+}
+
+impl From<UserTrustView> for UserTrustItem {
+    fn from(view: UserTrustView) -> Self {
+        Self {
+            user_id: view.user_id,
+            safety_number: view.safety_number,
+            qr_payload: view
+                .qr_payload
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect(),
+            level: match view.level {
+                TrustLevel::Unverified => "unverified",
+                TrustLevel::Verified => "verified",
+                TrustLevel::KeyChanged => "key_changed",
+                TrustLevel::Repinned => "repinned",
+            },
+        }
+    }
+}
+
+/// The alarms of a conversation, lifted or not, oldest first.
+#[tauri::command]
+async fn conversation_alarms(
+    shell: State<'_, Shell>,
+    conversation_id: Uuid,
+) -> Result<Vec<AlarmItem>> {
+    let session = shell.session.lock().await;
+    let alarms = sync(&session)?.alarms(conversation_id).await?;
+    Ok(alarms.into_iter().map(AlarmItem::from).collect())
+}
+
+/// Lifts the alarms of a conversation that a plain lifting lifts, and
+/// returns them; refused while a changed identity or device key is open.
+#[tauri::command]
+async fn lift_alarm(shell: State<'_, Shell>, conversation_id: Uuid) -> Result<Vec<AlarmItem>> {
+    let session = shell.session.lock().await;
+    let lifted = sync(&session)?.lift_alarm(conversation_id).await?;
+    Ok(lifted.into_iter().map(AlarmItem::from).collect())
+}
+
+/// Keeps the pinned key of a user against a changed identity or device key
+/// in a conversation: the change is kept for the whole account, the alarm
+/// lifted in this conversation, the group recreated with the pinned keys.
+#[tauri::command]
+async fn keep_pinned_key(
+    shell: State<'_, Shell>,
+    conversation_id: Uuid,
+    user_id: Uuid,
+    alarm: KeptAlarm,
+) -> Result<()> {
+    let session = shell.session.lock().await;
+    let kind = match alarm {
+        KeptAlarm::IdentityChanged => AlarmKind::IdentityChanged,
+        KeptAlarm::DeviceChanged => AlarmKind::DeviceChanged,
+    };
+    Ok(sync(&session)?
+        .keep_pinned_key(conversation_id, user_id, kind)
+        .await?)
+}
+
+/// The alarms of this account, lifted or not, oldest first.
+#[tauri::command]
+async fn account_alarms(shell: State<'_, Shell>) -> Result<Vec<AlarmItem>> {
+    let session = shell.session.lock().await;
+    let alarms = sync(&session)?.account_alarms().await?;
+    Ok(alarms.into_iter().map(AlarmItem::from).collect())
+}
+
+/// Lifts the alarm of the account; refused while the instance serves
+/// another identity key for this account than the pinned one.
+#[tauri::command]
+async fn lift_account_alarm(shell: State<'_, Shell>) -> Result<()> {
+    let session = shell.session.lock().await;
+    Ok(sync(&session)?.lift_account_alarm().await?)
+}
+
+/// A user's safety number with this account, and where this device stands
+/// with their key.
+#[tauri::command]
+async fn user_trust(shell: State<'_, Shell>, user_id: Uuid) -> Result<UserTrustItem> {
+    let session = shell.session.lock().await;
+    Ok(sync(&session)?.trust(user_id).await?.into())
+}
+
+/// The user compared the safety numbers with a user and they match.
+#[tauri::command]
+async fn mark_verified(shell: State<'_, Shell>, user_id: Uuid) -> Result<()> {
+    let session = shell.session.lock().await;
+    Ok(sync(&session)?.mark_verified(user_id).await?)
 }
 
 /// What the user needs to add the account to an authenticator app.
@@ -1034,6 +1191,13 @@ pub fn run() -> std::result::Result<(), tauri::Error> {
             conversation,
             stalled,
             retry_creation,
+            conversation_alarms,
+            lift_alarm,
+            keep_pinned_key,
+            account_alarms,
+            lift_account_alarm,
+            user_trust,
+            mark_verified,
         ])
         .run(tauri::generate_context!())
 }
@@ -1159,8 +1323,8 @@ mod tests {
             keys_unavailable: false,
             continuation_of: None,
             continued_by: Some(id),
-            client_outdated_since_ms: None,
-            messages_lost_from_ms: None,
+            client_outdated_since_ms: Some(5),
+            messages_lost_from_ms: Some(6),
             outgoing: vec![tavern_client_core::OutgoingView {
                 local_id: 1,
                 text: "later".to_owned(),
@@ -1171,9 +1335,43 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&item).unwrap(),
             format!(
-                r#"{{"conversationId":"{id}","state":"broken_by_alarm","readOnly":false,"instanceTooOld":true,"creationFailed":false,"stalled":true,"keysUnavailable":false,"outgoing":[{{"localId":1,"text":"later","status":"failed","createdAtMs":3}}],"continuationOf":null,"continuedBy":"{id}"}}"#
+                r#"{{"conversationId":"{id}","state":"broken_by_alarm","readOnly":false,"instanceTooOld":true,"creationFailed":false,"stalled":true,"keysUnavailable":false,"outgoing":[{{"localId":1,"text":"later","status":"failed","createdAtMs":3}}],"continuationOf":null,"continuedBy":"{id}","clientOutdatedSinceMs":5,"messagesLostFromMs":6}}"#
             )
         );
+    }
+
+    /// Task 11 (D8): alarms and trust as the webview gets them.
+    #[test]
+    fn alarms_and_trust_are_named_for_the_webview() {
+        let id = Uuid::from_u128(7);
+        let alarm = AlarmItem::from(AlarmView {
+            kind: AlarmKind::IdentityChanged,
+            user: Some(id),
+            device: None,
+            at_ms: 3,
+            lifted: false,
+        });
+        assert_eq!(
+            serde_json::to_string(&alarm).unwrap(),
+            format!(
+                r#"{{"kind":"identity_changed","userId":"{id}","deviceId":null,"atMs":3,"lifted":false}}"#
+            )
+        );
+        let trust = UserTrustItem::from(UserTrustView {
+            user_id: id,
+            safety_number: "0".repeat(60),
+            qr_payload: vec![1, 0xab],
+            level: TrustLevel::Repinned,
+        });
+        assert_eq!(
+            serde_json::to_string(&trust).unwrap(),
+            format!(
+                r#"{{"userId":"{id}","safetyNumber":"{}","qrPayload":"01ab","level":"repinned"}}"#,
+                "0".repeat(60)
+            )
+        );
+        let kept: KeptAlarm = serde_json::from_str(r#""device_changed""#).unwrap();
+        assert!(matches!(kept, KeptAlarm::DeviceChanged));
     }
 
     /// The environment variable that makes [`second_window`] play its part.
