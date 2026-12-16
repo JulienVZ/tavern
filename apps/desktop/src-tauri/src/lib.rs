@@ -730,7 +730,9 @@ async fn ack_security_notices(shell: State<'_, Shell>, notice_ids: Vec<Uuid>) ->
     let sync = shell.session.lock().await.sync.clone();
     match sync {
         Some(sync) => Ok(sync.ack_security_notices(&notice_ids).await?),
-        None => Err(CommandError::code("not_signed_in")),
+        // Stopped for good (the instance went back): the notice stays, and
+        // the window stays signed in to show why.
+        None => Err(missing_sync(true)),
     }
 }
 
@@ -1461,11 +1463,11 @@ async fn store_reset(shell: State<'_, Shell>) -> Result<Option<u64>> {
     Ok(sync.store_reset().await?)
 }
 
-/// The user acknowledged the store reset of `reset_at_ms` (« Compris »).
+/// The user acknowledged the store reset (« Compris »): the one recorded.
 #[tauri::command]
-async fn acknowledge_store_reset(shell: State<'_, Shell>, reset_at_ms: u64) -> Result<()> {
+async fn acknowledge_store_reset(shell: State<'_, Shell>) -> Result<()> {
     let sync = engine(&shell).await?;
-    Ok(sync.acknowledge_store_reset(reset_at_ms).await?)
+    Ok(sync.acknowledge_store_reset().await?)
 }
 
 // --- Appearance and clipboard (task 12) ------------------------------------------
@@ -2037,6 +2039,43 @@ mod tests {
             }
         }
         assert!(checked > 60, "{checked} commands checked");
+    }
+
+    /// No command answers `not_signed_in`, which signs the window out, while
+    /// signed in with the engine stopped (the instance went back): the code
+    /// comes only from a session without a client, and every command that
+    /// reads the engine itself handles its absence another way.
+    #[test]
+    fn a_stopped_engine_never_signs_the_window_out() {
+        let source = include_str!("lib.rs");
+        let code = &source[..source.find("#[cfg(test)]").unwrap()];
+        let mut found = 0;
+        for (at, _) in code.match_indices("\"not_signed_in\"") {
+            found += 1;
+            let before = &code[..at];
+            let owner = before[before.rfind("fn ").unwrap() + 3..]
+                .split('(')
+                .next()
+                .unwrap();
+            let line = before.rsplit('\n').nth(1).unwrap_or_default().to_owned()
+                + before.rsplit('\n').next().unwrap_or_default();
+            assert!(
+                matches!(owner, "client" | "missing_sync")
+                    || (owner == "erase_device" && line.contains(".ok_or(")),
+                "{owner} answers not_signed_in"
+            );
+        }
+        assert_eq!(found, 3);
+        for command in code.split("#[tauri::command]\n").skip(1) {
+            let body = &command[..command.find("\n}\n").unwrap()];
+            if body.contains(".sync.clone()") {
+                assert!(
+                    body.contains("None => Ok(())")
+                        || body.contains("None => Err(missing_sync(true))"),
+                    "{body}"
+                );
+            }
+        }
     }
 
     /// The handles taken release the session at once.

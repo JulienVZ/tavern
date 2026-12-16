@@ -349,8 +349,7 @@ async fn outbox_failures_and_the_store_reset_are_kept() {
         )
         .map_err(|error| super::database(&error))?;
         let unseen_before = store_reset_unseen(tx)?;
-        acknowledge_store_reset(tx, NOW_MS)?;
-        acknowledge_store_reset(tx, NOW_MS - 1)?;
+        acknowledge_store_reset(tx)?;
         let unseen_after = store_reset_unseen(tx)?;
         let seen: Option<i64> = tx
             .query_row(
@@ -413,15 +412,33 @@ async fn a_new_store_reset_shows_again() {
         let mut seen = vec![store_reset_unseen(tx)?];
         reset(tx, NOW_MS)?;
         seen.push(store_reset_unseen(tx)?);
-        acknowledge_store_reset(tx, NOW_MS)?;
+        acknowledge_store_reset(tx)?;
         seen.push(store_reset_unseen(tx)?);
         reset(tx, NOW_MS + 10)?;
+        seen.push(store_reset_unseen(tx)?);
+        // Without a reset recorded, nothing is acknowledged ahead.
+        tx.execute(
+            "DELETE FROM client_state WHERE name LIKE 'store_reset_%'",
+            [],
+        )
+        .map_err(|error| super::database(&error))?;
+        acknowledge_store_reset(tx)?;
+        reset(tx, NOW_MS + 20)?;
         seen.push(store_reset_unseen(tx)?);
         Ok(seen)
     })
     .await
     .unwrap();
-    assert_eq!(seen, [None, Some(NOW_MS), None, Some(NOW_MS + 10)]);
+    assert_eq!(
+        seen,
+        [
+            None,
+            Some(NOW_MS),
+            None,
+            Some(NOW_MS + 10),
+            Some(NOW_MS + 20)
+        ]
+    );
 }
 
 /// Unread messages are counted rows, never a difference of numbers: a

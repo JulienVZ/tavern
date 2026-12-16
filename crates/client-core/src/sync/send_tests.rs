@@ -891,6 +891,61 @@ async fn a_message_past_the_retention_is_never_sent_again() {
     stop(running.engine).await;
 }
 
+/// Task 12, mid-way review, minor 1: "retry" keeps the first send of a
+/// failed message (the instance keeps its id twice the retention), so one
+/// first sent past the retention becomes expired, never sent again.
+#[tokio::test(start_paused = true)]
+async fn a_failed_message_retried_keeps_its_first_send() {
+    let mut dm = Dm::new().await;
+    updated(&mut dm).await;
+    let first_sent = Some((NOW_MS - 6 * state::DAY_MS, 5));
+    let local_id = dm
+        .alice
+        .store
+        .transaction(move |transaction| {
+            kept::queue_message(
+                transaction,
+                CONVERSATION,
+                Uuid::from_u128(2),
+                b"failed long ago",
+                NOW_MS,
+            )?;
+            let mut entry = kept::outbox(transaction, CONVERSATION)?.pop().unwrap();
+            entry.status = OutboxStatus::Failed;
+            entry.failures = 3;
+            entry.failure = Some(kept::OutboxFailure::FailedTransient);
+            entry.first_sent = first_sent;
+            kept::update_outbox(transaction, &entry)?;
+            Ok::<_, LocalStoreError>(entry.id)
+        })
+        .await
+        .unwrap();
+    let (running, instance) = running(&dm).await;
+    running
+        .engine
+        .outbox_action(CONVERSATION, local_id, screens::OutboxAction::Retry)
+        .await
+        .unwrap()
+        .unwrap();
+    until("past the retention", || async {
+        outbox(&dm).await[0].status == OutboxStatus::Expired
+    })
+    .await;
+    let entry = outbox(&dm).await.remove(0);
+    assert_eq!(entry.first_sent, first_sent);
+    assert!(sends(&instance).is_empty());
+    // Expired, it is no longer offered again.
+    assert_eq!(
+        running
+            .engine
+            .outbox_action(CONVERSATION, local_id, screens::OutboxAction::Retry)
+            .await
+            .unwrap(),
+        Err(MessageRefusal::Expired)
+    );
+    stop(running.engine).await;
+}
+
 /// Invariant 4: while a commit waits, and while the server's removals wait
 /// for their commit, the outbox is paused.
 #[tokio::test(start_paused = true)]

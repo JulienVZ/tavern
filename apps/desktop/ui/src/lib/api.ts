@@ -433,8 +433,8 @@ export const api = {
   trustHistory: (userId: string) => invoke<TrustEvent[]>("trust_history", { userId }),
   /** When this device's store was reset, if not acknowledged yet. */
   storeReset: () => invoke<number | null>("store_reset"),
-  acknowledgeStoreReset: (resetAtMs: number) =>
-    invoke<void>("acknowledge_store_reset", { resetAtMs }),
+  /** Acknowledges the reset recorded, whatever the date shown. */
+  acknowledgeStoreReset: () => invoke<void>("acknowledge_store_reset"),
   appearance: () => invoke<Appearance>("appearance"),
   setAppearance: (appearance: Appearance) => invoke<void>("set_appearance", { appearance }),
   copyText: (text: string) => invoke<void>("copy_text", { text }),

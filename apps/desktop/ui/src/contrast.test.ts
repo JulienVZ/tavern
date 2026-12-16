@@ -82,7 +82,10 @@ const only: Record<"light" | "dark", [string, string, number][]> = {
     ["--alarm-button", "--bg", GRAPHIC],
   ],
   // In the dark theme the hint text sits on the window's background too.
-  dark: [["--text-3", "--bg", TEXT]],
+  dark: [
+    ["--text-3", "--bg", TEXT],
+    ["--info-text", "--bg", TEXT],
+  ],
 };
 
 describe("contrast", () => {

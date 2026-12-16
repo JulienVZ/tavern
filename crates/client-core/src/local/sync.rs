@@ -1797,11 +1797,13 @@ pub(crate) fn store_reset_unseen(connection: &Connection) -> Result<Option<u64>,
     })
 }
 
-/// The user acknowledged the store reset of `reset_at_ms`.
-pub(crate) fn acknowledge_store_reset(
-    connection: &Connection,
-    reset_at_ms: u64,
-) -> Result<(), LocalStoreError> {
+/// The user acknowledged the store reset: the one recorded, read in the
+/// same transaction, never a date the interface gives (mid-way review,
+/// minor 3: a date too late would hide every later reset).
+pub(crate) fn acknowledge_store_reset(connection: &Connection) -> Result<(), LocalStoreError> {
+    let Some(reset_at_ms) = store_reset_at(connection)? else {
+        return Ok(());
+    };
     connection
         .execute(
             "INSERT INTO client_state (name, value) VALUES (?1, ?2) \

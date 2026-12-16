@@ -13,9 +13,10 @@
 
 use uuid::Uuid;
 
-use super::screens::{Kept, Window, listed, outgoing_status, read_kept};
-use super::testing::{CONVERSATION, Dm, NOW_MS};
-use super::{OutgoingStatus, engine_tests};
+use super::live::conversation_view;
+use super::screens::{Devices, Kept, Window, listed, outgoing_status, read_kept};
+use super::testing::{CONVERSATION, Dm, FakeInstance, NOW_MS};
+use super::{OutgoingStatus, ResyncRetryView, engine_tests};
 use crate::local::StoredText;
 use crate::local::sync::{
     self as kept, AlarmCause, AlarmRecord, Conversation, MessageKind, MessageRow, OutboxStatus,
@@ -154,7 +155,7 @@ async fn a_conversation_is_read_with_its_window() {
                 transaction,
                 CONVERSATION,
                 alice,
-                None,
+                Devices::Read(None),
                 Some(Window {
                     page: Page::After(2),
                     limit: 10,
@@ -197,11 +198,68 @@ async fn devices_are_read_in_joined_only() {
                 &Conversation::new(CONVERSATION, State::Outside, NOW_MS),
                 NOW_MS,
             )?;
-            read_kept(transaction, CONVERSATION, alice, None, None)
+            read_kept(transaction, CONVERSATION, alice, Devices::Read(None), None)
         })
         .await
         .unwrap()
         .unwrap();
     assert_eq!(read.member_devices, None);
     assert!(read.rows.is_empty());
+}
+
+/// Mid-way review, minor 2: the view shows the retry of a conversation
+/// broken by its resyncs as kept, `Failed` included (the banner of a
+/// failed retry offers the recreation).
+#[tokio::test]
+async fn the_view_shows_the_retry_of_resyncs() {
+    let dm = Dm::new().await;
+    engine_tests::joined(&dm).await;
+    let instance = FakeInstance::of(&dm);
+    let running = engine_tests::start(&dm, &instance);
+    for (kept_value, shown) in [
+        (ResyncRetry::None, ResyncRetryView::None),
+        (ResyncRetry::Trying, ResyncRetryView::Trying),
+        (ResyncRetry::Failed, ResyncRetryView::Failed),
+    ] {
+        dm.alice
+            .store
+            .transaction(move |transaction| {
+                let mut conversation = kept::conversation(transaction, CONVERSATION)?.unwrap();
+                conversation.resync_retry = kept_value;
+                kept::put_conversation(transaction, &conversation, NOW_MS)
+            })
+            .await
+            .unwrap();
+        let read = running
+            .engine
+            .kept(CONVERSATION, None)
+            .await
+            .unwrap()
+            .unwrap();
+        let (view, _) = conversation_view(&running.engine, read);
+        assert_eq!(view.resync_retry, shown);
+    }
+    engine_tests::stop(running.engine).await;
+}
+
+/// Mid-way review, minor 5: the list loads no group, the devices of its
+/// members being shown in the conversation's view only.
+#[tokio::test]
+async fn the_list_loads_no_group() {
+    let dm = Dm::new().await;
+    engine_tests::joined(&dm).await;
+    let instance = FakeInstance::of(&dm);
+    let running = engine_tests::start(&dm, &instance);
+    let all = running.engine.all_kept().await.unwrap();
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].conversation.state, State::Joined);
+    assert_eq!(all[0].member_devices, None);
+    let one = running
+        .engine
+        .kept(CONVERSATION, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(one.member_devices.is_some());
+    engine_tests::stop(running.engine).await;
 }

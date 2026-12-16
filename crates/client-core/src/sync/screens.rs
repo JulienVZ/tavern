@@ -91,6 +91,16 @@ impl std::fmt::Debug for OutboxAsk {
     }
 }
 
+/// Whether a reading loads the group to count each member's devices.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Devices {
+    /// Not needed (the list): no group is loaded.
+    Skipped,
+    /// Counted in `Joined`, for these participants (the user and the DM's
+    /// other user when not known).
+    Read(Option<Vec<Uuid>>),
+}
+
 /// Reads `conversation` and what its screen shows, in one transaction
 /// (task 12, minor 2): its state, its outbox and the rows of `window`, so
 /// that a message delivered meanwhile is never shown twice nor missing.
@@ -98,7 +108,7 @@ pub(crate) fn read_kept(
     transaction: &rusqlite::Transaction<'_>,
     conversation: Uuid,
     me: Uuid,
-    participants: Option<Vec<Uuid>>,
+    devices: Devices,
     window: Option<Window>,
 ) -> Result<Option<Kept>, LocalStoreError> {
     let Some(found) = kept::conversation(transaction, conversation)? else {
@@ -112,12 +122,13 @@ pub(crate) fn read_kept(
         Some(peer) => kept::user_name(transaction, peer)?,
         None => None,
     };
-    let member_devices = if found.state == State::Joined {
-        let participants =
-            participants.unwrap_or_else(|| std::iter::once(me).chain(peer).collect());
-        member_devices(transaction, &found, &participants)
-    } else {
-        None
+    let member_devices = match devices {
+        Devices::Read(participants) if found.state == State::Joined => {
+            let participants =
+                participants.unwrap_or_else(|| std::iter::once(me).chain(peer).collect());
+            member_devices(transaction, &found, &participants)
+        }
+        _ => None,
     };
     let rows = match window {
         Some(window) => kept::messages(transaction, conversation, window.page, window.limit)?,
@@ -262,7 +273,13 @@ impl<I: Instance> Engine<I> {
             .shared
             .store
             .transaction(move |transaction| {
-                read_kept(transaction, conversation, me, participants, window)
+                read_kept(
+                    transaction,
+                    conversation,
+                    me,
+                    Devices::Read(participants),
+                    window,
+                )
             })
             .await?)
     }
@@ -284,28 +301,16 @@ impl<I: Instance> Engine<I> {
     /// unread messages, in one transaction.
     pub(crate) async fn all_kept(&self) -> Result<Vec<Kept>, Failure> {
         let me = self.shared.instance.user();
-        let members: HashMap<Uuid, Vec<Uuid>> = lock(&self.shared.members)
-            .iter()
-            .map(|(id, members)| {
-                (
-                    *id,
-                    members
-                        .0
-                        .iter()
-                        .map(|user| Uuid::from_bytes(*user))
-                        .collect(),
-                )
-            })
-            .collect();
+        // The list shows no devices: no group is loaded (mid-way review,
+        // minor 5), each reading of it follows every conversation event.
         Ok(self
             .shared
             .store
             .transaction(move |transaction| {
                 let mut all = Vec::new();
                 for conversation in kept::conversations(transaction)? {
-                    let participants = members.get(&conversation.id).cloned();
                     if let Some(found) =
-                        read_kept(transaction, conversation.id, me, participants, None)?
+                        read_kept(transaction, conversation.id, me, Devices::Skipped, None)?
                     {
                         all.push(found);
                     }

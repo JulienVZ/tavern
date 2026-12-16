@@ -940,71 +940,19 @@ impl SyncEngine {
             .await?)
     }
 
-    /// The user acknowledged the store reset of `reset_at_ms`.
-    pub async fn acknowledge_store_reset(&self, reset_at_ms: u64) -> Result<(), ClientError> {
+    /// The user acknowledged the store reset (the one recorded).
+    pub async fn acknowledge_store_reset(&self) -> Result<(), ClientError> {
         Ok(self
             .live
             .client
             .local_store()
-            .transaction(move |transaction| kept::acknowledge_store_reset(transaction, reset_at_ms))
+            .transaction(|transaction| kept::acknowledge_store_reset(transaction))
             .await?)
     }
 
     /// The view of a conversation kept, and the rows read with it.
     fn view(&self, kept: Kept) -> (ConversationView, Vec<MessageRow>) {
-        let conversation = kept.conversation.id;
-        let view = ConversationView {
-            conversation_id: conversation,
-            state: kept.conversation.state.into(),
-            read_only: kept.conversation.read_only,
-            instance_too_old: self.engine.instance_too_old(),
-            creation_failed: kept.conversation.creation_failed(),
-            stalled: self.engine.stalled(conversation),
-            keys_unavailable: self.engine.keys_unavailable(conversation),
-            continuation_of: kept.conversation.continuation_of,
-            continued_by: kept.continued_by,
-            client_outdated_since_ms: kept
-                .conversation
-                .client_outdated
-                .map(|outdated| outdated.since_ms),
-            messages_lost_from_ms: super::messages_lost_from(
-                kept.conversation.client_outdated,
-                self.engine.retention_ms(),
-            ),
-            resync_retry: match kept.conversation.resync_retry {
-                kept::ResyncRetry::None => ResyncRetryView::None,
-                kept::ResyncRetry::Trying => ResyncRetryView::Trying,
-                kept::ResyncRetry::Failed => ResyncRetryView::Failed,
-            },
-            recreate_pinned: kept.conversation.recreate_pinned.is_some(),
-            open_alarms: kept
-                .open_alarms
-                .iter()
-                .map(|(cause, _)| AlarmKind::from(*cause))
-                .collect(),
-            unread: kept.unread,
-            peer: kept.peer,
-            peer_name: kept.peer_name.map(|name| UserNameView {
-                handle: name.handle,
-                display_name: name.display_name,
-            }),
-            member_devices: kept.member_devices,
-            outgoing: kept
-                .outbox
-                .into_iter()
-                .map(|entry| OutgoingView {
-                    local_id: entry.id,
-                    text: text(&entry.body),
-                    status: outgoing_status(entry.status, &kept.conversation),
-                    created_at_ms: entry.created_at_ms,
-                    failure: entry.failure.map(|failure| match failure {
-                        OutboxFailure::RefusedPermanently => OutgoingFailure::RefusedPermanently,
-                        OutboxFailure::FailedTransient => OutgoingFailure::FailedTransient,
-                    }),
-                })
-                .collect(),
-        };
-        (view, kept.rows)
+        conversation_view(&self.engine, kept)
     }
 
     /// Whether a participant of `conversation` has no identity key this
@@ -1255,6 +1203,66 @@ impl SyncEngine {
         }
         Ok(conversation)
     }
+}
+
+/// The view of a conversation kept, and the rows read with it.
+pub(crate) fn conversation_view<I: Instance>(
+    engine: &Engine<I>,
+    kept: Kept,
+) -> (ConversationView, Vec<MessageRow>) {
+    let conversation = kept.conversation.id;
+    let view = ConversationView {
+        conversation_id: conversation,
+        state: kept.conversation.state.into(),
+        read_only: kept.conversation.read_only,
+        instance_too_old: engine.instance_too_old(),
+        creation_failed: kept.conversation.creation_failed(),
+        stalled: engine.stalled(conversation),
+        keys_unavailable: engine.keys_unavailable(conversation),
+        continuation_of: kept.conversation.continuation_of,
+        continued_by: kept.continued_by,
+        client_outdated_since_ms: kept
+            .conversation
+            .client_outdated
+            .map(|outdated| outdated.since_ms),
+        messages_lost_from_ms: super::messages_lost_from(
+            kept.conversation.client_outdated,
+            engine.retention_ms(),
+        ),
+        resync_retry: match kept.conversation.resync_retry {
+            kept::ResyncRetry::None => ResyncRetryView::None,
+            kept::ResyncRetry::Trying => ResyncRetryView::Trying,
+            kept::ResyncRetry::Failed => ResyncRetryView::Failed,
+        },
+        recreate_pinned: kept.conversation.recreate_pinned.is_some(),
+        open_alarms: kept
+            .open_alarms
+            .iter()
+            .map(|(cause, _)| AlarmKind::from(*cause))
+            .collect(),
+        unread: kept.unread,
+        peer: kept.peer,
+        peer_name: kept.peer_name.map(|name| UserNameView {
+            handle: name.handle,
+            display_name: name.display_name,
+        }),
+        member_devices: kept.member_devices,
+        outgoing: kept
+            .outbox
+            .into_iter()
+            .map(|entry| OutgoingView {
+                local_id: entry.id,
+                text: text(&entry.body),
+                status: outgoing_status(entry.status, &kept.conversation),
+                created_at_ms: entry.created_at_ms,
+                failure: entry.failure.map(|failure| match failure {
+                    OutboxFailure::RefusedPermanently => OutgoingFailure::RefusedPermanently,
+                    OutboxFailure::FailedTransient => OutgoingFailure::FailedTransient,
+                }),
+            })
+            .collect(),
+    };
+    (view, kept.rows)
 }
 
 #[cfg(test)]
