@@ -815,15 +815,15 @@ async fn a_message_arrives_within_100_ms() {
     bob_sync.stop().await;
 }
 
-/// C1 end to end: a member's commit accepted, its acknowledgement lost on
-/// the way (the proxy holds it back, the connection stays up), nothing else
-/// making the device read meanwhile. Sent again as the same bytes, the
-/// instance answers the original acknowledgement: merged once, never taken
-/// for out of sync. (Had the device read first, it would have found its
-/// commit by its hash: row 9 of the crash points.)
+/// A member's commit accepted, its acknowledgement lost on the way (the
+/// proxy holds it back, the connection stays up), nothing else making the
+/// device read meanwhile. Its outcome unknown, it is sent again only after
+/// a reading of the sequence that got to its end (decided 2026-12-16): the
+/// reading finds it by its hash, merges it, and it is never sent again,
+/// never taken for out of sync.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs PostgreSQL"]
-async fn a_commit_s_lost_acknowledgement_is_given_again() {
+async fn a_commit_s_lost_acknowledgement_is_found_in_the_sequence() {
     let server = Server::spawn().await;
     let proxy = Proxy::spawn(server.addr).await;
     let (alice, bob) = (
@@ -860,11 +860,13 @@ async fn a_commit_s_lost_acknowledgement_is_given_again() {
     let before = alice_sync.sync.commits_sent().len();
     removals::check(&server.state, conversation).await.unwrap();
     until(
-        "the removal sent twice",
+        "the removal sent, its answer lost",
         Duration::from_secs(120),
-        || async { alice_sync.sync.commits_sent().len() >= before + 2 },
+        || async { alice_sync.sync.commits_sent().len() > before },
     )
     .await;
+    let bob_sync = start(&bob).await;
+    settled(&alice_sync, &bob_sync, conversation).await;
     let removal: Vec<_> = alice_sync.sync.commits_sent()[before..].to_vec();
     assert_eq!(proxy.dropped().len(), 1);
     assert_eq!(
@@ -872,11 +874,9 @@ async fn a_commit_s_lost_acknowledgement_is_given_again() {
             .iter()
             .map(|sent| sent.outcome.as_str())
             .collect::<Vec<_>>(),
-        ["unknown", "accepted"]
+        ["unknown"],
+        "found in the sequence, never sent again"
     );
-    assert_eq!(removal[0].hash, removal[1].hash, "the same bytes");
-    let bob_sync = start(&bob).await;
-    settled(&alice_sync, &bob_sync, conversation).await;
     assert!(
         outcomes(&alice_sync, FaultCommit::Resync).is_empty(),
         "never out of sync"

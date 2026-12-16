@@ -500,9 +500,9 @@ async fn a_reading_whose_keys_failed_is_tried_again() {
     stop(running.engine).await;
 }
 
-/// Its acknowledgement lost, the commit is sent again as the same bytes;
-/// the instance gives the original acknowledgement, and the commit, found
-/// in the sequence by its hash, is merged once.
+/// Its acknowledgement lost, the commit is not sent again before the
+/// sequence is read to its end: found there by its hash, it is merged once,
+/// never sent again.
 #[tokio::test(start_paused = true)]
 async fn a_commit_whose_acknowledgement_is_lost_is_merged_once() {
     let mut dm = Dm::new().await;
@@ -516,13 +516,17 @@ async fn a_commit_whose_acknowledgement_is_lost_is_merged_once() {
         .send(GatewayEvent::Sequenced(removal))
         .await
         .unwrap();
-    until("sent again", || async {
-        instance.submitted.lock().unwrap().len() == 2
+    until("sent", || async {
+        !instance.submitted.lock().unwrap().is_empty()
     })
     .await;
     until("merged", || async { pending(&dm).await.is_none() }).await;
-    let submitted = instance.submitted.lock().unwrap().clone();
-    assert_eq!(submitted[0].mls_commit, submitted[1].mls_commit);
+    tokio::time::sleep(Duration::from_secs(120)).await;
+    assert_eq!(
+        instance.submitted.lock().unwrap().len(),
+        1,
+        "found in the sequence, never sent again"
+    );
     let commits = instance
         .sequence
         .lock()
@@ -533,6 +537,108 @@ async fn a_commit_whose_acknowledgement_is_lost_is_merged_once() {
     assert_eq!(commits, 3, "the creation, Alice's update, this commit once");
     assert_eq!(kept_conversation(&dm).await.unwrap().cursor, 4);
     stop(running.engine).await;
+}
+
+/// No answer, and the instance did not take it: the sequence read to its
+/// end does not have it, so the commit is sent again, the same bytes, and
+/// merged once accepted.
+#[tokio::test(start_paused = true)]
+async fn a_commit_without_an_answer_not_taken_is_sent_again_after_the_reading() {
+    let mut dm = Dm::new().await;
+    updated(&mut dm).await;
+    let (running, instance) = running(&dm).await;
+    instance
+        .answers
+        .lock()
+        .unwrap()
+        .push_back(Err(RequestError::TimedOut));
+    let removal = dm.server_removes_bob();
+    instance.sequence.lock().unwrap().push(removal.clone());
+    running
+        .gateway
+        .send(GatewayEvent::Sequenced(removal))
+        .await
+        .unwrap();
+    until("sent again", || async {
+        instance.submitted.lock().unwrap().len() == 2
+    })
+    .await;
+    until("merged", || async { pending(&dm).await.is_none() }).await;
+    let submitted = instance.submitted.lock().unwrap().clone();
+    assert_eq!(submitted.len(), 2, "sent again once");
+    assert_eq!(submitted[0].mls_commit, submitted[1].mls_commit);
+    let requests: Vec<ClientPayload> = instance
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(_, payload)| payload.clone())
+        .collect();
+    let commits: Vec<usize> = (0..requests.len())
+        .filter(|at| matches!(requests[*at], ClientPayload::SubmitCommit(_)))
+        .collect();
+    assert!(
+        requests[commits[0]..commits[1]]
+            .iter()
+            .any(|payload| matches!(payload, ClientPayload::FetchMessages(_))),
+        "read before it was sent again"
+    );
+    stop(running.engine).await;
+}
+
+/// Row 9 of the crash points with the restart's first reading of the
+/// sequence not sent (`row_9_a_member_s_commit_accepted_its_answer_lost`
+/// failed so on the CI of 2dc093a): a member's commit accepted, the engine
+/// stopped before its acknowledgement was written. The commit is in the
+/// sequence: it is found there by its hash and merged, never sent again,
+/// even when the reading that finds it comes late.
+#[cfg(feature = "test-faults")]
+#[tokio::test(start_paused = true)]
+async fn a_commit_accepted_before_a_crash_waits_for_the_reading_that_finds_it() {
+    let mut dm = Dm::new().await;
+    updated(&mut dm).await;
+    let (running, instance) = running(&dm).await;
+    running
+        .engine
+        .crash_at(CrashPoint::CommitAccepted(FaultCommit::Member));
+    let removal = dm.server_removes_bob();
+    instance.sequence.lock().unwrap().push(removal.clone());
+    running
+        .gateway
+        .send(GatewayEvent::Sequenced(removal))
+        .await
+        .unwrap();
+    assert_eq!(
+        running.engine.crashed().await,
+        CrashPoint::CommitAccepted(FaultCommit::Member)
+    );
+    stop(running.engine).await;
+    assert!(
+        pending(&dm)
+            .await
+            .is_some_and(|pending| pending.seq.is_none())
+    );
+    assert_eq!(instance.submitted.lock().unwrap().len(), 1);
+
+    // At the restart, the first reading is not sent.
+    instance
+        .fetch_errors
+        .lock()
+        .unwrap()
+        .push_back(RequestError::NotSent);
+    let again = start(&dm, &instance);
+    *instance.gateway.lock().unwrap() = Some(again.gateway.clone());
+    again.gateway.send(connected(9)).await.unwrap();
+    until("found in the sequence and merged", || async {
+        pending(&dm).await.is_none()
+    })
+    .await;
+    assert_eq!(
+        instance.submitted.lock().unwrap().len(),
+        1,
+        "never sent again"
+    );
+    stop(again.engine).await;
 }
 
 /// The leaf's update, due after a join (invariant 7), refused `STALE_EPOCH`

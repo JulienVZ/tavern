@@ -3827,6 +3827,31 @@ async fn send_pending<I: Instance>(
         }
         return apply(shared, id, Trigger::PendingExpired).await;
     }
+    // A member's commit sent once already, its outcome unknown (no answer,
+    // or a restart before the answer was written): sent again only after
+    // a reading of the sequence that got to its end. The instance may have
+    // taken it: found there by its hash, it is merged and never sent again
+    // (row 9 of the crash points, its reading stopped short at a restart).
+    if pending.kind == CommitKind::Member && pending.first_sent.is_some() {
+        match catch_up(shared, id).await? {
+            Reading::End => {}
+            // Tried again, reading first again: never sent before a
+            // reading got to its end.
+            Reading::Short => {
+                shared.retry(id, Retry::Commit, Input::Flush);
+                return Ok(());
+            }
+            Reading::Stopped => return Ok(()),
+        }
+        let hash = pending.commit_hash;
+        let still = shared
+            .store
+            .transaction(move |transaction| kept::pending_commit(transaction, id))
+            .await?;
+        if !still.is_some_and(|still| still.seq.is_none() && still.commit_hash == hash) {
+            return Ok(());
+        }
+    }
     shared
         .store
         .transaction(move |transaction| {
