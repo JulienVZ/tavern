@@ -264,6 +264,15 @@ export interface TrustEvent {
   deviceId: string | null;
 }
 
+/** An alarm, lifted or not. */
+export interface AlarmItem {
+  kind: AlarmKind;
+  userId: string | null;
+  deviceId: string | null;
+  atMs: number;
+  lifted: boolean;
+}
+
 export type Theme = "light" | "dark" | "system";
 
 /** What the profile keeps of the interface's appearance. */
@@ -435,6 +444,8 @@ export const api = {
   storeReset: () => invoke<number | null>("store_reset"),
   /** Acknowledges the reset recorded, whatever the date shown. */
   acknowledgeStoreReset: () => invoke<void>("acknowledge_store_reset"),
+  /** The alarms of this account, lifted or not, oldest first. */
+  accountAlarms: () => invoke<AlarmItem[]>("account_alarms"),
   appearance: () => invoke<Appearance>("appearance"),
   setAppearance: (appearance: Appearance) => invoke<void>("set_appearance", { appearance }),
   copyText: (text: string) => invoke<void>("copy_text", { text }),

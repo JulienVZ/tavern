@@ -47,7 +47,6 @@ export const session = $state({
   /** This sign-in enrolled the device: explain the missing history. */
   showHistoryNotice: false,
   /** The local store of this device could not be opened and starts empty. */
-  showStoreResetNotice: false,
   /** Devices added to the account that the user has not acknowledged. */
   newDevices: [] as string[],
   /** The real-time connection is down. */
@@ -73,6 +72,12 @@ export const session = $state({
    * (the instance may have changed anything meanwhile) and each `reload`.
    */
   reloads: 0,
+  /** This computer's clock is off from the instance's: until the next connection. */
+  clockSkew: false,
+  /** The instance serves another key for this account than the one pinned. */
+  accountAlarm: false,
+  /** When this device's store was reset, if the user has not acknowledged it. */
+  storeResetAtMs: null as number | null,
 });
 
 /** Applies the result of `login` or `submit_totp`. */
@@ -83,7 +88,6 @@ export function applyLogin(result: LoginResult): void {
   }
   session.account = result.account;
   session.showHistoryNotice = result.newDevice;
-  session.showStoreResetNotice = result.storeReset;
   if (!session.knownHandles.includes(result.account.handle)) {
     session.knownHandles.push(result.account.handle);
   }
@@ -106,7 +110,9 @@ export function signedOut(reason: MessageKey | null, params?: Record<string, str
   session.registration = null;
   session.newDevices = [];
   session.showHistoryNotice = false;
-  session.showStoreResetNotice = false;
+  session.clockSkew = false;
+  session.accountAlarm = false;
+  session.storeResetAtMs = null;
   session.securityNotices = [];
   session.offline = false;
   session.endedMessage =
@@ -142,6 +148,8 @@ export function handleGatewayEvent(event: GatewayEvent): void {
   switch (event.type) {
     case "connected":
       session.offline = false;
+      // Told again by the next `ClockSkew` if it still holds.
+      session.clockSkew = false;
       session.reloads += 1;
       addNewDevices(event.newDevices);
       // The instance lists everything this device has not acknowledged.
@@ -199,6 +207,10 @@ export async function guarded<T>(
     return { ok: true, value: await action() };
   } catch (thrown: unknown) {
     const error = toCommandError(thrown);
+    if (error.code === "unreachable" && session.account !== null) {
+      // Until the next connection says otherwise.
+      session.offline = true;
+    }
     if (error.code === "session_ended" || error.code === "not_signed_in") {
       void api.sessionEnded().catch(() => undefined);
       signedOut("ended.invalid");

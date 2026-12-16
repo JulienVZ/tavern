@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // @vitest-environment jsdom
-import { fireEvent, render, screen } from "@testing-library/svelte";
+import { fireEvent, render, screen, within } from "@testing-library/svelte";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { SecurityNotice } from "../lib/api";
@@ -34,13 +34,17 @@ beforeEach(() => {
   };
   session.newDevices = [];
   session.securityNotices = [];
-  session.showStoreResetNotice = false;
   session.instanceWentBack = false;
   session.offline = false;
+  session.clockSkew = false;
+  session.accountAlarm = false;
+  session.storeResetAtMs = null;
   session.endedMessage = null;
   onCommand("devices", () => []);
   onCommand("session_ended", () => undefined);
   onCommand("friends", () => ({ friends: [], received: [], sent: [], blocked: [] }));
+  onCommand("account_alarms", () => []);
+  onCommand("store_reset", () => null);
 });
 
 describe("the top of the window", () => {
@@ -145,6 +149,35 @@ describe("an instance gone back", () => {
 
     expect(await screen.findByText(/went back to an earlier backup/)).toBeTruthy();
     expect(screen.queryByText(/Connection lost/)).toBeNull();
+  });
+
+  it("offers to erase this device, after a confirmation", async () => {
+    onCommand("erase_device", () => true);
+    session.instanceWentBack = true;
+    render(Home);
+    await fireEvent.click(screen.getByRole("button", { name: "Erase this device" }));
+    const dialog = screen.getByRole("alertdialog");
+    expect(callsTo("erase_device")).toEqual([]);
+    await fireEvent.click(within(dialog).getByRole("button", { name: "Erase this device" }));
+
+    expect(callsTo("erase_device")).toHaveLength(1);
+    await vi.waitFor(() => {
+      expect(session.account).toBeNull();
+    });
+  });
+
+  it("says why the device could not be erased", async () => {
+    onCommand("erase_device", () => {
+      throw { code: "unreachable" };
+    });
+    session.instanceWentBack = true;
+    render(Home);
+    await fireEvent.click(screen.getByRole("button", { name: "Erase this device" }));
+    await fireEvent.click(
+      within(screen.getByRole("alertdialog")).getByRole("button", { name: "Erase this device" }),
+    );
+    expect(await screen.findByText(/The instance cannot be reached/)).toBeTruthy();
+    expect(session.account).not.toBeNull();
   });
 });
 
@@ -267,13 +300,83 @@ describe("acknowledging new devices", () => {
   });
 });
 
-describe("a local store that could not be opened", () => {
-  it("is explained until dismissed", async () => {
-    session.showStoreResetNotice = true;
+describe("a store reset", () => {
+  it("is shown until acknowledged, then read again", async () => {
+    let reset: number | null = 1_700_000_000_000;
+    onCommand("store_reset", () => reset);
+    onCommand("acknowledge_store_reset", () => {
+      reset = null;
+    });
     render(Home);
 
-    expect(screen.getByText("The local data of this device could not be opened")).toBeTruthy();
-    await fireEvent.click(screen.getByRole("button", { name: "I understand" }));
-    expect(session.showStoreResetNotice).toBe(false);
+    expect(await screen.findByText("Local data reset")).toBeTruthy();
+    await fireEvent.click(screen.getByRole("button", { name: "Understood" }));
+    expect(callsTo("acknowledge_store_reset")).toHaveLength(1);
+    await vi.waitFor(() => {
+      expect(screen.queryByText("Local data reset")).toBeNull();
+    });
+  });
+
+  it("stays when the acknowledgement fails, with why", async () => {
+    onCommand("store_reset", () => 1_700_000_000_000);
+    onCommand("acknowledge_store_reset", () => {
+      throw { code: "local_store_unavailable" };
+    });
+    render(Home);
+    await fireEvent.click(await screen.findByRole("button", { name: "Understood" }));
+    expect(await screen.findByText(/data on this computer cannot be opened/)).toBeTruthy();
+    expect(screen.getByText("Local data reset")).toBeTruthy();
+  });
+});
+
+describe("the account's alarm", () => {
+  it("is shown while an alarm is open", async () => {
+    onCommand("account_alarms", () => [
+      { kind: "own_identity_changed", userId: null, deviceId: null, atMs: 1, lifted: false },
+    ]);
+    render(Home);
+    expect(await screen.findByText("Account alarm")).toBeTruthy();
+    expect(screen.getByText("Account alarm").closest("section")?.getAttribute("role")).toBe("alert");
+  });
+
+  it("is not shown once lifted", async () => {
+    onCommand("account_alarms", () => [
+      { kind: "own_identity_changed", userId: null, deviceId: null, atMs: 1, lifted: true },
+    ]);
+    render(Home);
+    await vi.waitFor(() => {
+      expect(callsTo("account_alarms")).toHaveLength(1);
+    });
+    expect(screen.queryByText("Account alarm")).toBeNull();
+  });
+});
+
+describe("the clock", () => {
+  it("is shown off until the next connection", async () => {
+    session.clockSkew = true;
+    render(Home);
+    expect(screen.getByText("This computer's clock is off")).toBeTruthy();
+  });
+});
+
+describe("the connection's state", () => {
+  it("is lost when a command cannot reach the instance, until the next connection", async () => {
+    let reachable = false;
+    onCommand("friends", () => {
+      if (!reachable) {
+        throw { code: "unreachable" };
+      }
+      return { friends: [], received: [], sent: [], blocked: [] };
+    });
+    render(Home);
+    expect(await screen.findByText("Connection lost")).toBeTruthy();
+    reachable = true;
+
+    session.clockSkew = true;
+    handleGatewayEvent({ type: "connected", newDevices: [], securityNotices: [] });
+    await vi.waitFor(() => {
+      expect(screen.queryByText("Connection lost")).toBeNull();
+    });
+    expect(session.clockSkew).toBe(false);
   });
 });

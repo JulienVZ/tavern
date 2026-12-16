@@ -74,7 +74,6 @@ describe("the accounts known on this computer", () => {
     expect(callsTo("login")).toHaveLength(1);
     expect(session.knownHandles).toEqual(["bob"]);
     expect(session.showHistoryNotice).toBe(true);
-    expect(session.showStoreResetNotice).toBe(false);
   });
 });
 

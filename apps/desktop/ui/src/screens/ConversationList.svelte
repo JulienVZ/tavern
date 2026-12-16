@@ -1,6 +1,7 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
 <!-- The conversations of the panel (task 12): latest activity first. -->
 <script lang="ts">
+  import { banner } from "../lib/banner";
   import { excerpt, initial, peerName } from "../lib/conversation";
   import { conversations } from "../lib/conversations.svelte";
   import { errorMessage, t } from "../lib/i18n";
@@ -24,6 +25,7 @@
     <ul class="list">
       {#each conversations.list as item (item.conversation.conversationId)}
         {@const name = peerName(item.conversation)}
+        {@const state = banner(item.conversation)}
         {@const selected =
           nav.view === "conversations" && nav.conversation === item.conversation.conversationId}
         <li>
@@ -43,9 +45,13 @@
                 {/if}
               </span>
               <span class="line">
-                <span class="excerpt">
-                  {item.last === null ? "" : excerpt(item.last, session.account?.userId)}
-                </span>
+                {#if state !== null && state.pill !== null}
+                  <span class="pill {state.level}">{t(`pill.${state.pill}`)}</span>
+                {:else}
+                  <span class="excerpt">
+                    {item.last === null ? "" : excerpt(item.last, session.account?.userId)}
+                  </span>
+                {/if}
                 {#if item.unread > 0}
                   <span class="badge count" aria-hidden="true">{item.unread}</span>
                   <span class="visually-hidden">{t("list.unread", { count: item.unread })}</span>
@@ -133,6 +139,43 @@
     flex: none;
     font-size: 0.8125rem;
     color: var(--text-2);
+  }
+
+  /* The state of a conversation in place of its excerpt, in its level's colours. */
+  .pill {
+    overflow: hidden;
+    padding: 0 0.5rem;
+    font-size: 0.75rem;
+    font-weight: 600;
+    line-height: 1.25rem;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    border: 1px solid;
+    border-radius: 999px;
+  }
+
+  .pill.alarm {
+    color: var(--alarm-text);
+    background: var(--alarm-tint);
+    border-color: var(--alarm-border);
+  }
+
+  .pill.warn {
+    color: var(--warn-text);
+    background: var(--warn-tint);
+    border-color: var(--warn-border);
+  }
+
+  .pill.info {
+    color: var(--info-text);
+    background: var(--info-tint);
+    border-color: var(--info-border);
+  }
+
+  .pill.neutral {
+    color: var(--text-2);
+    background: var(--surface);
+    border-color: var(--border);
   }
 
   .excerpt {

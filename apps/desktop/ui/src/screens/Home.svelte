@@ -1,11 +1,19 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
 <script lang="ts">
   import { api, type CommandError, type SecurityNotice } from "../lib/api";
+  import Banner from "../lib/Banner.svelte";
+  import ConfirmDialog from "../lib/ConfirmDialog.svelte";
   import {
     forgetConversations,
     refreshConversations,
     totalUnread,
   } from "../lib/conversations.svelte";
+  import {
+    acknowledgeStoreReset,
+    eraseThisDevice,
+    refreshAccountAlarm,
+    refreshStoreReset,
+  } from "../lib/device.svelte";
   import { forgetFriends, friends, refreshFriends } from "../lib/friends.svelte";
   import { errorMessage, formatDate, t } from "../lib/i18n";
   import { nav, openSettings, show, type View } from "../lib/nav.svelte";
@@ -17,6 +25,20 @@
 
   /** An acknowledgement that the instance did not receive. */
   let error = $state<CommandError | null>(null);
+  /** Erasing this device, the way out of an instance gone back, awaits confirmation. */
+  let erasing = $state(false);
+  let working = $state(false);
+
+  async function erase(): Promise<void> {
+    erasing = false;
+    working = true;
+    error = await eraseThisDevice();
+    working = false;
+  }
+
+  async function acknowledgeReset(): Promise<void> {
+    error = await acknowledgeStoreReset();
+  }
 
   /** The instance's address without its scheme, as the user reads it. */
   const host = $derived(session.instanceUrl.replace(/^https?:\/\//, "").replace(/\/$/, ""));
@@ -68,6 +90,8 @@
     void session.reloads;
     void refreshFriends();
     void refreshConversations();
+    void refreshAccountAlarm();
+    void refreshStoreReset();
   });
   $effect(() => () => {
     forgetFriends();
@@ -86,11 +110,13 @@
   const banners = $derived(
     session.serverOutdated ||
       session.instanceWentBack ||
+      session.accountAlarm ||
       session.offline ||
+      session.clockSkew ||
+      session.storeResetAtMs !== null ||
       session.newDevices.length > 0 ||
       session.securityNotices.length > 0 ||
       error !== null ||
-      session.showStoreResetNotice ||
       session.showHistoryNotice,
   );
 </script>
@@ -99,13 +125,41 @@
   <div class="window">
     {#if banners}
       <div class="banners stack">
-        {#if session.serverOutdated}
-          <p class="alert warn" role="status">{t("instance.outdated")}</p>
-        {/if}
         {#if session.instanceWentBack}
-          <p class="alert error" role="alert">{t("home.instance_went_back")}</p>
-        {:else if session.offline}
-          <p class="alert warn" role="status">{t("home.connection.offline")}</p>
+          <Banner level="alarm" title={t("global.went_back.title")} body={t("global.went_back.body")}>
+            {#snippet actions()}
+              <button type="button" disabled={working} onclick={() => (erasing = true)}>
+                {t("devices.erase.submit")}
+              </button>
+            {/snippet}
+          </Banner>
+        {/if}
+        {#if session.accountAlarm}
+          <Banner
+            level="alarm"
+            title={t("global.account_alarm.title")}
+            body={t("global.account_alarm.body")}
+          />
+        {/if}
+        {#if session.offline && !session.instanceWentBack}
+          <Banner level="warn" title={t("global.offline.title")} body={t("global.offline.body")} />
+        {/if}
+        {#if session.clockSkew}
+          <Banner level="warn" title={t("global.clock.title")} body={t("global.clock.body")} />
+        {/if}
+        {#if session.storeResetAtMs !== null}
+          <Banner
+            level="info"
+            title={t("global.store_reset.title")}
+            body={t("global.store_reset.body")}
+          >
+            {#snippet actions()}
+              <button type="button" onclick={acknowledgeReset}>{t("global.store_reset.ack")}</button>
+            {/snippet}
+          </Banner>
+        {/if}
+        {#if session.serverOutdated}
+          <Banner level="warn" title={t("instance.outdated")} />
         {/if}
 
         {#if session.newDevices.length > 0}
@@ -138,18 +192,6 @@
 
         {#if error !== null}
           <p class="alert error" role="alert">{errorMessage(error)}</p>
-        {/if}
-
-        {#if session.showStoreResetNotice}
-          <section class="alert warn stack" role="alert" aria-labelledby="storereset-title">
-            <h2 id="storereset-title">{t("storereset.title")}</h2>
-            <p>{t("storereset.body")}</p>
-            <div>
-              <button type="button" onclick={() => (session.showStoreResetNotice = false)}>
-                {t("history.dismiss")}
-              </button>
-            </div>
-          </section>
         {/if}
 
         {#if session.showHistoryNotice}
@@ -262,6 +304,16 @@
       </main>
     </div>
   </div>
+{/if}
+
+{#if erasing}
+  <ConfirmDialog
+    title={t("devices.erase")}
+    message={t("devices.erase.confirm")}
+    confirmLabel={t("devices.erase.submit")}
+    onconfirm={erase}
+    oncancel={() => (erasing = false)}
+  />
 {/if}
 
 <style>

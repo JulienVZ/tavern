@@ -24,13 +24,16 @@
   --alarm-tint: #3a1517;
   --alarm-text: #fecaca;
   --alarm-button: #dc2626;
-  --warn-tint: #33270c;
+  --alarm-border: #7f1d1d;
+  --warn-tint: #2b200a;
   --warn-text: #fde68a;
   --warn-button: #b45309;
+  --warn-border: #78350f;
   --warn-dot: #f59e0b;
   --info-tint: #102341;
   --info-text: #bfdbfe;
   --info-button: #2563eb;
+  --info-border: #1e3a8a;
   --neutral-dot: #8f96a3;
 }
 
@@ -52,13 +55,16 @@
   --alarm-tint: #fef3f2;
   --alarm-text: #7a271a;
   --alarm-button: #b42318;
+  --alarm-border: #f4b4ae;
   --warn-tint: #fffbeb;
   --warn-text: #78350f;
   --warn-button: #92400e;
+  --warn-border: #fcd34d;
   --warn-dot: #92400e;
   --info-tint: #eff6ff;
   --info-text: #1e3a8a;
   --info-button: #1e40af;
+  --info-border: #bfdbfe;
   --neutral-dot: #6b7280;
 }
 

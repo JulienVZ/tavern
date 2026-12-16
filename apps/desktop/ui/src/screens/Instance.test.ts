@@ -38,7 +38,6 @@ beforeEach(() => {
   session.screen = "instance";
   session.instanceUrl = "";
   session.account = null;
-  session.showStoreResetNotice = false;
 });
 
 async function connect(): Promise<void> {
@@ -69,7 +68,6 @@ describe("connecting to an instance", () => {
       expect(session.screen).toBe("home");
     });
     expect(session.account).toEqual(ANN);
-    expect(session.showStoreResetNotice).toBe(true);
   });
 
   it("says that a device revoked while it was away was erased", async () => {

@@ -67,9 +67,20 @@ const both: [string, string, number][] = [
   ["--on-accent", "--warn-button", TEXT],
   ["--info-text", "--info-tint", TEXT],
   ["--on-accent", "--info-button", TEXT],
+  // The banners (task 12, plan §3) and the list's pills: each level's text on
+  // its tint (above), white on its button (above), and the graphic elements
+  // that carry its level: the dot and the button, on the tint. A neutral
+  // banner and its pill are text and quieter text on the surface (above), its
+  // dot on the surface. A secondary action is the level's text on the tint.
+  // Borders only frame the tint, which already sets the banner apart: they
+  // carry nothing and need no ratio (WCAG 1.4.11).
+  ["--alarm-button", "--alarm-tint", GRAPHIC],
+  ["--warn-button", "--warn-tint", GRAPHIC],
+  ["--info-button", "--info-tint", GRAPHIC],
+  ["--neutral-dot", "--surface", GRAPHIC],
+  ["--accent", "--surface", GRAPHIC],
   // Graphic elements: the active tab's underline, the radio button, the
   // border of a message not sent, the warning's dot.
-  ["--accent", "--surface", GRAPHIC],
   ["--accent", "--bg", GRAPHIC],
   ["--alarm-button", "--surface", GRAPHIC],
   ["--warn-dot", "--warn-tint", GRAPHIC],

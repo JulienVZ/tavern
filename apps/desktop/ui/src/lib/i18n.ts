@@ -83,6 +83,96 @@ const en = {
   "composer.send": "Send",
   "composer.bytes": "{used} / {max} bytes",
   "composer.blocked": "Nothing can be sent in this conversation.",
+  "composer.waiting": "Your messages will go once the conversation is ready.",
+
+  "banner.alarm_identity.title": "Security alarm",
+  "banner.alarm_identity.body": "{name}'s key changed. Nothing is sent or read until you decide.",
+  "banner.alarm_device.title": "Security alarm",
+  "banner.alarm_device.body":
+    "A device of {name} changed its key. Nothing is sent or read until you decide.",
+  "banner.alarm_other.title": "Security alarm",
+  "banner.alarm_other.body":
+    "The instance let an invalid operation through. Nothing is sent or read until the alarm is lifted.",
+  "banner.broken.title": "Broken conversation",
+  "banner.broken.body": "Too many desynchronisations. Try to repair it.",
+  "banner.broken_retry_failed.title": "Broken conversation",
+  "banner.broken_retry_failed.body":
+    "The new attempt failed. What remains is to recreate it; messages may be missing for the others.",
+  "banner.instance_too_old.title": "Instance too old",
+  "banner.instance_too_old.body": "Read only until the administrator updates the instance.",
+  "banner.continued.title": "Conversation continued",
+  "banner.continued.body": "After the instance was restored, this conversation continues elsewhere.",
+  "banner.read_only.title": "Read only",
+  "banner.read_only.body": "You are no longer friends: you can read, not write.",
+  "banner.client_outdated.title": "Client to update",
+  "banner.client_outdated.body":
+    "A device of this conversation uses a later version of Tavern. Without an update, messages will be lost from {date}.",
+  "banner.client_outdated.body_undated":
+    "A device of this conversation uses a later version of Tavern.",
+  "banner.keys_unavailable.title": "Key unavailable",
+  "banner.keys_unavailable.body":
+    "This device has no trusted key for {name} yet. The conversation waits.",
+  "banner.waiting_instance_identity.title": "Waiting for the instance",
+  "banner.waiting_instance_identity.body":
+    "You kept {name}'s pinned key. The instance still serves another key: the recreation waits until it serves the right one again.",
+  "banner.waiting_instance_device.title": "Waiting for the instance",
+  "banner.waiting_instance_device.body":
+    "You kept the pinned key of a device of {name}. The instance still serves another key for that device: the recreation waits.",
+  "banner.recreating_pinned.title": "Preparing…",
+  "banner.recreating_pinned.body": "Recreating with the pinned keys.",
+  "banner.creation_failed.title": "Could not create",
+  "banner.creation_failed.body": "The conversation with {name} could not be created.",
+  "banner.being_removed.title": "Preparing…",
+  "banner.being_removed.body":
+    "Leaving the group: reading the last messages, then joining again.",
+  "banner.unjoinable.title": "Cannot join",
+  "banner.unjoinable.body":
+    "This device cannot join the conversation for now; it waits for another device to recreate it.",
+  "banner.outside.title": "Preparing…",
+  "banner.outside.body": "Outside the group: joining again.",
+  "banner.needs_recreation.title": "Preparing…",
+  "banner.needs_recreation.body": "Recreating the encrypted group.",
+  "banner.preparing.title": "Preparing…",
+  "banner.preparing.body": "Connecting to the encrypted group.",
+  "banner.no_device.title": "{name} has no device in this conversation yet",
+  "banner.no_device.body":
+    "Their devices will join it at their next connection. Messages sent before will not reach them.",
+  "banner.stalled": "Operations keep failing on this device.",
+  "banner.done.retry": "Trying again.",
+  "banner.done.recreate": "Recreating the conversation.",
+  "banner.action.view_trust": "View",
+  "banner.action.retry_resync": "Retry",
+  "banner.action.recreate": "Recreate",
+  "banner.action.open_continuation": "Open the continuation",
+  "banner.action.retry_creation": "Retry",
+  "banner.recreate.title": "Recreate the conversation?",
+  "banner.recreate.confirm":
+    "A new encrypted group is created. Messages sent just before may be missing for the others.",
+  "pill.alarm": "Security alarm",
+  "pill.broken": "Broken conversation",
+  "pill.instance_too_old": "Instance too old",
+  "pill.read_only": "Read only",
+  "pill.client_outdated": "Client to update",
+  "pill.keys_unavailable": "Key unavailable",
+  "pill.waiting_instance": "Waiting for the instance",
+  "pill.preparing": "Preparing…",
+  "pill.creation_failed": "Could not create",
+  "pill.unjoinable": "Cannot join",
+
+  "global.went_back.title": "The instance went back to an earlier backup",
+  "global.went_back.body":
+    "Nothing is sent or received any more. Tell the instance's administrator. The only way out: erase this device, then sign in again.",
+  "global.account_alarm.title": "Account alarm",
+  "global.account_alarm.body":
+    "The instance serves another key for your own account. Tell the administrator, and mark no safety number as verified while the alarm is open.",
+  "global.offline.title": "Connection lost",
+  "global.offline.body": "Reconnecting… Your messages will go as soon as the connection is back.",
+  "global.clock.title": "This computer's clock is off",
+  "global.clock.body": "Set the time right: the instance refuses some operations while it is wrong.",
+  "global.store_reset.title": "Local data reset",
+  "global.store_reset.body":
+    "Your friends' keys were pinned again. Compare the safety numbers again.",
+  "global.store_reset.ack": "Understood",
 
   "friends.title": "Friends",
   "friends.add.title": "Add a friend",
@@ -208,18 +298,12 @@ const en = {
   "home.signed_in_as": "Signed in as {name} (@{handle})",
   "home.admin_badge": "Administrator",
   "home.logout": "Sign out",
-  "home.connection.offline": "Connection lost. Reconnecting…",
-  "home.instance_went_back":
-    "The instance went back to an earlier backup than this device knows. Nothing is sent or received any more. Tell the instance's administrator. To start again: “Sign out and erase this device”, then sign in again.",
 
   "history.title": "This device starts without message history",
   "history.body":
     "Messages are end-to-end encrypted: the instance cannot read them, so it cannot hand them to a new device. This device will only see what is sent from now on. Earlier messages stay on your other devices.",
   "history.dismiss": "I understand",
 
-  "storereset.title": "The local data of this device could not be opened",
-  "storereset.body":
-    "The instance no longer has its part of this device's key, for instance because an old backup was restored. This device starts again without local history. Your other devices keep theirs.",
 
   "auth.known.title": "Accounts on this computer",
   "auth.known.hint":
@@ -513,6 +597,100 @@ const fr: Catalogue = {
   "composer.send": "Envoyer",
   "composer.bytes": "{used} / {max} octets",
   "composer.blocked": "Rien ne peut être envoyé dans cette conversation.",
+  "composer.waiting": "Vos messages partiront dès que la conversation sera prête.",
+
+  "banner.alarm_identity.title": "Alarme de sécurité",
+  "banner.alarm_identity.body":
+    "La clé de {name} a changé. Rien n'est envoyé ni lu tant que vous n'avez pas décidé.",
+  "banner.alarm_device.title": "Alarme de sécurité",
+  "banner.alarm_device.body":
+    "Un appareil de {name} a changé de clé. Rien n'est envoyé ni lu tant que vous n'avez pas décidé.",
+  "banner.alarm_other.title": "Alarme de sécurité",
+  "banner.alarm_other.body":
+    "L'instance a laissé passer une opération invalide. Rien n'est envoyé ni lu tant que l'alarme n'est pas levée.",
+  "banner.broken.title": "Conversation cassée",
+  "banner.broken.body": "Trop de désynchronisations. Réessayez de la réparer.",
+  "banner.broken_retry_failed.title": "Conversation cassée",
+  "banner.broken_retry_failed.body":
+    "Le nouvel essai a échoué. Il reste à la recréer ; des messages peuvent manquer chez les autres.",
+  "banner.instance_too_old.title": "Instance trop ancienne",
+  "banner.instance_too_old.body":
+    "Lecture seule tant que l'administrateur n'a pas mis l'instance à jour.",
+  "banner.continued.title": "Conversation continuée",
+  "banner.continued.body":
+    "Après la restauration de l'instance, cette conversation continue ailleurs.",
+  "banner.read_only.title": "Lecture seule",
+  "banner.read_only.body": "Vous n'êtes plus amis : vous pouvez relire, plus écrire.",
+  "banner.client_outdated.title": "Client à mettre à jour",
+  "banner.client_outdated.body":
+    "Un appareil de cette conversation utilise une version plus récente de Tavern. Sans mise à jour, des messages seront perdus à partir du {date}.",
+  "banner.client_outdated.body_undated":
+    "Un appareil de cette conversation utilise une version plus récente de Tavern.",
+  "banner.keys_unavailable.title": "Clé indisponible",
+  "banner.keys_unavailable.body":
+    "Cet appareil n'a pas encore de clé de confiance pour {name}. La conversation attend.",
+  "banner.waiting_instance_identity.title": "En attente de l'instance",
+  "banner.waiting_instance_identity.body":
+    "Vous avez gardé la clé épinglée de {name}. L'instance sert encore une autre clé : la recréation attend qu'elle serve de nouveau la bonne.",
+  "banner.waiting_instance_device.title": "En attente de l'instance",
+  "banner.waiting_instance_device.body":
+    "Vous avez gardé la clé épinglée d'un appareil de {name}. L'instance sert encore une autre clé pour cet appareil : la recréation attend.",
+  "banner.recreating_pinned.title": "Préparation…",
+  "banner.recreating_pinned.body": "Recréation avec les clés épinglées en cours.",
+  "banner.creation_failed.title": "Création impossible",
+  "banner.creation_failed.body": "La conversation avec {name} n'a pas pu être créée.",
+  "banner.being_removed.title": "Préparation…",
+  "banner.being_removed.body":
+    "Retrait du groupe en cours : lecture des derniers messages, puis nouvelle jonction.",
+  "banner.unjoinable.title": "Jonction impossible",
+  "banner.unjoinable.body":
+    "Cet appareil ne peut pas rejoindre la conversation pour l'instant ; il attend qu'un autre appareil la recrée.",
+  "banner.outside.title": "Préparation…",
+  "banner.outside.body": "Hors du groupe : nouvelle jonction en cours.",
+  "banner.needs_recreation.title": "Préparation…",
+  "banner.needs_recreation.body": "Recréation du groupe chiffré en cours.",
+  "banner.preparing.title": "Préparation…",
+  "banner.preparing.body": "Connexion au groupe chiffré en cours.",
+  "banner.no_device.title": "{name} n'a encore aucun appareil dans cette conversation",
+  "banner.no_device.body":
+    "Ses appareils la rejoindront à leur prochaine connexion. Les messages envoyés avant ne leur parviendront pas.",
+  "banner.stalled": "Les opérations échouent sur cet appareil.",
+  "banner.done.retry": "Nouvel essai en cours.",
+  "banner.done.recreate": "Recréation de la conversation en cours.",
+  "banner.action.view_trust": "Voir",
+  "banner.action.retry_resync": "Réessayer",
+  "banner.action.recreate": "Recréer",
+  "banner.action.open_continuation": "Ouvrir la suite",
+  "banner.action.retry_creation": "Réessayer",
+  "banner.recreate.title": "Recréer la conversation ?",
+  "banner.recreate.confirm":
+    "Un nouveau groupe chiffré est créé. Des messages envoyés juste avant peuvent manquer chez les autres.",
+  "pill.alarm": "Alarme de sécurité",
+  "pill.broken": "Conversation cassée",
+  "pill.instance_too_old": "Instance trop ancienne",
+  "pill.read_only": "Lecture seule",
+  "pill.client_outdated": "Client à mettre à jour",
+  "pill.keys_unavailable": "Clé indisponible",
+  "pill.waiting_instance": "En attente de l'instance",
+  "pill.preparing": "Préparation…",
+  "pill.creation_failed": "Création impossible",
+  "pill.unjoinable": "Jonction impossible",
+
+  "global.went_back.title": "L'instance est revenue en arrière",
+  "global.went_back.body":
+    "Plus rien n'est envoyé ni reçu. Prévenez l'administrateur de l'instance. Seule sortie : effacer cet appareil, puis vous reconnecter.",
+  "global.account_alarm.title": "Alarme du compte",
+  "global.account_alarm.body":
+    "L'instance sert une autre clé pour votre propre compte. Prévenez l'administrateur, et ne marquez aucun numéro comme vérifié tant que l'alarme est ouverte.",
+  "global.offline.title": "Connexion perdue",
+  "global.offline.body": "Reconnexion… Vos messages partiront dès le retour de la connexion.",
+  "global.clock.title": "L'horloge de cet ordinateur est décalée",
+  "global.clock.body":
+    "Remettez l'heure à jour : l'instance refuse certaines opérations tant qu'elle est fausse.",
+  "global.store_reset.title": "Données locales réinitialisées",
+  "global.store_reset.body":
+    "Les clés de vos amis ont été épinglées de nouveau. Comparez de nouveau les numéros de sécurité.",
+  "global.store_reset.ack": "Compris",
 
   "friends.title": "Amis",
   "friends.add.title": "Ajouter un ami",
@@ -640,18 +818,12 @@ const fr: Catalogue = {
   "home.signed_in_as": "Connecté en tant que {name} (@{handle})",
   "home.admin_badge": "Administrateur",
   "home.logout": "Se déconnecter",
-  "home.connection.offline": "Connexion perdue. Reconnexion…",
-  "home.instance_went_back":
-    "L'instance est revenue à une sauvegarde plus ancienne que ce que cet appareil connaît. Plus rien n'est envoyé ni reçu. Prévenez l'administrateur de l'instance. Pour repartir : « Se déconnecter et effacer cet appareil », puis reconnectez-vous.",
 
   "history.title": "Cet appareil démarre sans historique de messages",
   "history.body":
     "Les messages sont chiffrés de bout en bout : l'instance ne peut pas les lire, elle ne peut donc pas les transmettre à un nouvel appareil. Cet appareil ne verra que ce qui est envoyé à partir de maintenant. Les messages précédents restent sur vos autres appareils.",
   "history.dismiss": "J'ai compris",
 
-  "storereset.title": "Les données locales de cet appareil n'ont pas pu être ouvertes",
-  "storereset.body":
-    "L'instance n'a plus sa part de la clé de cet appareil, par exemple parce qu'une ancienne sauvegarde a été restaurée. Cet appareil repart sans historique local. Vos autres appareils gardent le leur.",
 
   "auth.known.title": "Comptes sur cet ordinateur",
   "auth.known.hint":

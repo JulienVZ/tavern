@@ -75,6 +75,22 @@ describe("the list", () => {
     expect(screen.getByRole("button", { name: /^Bob/ }).getAttribute("aria-current")).toBe("page");
   });
 
+  it("shows a conversation's state in place of its excerpt", async () => {
+    list = [
+      {
+        conversation: info({ state: "broken_by_alarm", openAlarms: ["identity_changed"] }),
+        last: text(4, "hidden", now),
+        unread: 0,
+      },
+    ];
+    render(ConversationList);
+    await refreshConversations();
+    const row = await screen.findByRole("button", { name: /^Bob/ });
+    expect(row.textContent).toContain("Security alarm");
+    expect(row.textContent).not.toContain("hidden");
+    expect(row.querySelector(".pill")?.className).toContain("alarm");
+  });
+
   it("says when there is none", async () => {
     list = [];
     render(ConversationList);

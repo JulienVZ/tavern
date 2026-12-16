@@ -280,3 +280,86 @@ describe("a message of this device", () => {
     expect(await screen.findByText(/can no longer be sent/)).toBeTruthy();
   });
 });
+
+describe("the banner", () => {
+  it("shows the state of the conversation under its header", async () => {
+    shown = info({ readOnly: true });
+    await open();
+    const banner = screen.getByText("Read only").closest("section") as HTMLElement;
+    expect(banner.textContent).toContain("You are no longer friends: you can read, not write.");
+    expect(banner.getAttribute("role")).toBe("status");
+  });
+
+  it("names the other user, and announces an alarm at once", async () => {
+    shown = info({ state: "broken_by_alarm", openAlarms: ["identity_changed"] });
+    await open();
+    const banner = screen.getByText("Security alarm").closest("section") as HTMLElement;
+    expect(banner.getAttribute("role")).toBe("alert");
+    expect(banner.textContent).toContain("Bob's key changed.");
+  });
+
+  it("gives the date from which messages are lost, when known", async () => {
+    shown = info({ clientOutdatedSinceMs: 1, messagesLostFromMs: Date.UTC(2027, 0, 14, 12) });
+    await open();
+    expect(screen.getByText(/messages will be lost from .*2027/)).toBeTruthy();
+  });
+
+  it("retries a broken conversation", async () => {
+    onCommand("retry_conversation", () => undefined);
+    shown = info({ state: "broken_by_resyncs" });
+    await open();
+    await fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(callsTo("retry_conversation")).toEqual([{ conversationId: DM }]);
+    expect(await screen.findByText("Trying again.")).toBeTruthy();
+  });
+
+  it("recreates it once confirmed, after the retry failed", async () => {
+    onCommand("recreate_conversation", () => undefined);
+    shown = info({ state: "broken_by_resyncs", resyncRetry: "failed" });
+    await open();
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+    await fireEvent.click(screen.getByRole("button", { name: "Recreate" }));
+    const dialog = screen.getByRole("alertdialog");
+    expect(dialog.textContent).toContain("may be missing for the others");
+    expect(callsTo("recreate_conversation")).toEqual([]);
+    await fireEvent.click(within(dialog).getByRole("button", { name: "Recreate" }));
+    expect(callsTo("recreate_conversation")).toEqual([{ conversationId: DM }]);
+  });
+
+  it("shows a refused retry", async () => {
+    onCommand("retry_creation", () => {
+      throw { code: "unreachable" };
+    });
+    shown = info({ state: "no_group", creationFailed: true });
+    await open();
+    await fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(callsTo("retry_creation")).toEqual([{ conversationId: DM }]);
+    expect(await screen.findByText(/The instance cannot be reached/)).toBeTruthy();
+  });
+
+  it("opens the continuation", async () => {
+    shown = info({ continuedBy: "00000000-0000-7000-8000-00000000c00a" });
+    await open();
+    await fireEvent.click(screen.getByRole("button", { name: "Open the continuation" }));
+    expect(nav.conversation).toBe("00000000-0000-7000-8000-00000000c00a");
+  });
+
+  it("says when operations keep failing, with or without a banner", async () => {
+    shown = info({ stalled: true });
+    await open();
+    expect(screen.getByText("Operations keep failing on this device.")).toBeTruthy();
+  });
+
+  it("lets messages wait while the group is prepared", async () => {
+    shown = info({ state: "joining", memberDevices: null });
+    await open();
+    expect(screen.getByText("Preparing…")).toBeTruthy();
+    expect(screen.getByLabelText("Message to Bob").hasAttribute("disabled")).toBe(false);
+    expect(screen.getByText("Your messages will go once the conversation is ready.")).toBeTruthy();
+  });
+
+  it("shows nothing in a joined conversation with nothing to say", async () => {
+    await open();
+    expect(document.querySelector(".conversation section.banner")).toBeNull();
+  });
+});

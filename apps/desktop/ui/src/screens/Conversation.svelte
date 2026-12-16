@@ -15,6 +15,8 @@
     type MessageRow,
     type Outgoing,
   } from "../lib/api";
+  import BannerView from "../lib/Banner.svelte";
+  import { banner, type Action, type Banner } from "../lib/banner";
   import ConfirmDialog from "../lib/ConfirmDialog.svelte";
   import {
     MAX_TEXT_BYTES,
@@ -63,6 +65,8 @@
   let actionError = $state<CommandError | null>(null);
   /** A message whose deletion awaits confirmation. */
   let deleting = $state<Outgoing | null>(null);
+  /** The recreation of the conversation awaits confirmation. */
+  let recreating = $state(false);
 
   let scroller = $state<HTMLElement | null>(null);
   /** The view sits at the bottom: it follows what arrives. */
@@ -77,6 +81,13 @@
   const waiting = $derived(info === null || !win.atEnd ? [] : pending(info.outgoing, win.rows));
   const bytes = $derived(utf8Bytes(text));
   const sendable = $derived(info !== null && canSend(info));
+  /** The actions a banner offers here. The trust screen comes with its own. */
+  const ACTIONS: Action[] = ["retry_resync", "recreate", "open_continuation", "retry_creation"];
+  const shown = $derived<Banner | null>(info === null ? null : banner(info));
+  /** The banner's action, when this view offers it. */
+  const offered = $derived(
+    shown !== null && shown.action !== null && ACTIONS.includes(shown.action) ? shown.action : null,
+  );
 
   function own(row: MessageRow): boolean {
     return row.localId !== null || row.senderUserId === session.account?.userId;
@@ -306,6 +317,42 @@
     void act(() => api.copyText(entry.text), t("conversation.copied"));
   }
 
+  function onaction(action: Action): void {
+    switch (action) {
+      case "retry_resync":
+        void act(() => api.retryConversation(id), t("banner.done.retry"));
+        return;
+      case "recreate":
+        recreating = true;
+        return;
+      case "open_continuation":
+        if (info?.continuedBy != null) {
+          openConversation(info.continuedBy);
+        }
+        return;
+      case "retry_creation":
+        void act(() => api.retryCreation(id), t("banner.done.retry"));
+        return;
+      case "view_trust":
+        return;
+    }
+  }
+
+  function recreate(): void {
+    recreating = false;
+    void act(() => api.recreateConversation(id), t("banner.done.recreate"));
+  }
+
+  /** The banner's sentence, with the names and the date it needs. */
+  function bannerBody(shown: Banner, info: ConversationInfo): string {
+    if (shown.row === "client_outdated") {
+      return info.messagesLostFromMs === null
+        ? t("banner.client_outdated.body_undated")
+        : t("banner.client_outdated.body", { date: formatDate(info.messagesLostFromMs) });
+    }
+    return t(`banner.${shown.row}.body`, { name });
+  }
+
   // --- Rows -------------------------------------------------------------------
 
   type Item = { kind: "day"; key: string; label: string } | { kind: "row"; key: string; row: MessageRow };
@@ -351,6 +398,13 @@
   }
 </script>
 
+{#snippet bannerAction()}
+  {#if offered !== null}
+    {@const action = offered}
+    <button type="button" onclick={() => onaction(action)}>{t(`banner.action.${action}`)}</button>
+  {/if}
+{/snippet}
+
 <div class="conversation">
   <header class="head">
     <span class="avatar" aria-hidden="true">{initial(name)}</span>
@@ -373,6 +427,20 @@
       <p class="alert error">{errorMessage(error)}</p>
     {/if}
   </div>
+
+  {#if info !== null && shown !== null}
+    <div class="banner">
+      <BannerView
+        level={shown.level}
+        title={t(`banner.${shown.row}.title`, { name })}
+        body={bannerBody(shown, info)}
+        note={info.stalled ? t("banner.stalled") : undefined}
+        actions={offered === null ? undefined : bannerAction}
+      />
+    </div>
+  {:else if info !== null && info.stalled}
+    <p class="stalled small" role="status">{t("banner.stalled")}</p>
+  {/if}
 
   {#if info !== null && info.continuationOf !== null}
     <p class="continuation small">
@@ -526,6 +594,8 @@
   <div id="composer-help-{id}" class="composer-help small">
     {#if info !== null && !sendable}
       <p class="muted">{t("composer.blocked")}</p>
+    {:else if shown?.sending === "waiting"}
+      <p class="muted">{t("composer.waiting")}</p>
     {/if}
     {#if bytes >= SHOW_BYTES_FROM}
       <p class:alarm={bytes > MAX_TEXT_BYTES}>
@@ -539,6 +609,16 @@
     </div>
   </div>
 </div>
+
+{#if recreating}
+  <ConfirmDialog
+    title={t("banner.recreate.title")}
+    message={t("banner.recreate.confirm")}
+    confirmLabel={t("banner.action.recreate")}
+    onconfirm={recreate}
+    oncancel={() => (recreating = false)}
+  />
+{/if}
 
 {#if deleting !== null}
   <ConfirmDialog
@@ -602,6 +682,16 @@
 
   .notices p {
     margin: 0.5rem 0 0;
+  }
+
+  .banner {
+    padding: 0.75rem 1.5rem 0;
+  }
+
+  .stalled {
+    margin: 0;
+    padding: 0.5rem 1.5rem 0;
+    color: var(--text-2);
   }
 
   .continuation {

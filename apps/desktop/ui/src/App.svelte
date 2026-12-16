@@ -2,8 +2,15 @@
 <script lang="ts">
   import { onMount } from "svelte";
 
-  import { onConversationChanged, onFriendsChanged, onGatewayEvent } from "./lib/api";
+  import {
+    onAccountChanged,
+    onClockSkew,
+    onConversationChanged,
+    onFriendsChanged,
+    onGatewayEvent,
+  } from "./lib/api";
   import { conversationChanged } from "./lib/conversations.svelte";
+  import { refreshAccountAlarm } from "./lib/device.svelte";
   import { refreshFriends } from "./lib/friends.svelte";
   import { errorMessage } from "./lib/i18n";
   import { handleGatewayEvent, session, startUp } from "./lib/session.svelte";
@@ -31,8 +38,22 @@
         conversationChanged(id);
       }
     });
+    // The account's alarm changed: read it again.
+    const account = onAccountChanged(() => {
+      if (session.account !== null) {
+        void refreshAccountAlarm();
+      }
+    });
+    // Until the next connection, which clears it.
+    const skew = onClockSkew(() => {
+      if (session.account !== null) {
+        session.clockSkew = true;
+      }
+    });
     return () => {
       void subscription.then((unlisten) => unlisten());
+      void account.then((unlisten) => unlisten());
+      void skew.then((unlisten) => unlisten());
       void friendships.then((unlisten) => unlisten());
       void changes.then((unlisten) => unlisten());
     };

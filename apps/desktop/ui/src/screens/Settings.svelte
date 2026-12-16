@@ -4,7 +4,8 @@
   import ConfirmDialog from "../lib/ConfirmDialog.svelte";
   import { errorMessage, t } from "../lib/i18n";
   import { nav, openSettings, type SettingsTab } from "../lib/nav.svelte";
-  import { erased, guarded, session, signedOut } from "../lib/session.svelte";
+  import { eraseThisDevice } from "../lib/device.svelte";
+  import { guarded, session, signedOut } from "../lib/session.svelte";
   import Tabs from "../lib/Tabs.svelte";
   import { appearance, chooseTheme } from "../lib/theme.svelte";
   import Admin from "./Admin.svelte";
@@ -57,23 +58,12 @@
 
   async function erase(): Promise<void> {
     erasing = false;
-    // Read now: the instance's revocation notice can sign the window out
-    // before the command returns.
-    const handle = session.account?.handle;
-    if (handle === undefined) {
-      return;
-    }
     working = true;
     deviceError = null;
-    const result = await guarded(() => api.eraseDevice());
+    deviceError = await eraseThisDevice();
     working = false;
-    if (result.ok) {
-      erased(handle, result.value);
-    } else {
-      // Nothing was erased: the device is still signed in and can retry.
-      deviceError = result.error;
-    }
   }
+
 </script>
 
 {#if session.account !== null}
