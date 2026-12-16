@@ -8,6 +8,7 @@
   import { guarded, session, signedOut } from "../lib/session.svelte";
   import Tabs from "../lib/Tabs.svelte";
   import { appearance, chooseTheme } from "../lib/theme.svelte";
+  import AccountAlarm from "./AccountAlarm.svelte";
   import Admin from "./Admin.svelte";
   import Credentials from "./Credentials.svelte";
   import Devices from "./Devices.svelte";
@@ -73,6 +74,7 @@
     <Tabs label={t("settings.tabs")} prefix="settings" {tabs} bind:selected={nav.settingsTab}>
       <div class="stack">
         {#if nav.settingsTab === "account"}
+          <AccountAlarm />
           <section class="card-block" aria-labelledby="account-title">
             <h2 id="account-title">{t("settings.account")}</h2>
             <dl class="rows">

@@ -22,6 +22,7 @@
   import ConversationList from "./ConversationList.svelte";
   import Friends from "./Friends.svelte";
   import Settings from "./Settings.svelte";
+  import Trust from "./Trust.svelte";
 
   /** An acknowledgement that the instance did not receive. */
   let error = $state<CommandError | null>(null);
@@ -97,6 +98,7 @@
     forgetFriends();
     forgetConversations();
     nav.conversation = null;
+    nav.trust = null;
   });
 
   const unread = $derived(totalUnread());
@@ -139,7 +141,13 @@
             level="alarm"
             title={t("global.account_alarm.title")}
             body={t("global.account_alarm.body")}
-          />
+          >
+            {#snippet actions()}
+              <button type="button" onclick={() => openSettings("account", "account-alarm-title")}>
+                {t("global.account_alarm.view")}
+              </button>
+            {/snippet}
+          </Banner>
         {/if}
         {#if session.offline && !session.instanceWentBack}
           <Banner level="warn" title={t("global.offline.title")} body={t("global.offline.body")} />
@@ -296,7 +304,11 @@
           <Friends />
         {:else if nav.conversation !== null}
           {#key nav.conversation}
-            <Conversation id={nav.conversation} />
+            {#if nav.trust === nav.conversation}
+              <Trust id={nav.conversation} />
+            {:else}
+              <Conversation id={nav.conversation} />
+            {/if}
           {/key}
         {:else}
           <p class="muted empty">{t("conversation.none")}</p>

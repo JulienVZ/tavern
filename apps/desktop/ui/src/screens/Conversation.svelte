@@ -14,6 +14,7 @@
     type ConversationInfo,
     type MessageRow,
     type Outgoing,
+    type TrustLevel,
   } from "../lib/api";
   import BannerView from "../lib/Banner.svelte";
   import { banner, type Action, type Banner } from "../lib/banner";
@@ -29,7 +30,7 @@
   } from "../lib/conversation";
   import { conversations } from "../lib/conversations.svelte";
   import { errorMessage, formatDate, t } from "../lib/i18n";
-  import { openConversation } from "../lib/nav.svelte";
+  import { openConversation, openTrust } from "../lib/nav.svelte";
   import {
     EMPTY_WINDOW,
     PAGE,
@@ -81,9 +82,33 @@
   const waiting = $derived(info === null || !win.atEnd ? [] : pending(info.outgoing, win.rows));
   const bytes = $derived(utf8Bytes(text));
   const sendable = $derived(info !== null && canSend(info));
-  /** The actions a banner offers here. The trust screen comes with its own. */
-  const ACTIONS: Action[] = ["retry_resync", "recreate", "open_continuation", "retry_creation"];
+  /** The actions a banner offers here. */
+  const ACTIONS: Action[] = [
+    "view_trust",
+    "retry_resync",
+    "recreate",
+    "open_continuation",
+    "retry_creation",
+  ];
   const shown = $derived<Banner | null>(info === null ? null : banner(info));
+
+  /** Where this device stands with the other user's key; read with the rows. */
+  let level = $state<TrustLevel | null>(null);
+  const peer = $derived(info?.peerId ?? null);
+
+  $effect(() => {
+    const user = peer;
+    void conversations.changes[id];
+    void session.reloads;
+    if (user === null) {
+      level = null;
+      return;
+    }
+    void guarded(() => api.userTrust(user)).then((result) => {
+      // A user without a key trusted here shows no level: the banner says why.
+      level = result.ok ? result.value.level : null;
+    });
+  });
   /** The banner's action, when this view offers it. */
   const offered = $derived(
     shown !== null && shown.action !== null && ACTIONS.includes(shown.action) ? shown.action : null,
@@ -334,6 +359,7 @@
         void act(() => api.retryCreation(id), t("banner.done.retry"));
         return;
       case "view_trust":
+        openTrust(id);
         return;
     }
   }
@@ -420,6 +446,23 @@
         </p>
       {/if}
     </div>
+    {#if level !== null}
+      <span class="level {level}">{t(`trust.level.${level}`)}</span>
+    {/if}
+    {#if peer !== null}
+      <button id="security-{id}" class="security" type="button" onclick={() => openTrust(id)}>
+        <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+          <path
+            d="M12 3l7 3v5c0 4.5-3 8.5-7 10-4-1.5-7-5.5-7-10V6z"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linejoin="round"
+          />
+        </svg>
+        {t("trust.open")}
+      </button>
+    {/if}
   </header>
 
   <div role="alert" class="notices">
@@ -645,6 +688,51 @@
     padding: 0.875rem 1.5rem;
     background: var(--surface);
     border-bottom: 1px solid var(--border);
+  }
+
+  .head .who {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .level {
+    flex: none;
+    padding: 0.125rem 0.625rem;
+    font-size: 0.8125rem;
+    font-weight: 600;
+    border: 1px solid;
+    border-radius: 999px;
+  }
+
+  .level.verified {
+    color: var(--accent-text);
+    background: var(--accent-tint);
+    border-color: var(--accent-tint);
+  }
+
+  .level.unverified {
+    color: var(--text-2);
+    background: var(--surface);
+    border-color: var(--border);
+  }
+
+  .level.key_changed {
+    color: var(--alarm-text);
+    background: var(--alarm-tint);
+    border-color: var(--alarm-border);
+  }
+
+  .level.repinned {
+    color: var(--warn-text);
+    background: var(--warn-tint);
+    border-color: var(--warn-border);
+  }
+
+  .security {
+    display: inline-flex;
+    flex: none;
+    align-items: center;
+    gap: 0.375rem;
   }
 
   .head h1 {

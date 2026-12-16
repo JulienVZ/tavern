@@ -43,6 +43,8 @@ beforeEach(() => {
   session.endedMessage = null;
   session.newDevices = [];
   onCommand("devices", () => [here, other]);
+  onCommand("account_alarms", () => []);
+  session.accountAlarm = false;
 });
 
 describe("the tabs", () => {
@@ -225,5 +227,58 @@ describe("erasing this device", () => {
     expect(await screen.findByText(/The instance cannot be reached/)).toBeTruthy();
     expect(session.screen).toBe("home");
     expect(session.knownHandles).toEqual(["ann", "bob"]);
+  });
+});
+
+describe("the account's alarm", () => {
+  const alarm = {
+    kind: "own_identity_changed",
+    userId: null,
+    deviceId: null,
+    atMs: Date.UTC(2026, 11, 14, 21, 41),
+    lifted: false,
+  };
+
+  beforeEach(() => {
+    nav.settingsTab = "account";
+    session.accountAlarm = true;
+  });
+
+  it("is lifted when the instance serves the pinned key again, read again after", async () => {
+    let alarms = [alarm];
+    onCommand("account_alarms", () => alarms);
+    onCommand("lift_account_alarm", () => {
+      alarms = [{ ...alarm, lifted: true }];
+    });
+    render(Settings);
+    const card = (await screen.findByRole("heading", { name: "Account alarm" })).closest("section");
+    expect(card?.textContent).toMatch(/2026.*another key for your own account/);
+    await fireEvent.click(screen.getByRole("button", { name: "Read the key again and lift" }));
+
+    expect(callsTo("lift_account_alarm")).toHaveLength(1);
+    expect(await screen.findByText(/serves the pinned key again: alarm lifted/)).toBeTruthy();
+    expect(session.accountAlarm).toBe(false);
+    expect(screen.queryByRole("heading", { name: "Account alarm" })).toBeNull();
+  });
+
+  it("stays while the instance serves another key, with why", async () => {
+    onCommand("account_alarms", () => [alarm]);
+    onCommand("lift_account_alarm", () => {
+      throw { code: "trust_refused", detail: "key_served_differently" };
+    });
+    render(Settings);
+    await fireEvent.click(await screen.findByRole("button", { name: "Read the key again and lift" }));
+    expect(await screen.findByText(/still serves another key: the alarm stays open/)).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "Account alarm" })).toBeTruthy();
+  });
+
+  it("says when the instance cannot be reached to read the key", async () => {
+    onCommand("account_alarms", () => [alarm]);
+    onCommand("lift_account_alarm", () => {
+      throw { code: "trust_refused", detail: "instance_unreachable" };
+    });
+    render(Settings);
+    await fireEvent.click(await screen.findByRole("button", { name: "Read the key again and lift" }));
+    expect(await screen.findByText(/its key cannot be read again/)).toBeTruthy();
   });
 });

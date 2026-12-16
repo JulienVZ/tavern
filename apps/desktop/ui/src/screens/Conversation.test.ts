@@ -8,7 +8,7 @@ import { conversationChanged, forgetConversations } from "../lib/conversations.s
 import { setLocale } from "../lib/i18n";
 import { nav } from "../lib/nav.svelte";
 import { session } from "../lib/session.svelte";
-import { DM, ME, info, text } from "../test/conversations";
+import { BOB, DM, ME, info, text } from "../test/conversations";
 import { callsTo, onCommand, resetCommands } from "../test/tauri";
 import Conversation from "./Conversation.svelte";
 
@@ -40,6 +40,12 @@ beforeEach(() => {
   onCommand("conversation_window", () => ({ conversation: shown, messages: rows }));
   onCommand("conversations", () => []);
   onCommand("mark_read", () => undefined);
+  onCommand("user_trust", () => ({
+    userId: BOB,
+    safetyNumber: "0".repeat(60),
+    qrPayload: "00",
+    level: "verified",
+  }));
 });
 
 async function open(): Promise<void> {
@@ -130,6 +136,42 @@ describe("a DM", () => {
     await open();
     await fireEvent.click(screen.getByRole("button", { name: "Open the previous conversation" }));
     expect(nav.conversation).toBe("00000000-0000-7000-8000-00000000c000");
+  });
+});
+
+describe("the header's trust", () => {
+  it("shows the level of the other user's key, read again on each connection", async () => {
+    await open();
+    expect(await screen.findByText("Verified on this device")).toBeTruthy();
+    onCommand("user_trust", () => ({
+      userId: BOB,
+      safetyNumber: "0".repeat(60),
+      qrPayload: "00",
+      level: "key_changed",
+    }));
+    session.reloads += 1;
+    expect(await screen.findByText("Key change seen")).toBeTruthy();
+  });
+
+  it("shows no level without a key trusted here", async () => {
+    onCommand("user_trust", () => {
+      throw { code: "trust_refused", detail: "no_key_pinned" };
+    });
+    await open();
+    await vi.waitFor(() => {
+      expect(callsTo("user_trust")).toHaveLength(1);
+    });
+    expect(screen.queryByText("Not verified")).toBeNull();
+  });
+
+  it("opens the trust screen from the Security button and from an alarm", async () => {
+    shown = info({ state: "broken_by_alarm", openAlarms: ["identity_changed"] });
+    await open();
+    await fireEvent.click(screen.getByRole("button", { name: "Security" }));
+    expect(nav.trust).toBe(DM);
+    nav.trust = null;
+    await fireEvent.click(screen.getByRole("button", { name: "View" }));
+    expect(nav.trust).toBe(DM);
   });
 });
 

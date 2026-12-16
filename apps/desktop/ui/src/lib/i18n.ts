@@ -174,6 +174,87 @@ const en = {
     "Your friends' keys were pinned again. Compare the safety numbers again.",
   "global.store_reset.ack": "Understood",
 
+  "trust.back": "Conversation with {name}",
+  "trust.title": "Security · {name}",
+  "trust.open": "Security",
+  "trust.level.verified": "Verified on this device",
+  "trust.level.unverified": "Not verified",
+  "trust.level.key_changed": "Key change seen",
+  "trust.level.repinned": "To verify again",
+  "trust.alarm.identity.title": "The instance served another key for {name}",
+  "trust.alarm.identity.body":
+    "Change seen on {date}. The same person never changes key: it may be an error of the instance, or an attempt at interception. Nothing is sent or read in this conversation until you decide.",
+  "trust.alarm.device.title": "A device of {name} changed its key",
+  "trust.alarm.device.body":
+    "Change seen on {date}. A device never changes key: it may be an error of the instance, or an attempt at interception. Nothing is sent or read in this conversation until you decide.",
+  "trust.alarm.keep_help":
+    "Keep the pinned key recreates this conversation with the key you know. If you have other conversations with {name}, do it in each of them.",
+  "trust.alarm.keep": "Keep the pinned key",
+  "trust.alarm.tell_admin": "And tell the instance's administrator.",
+  "trust.alarm.recreating": "Recreating with the pinned keys.",
+  "trust.alarm.waiting":
+    "Waiting: the instance still serves the other key. The recreation resumes once it serves the one you know again.",
+  "trust.alarm.other.title": "Security alarm",
+  "trust.alarm.leaf":
+    "Seen on {date}. A member of the group showed a key or a certificate that does not match its device.",
+  "trust.alarm.policy":
+    "Seen on {date}. The instance let through an operation the rules of this conversation forbid.",
+  "trust.alarm.unknown_proposal":
+    "Seen on {date}. The instance let through a change of the group this client does not accept.",
+  "trust.alarm.invalid_commit": "Seen on {date}. The instance let through an invalid change of the group.",
+  "trust.alarm.other.help":
+    "Nothing is sent or read in this conversation until the alarm is lifted. Lift it once you have told the instance's administrator.",
+  "trust.alarm.lift": "Lift the alarm",
+  "trust.alarm.lifted": "Alarm lifted.",
+  "trust.alarm.kept": "Pinned key kept: the conversation is recreated with it.",
+  "trust.number.title": "Safety number",
+  "trust.number.help":
+    "Compare it with {name}, in person or by another way than Tavern. It is the same on all your devices.",
+  "trust.number.label": "Safety number with {name}, in 12 groups of 5 digits",
+  "trust.qr.label": "QR code of the safety number with {name}",
+  "trust.qr.caption": "To scan from a phone (soon). On a computer, compare the digits.",
+  "trust.note.key_changed":
+    "Computed with the pinned key. The “verified” mark is suspended until the change is resolved.",
+  "trust.note.verified": "Verified on this device on {date}.",
+  "trust.note.verified_undated": "Verified on this device.",
+  "trust.note.repinned": "Key pinned again after this device was reset: compare again.",
+  "trust.note.account_alarm":
+    "The account's alarm is open: this number is computed with your own pinned key, and the instance serves another. Mark nothing as verified before the alarm is lifted.",
+  "trust.verify": "Mark as verified",
+  "trust.verify.title": "Mark {name} as verified?",
+  "trust.verify.confirm":
+    "Only if the 60 digits match those {name} sees, compared in person or by another way than Tavern. The mark applies to this device.",
+  "trust.verified": "Marked as verified on this device.",
+  "trust.devices.title": "Devices of {name}",
+  "trust.devices.device": "Device {id}",
+  "trust.devices.pinned": "pinned on {date}",
+  "trust.devices.changed": "key changed on {date}",
+  "trust.devices.none": "No device of {name} pinned on this device yet.",
+  "trust.history.title": "Security history",
+  "trust.history.help":
+    "Kept on this device, never erased. Only the latest verification is kept.",
+  "trust.history.identity_pinned": "{name}'s key pinned",
+  "trust.history.verified": "Number verified on this device",
+  "trust.history.identity_change_seen": "Another key served by the instance (not accepted)",
+  "trust.history.identity_change_kept": "Pinned key kept against the other key",
+  "trust.history.device_pinned": "Device {id} pinned",
+  "trust.history.device_change_seen": "Another key served for device {id} (not accepted)",
+  "trust.history.device_change_kept": "Pinned key of device {id} kept",
+  "error.trust_refused.keep_the_pinned_key":
+    "A changed key is open in this conversation: keep the pinned key first.",
+  "error.trust_refused.no_such_alarm": "This alarm is no longer open.",
+  "error.trust_refused.key_served_differently":
+    "The instance still serves another key: the alarm stays open.",
+  "error.trust_refused.no_key_pinned": "This device has no key pinned for this user yet.",
+  "error.trust_refused.instance_unreachable":
+    "The instance cannot be reached: its key cannot be read again. Try again once connected.",
+  "account_alarm.title": "Account alarm",
+  "account_alarm.body":
+    "On {date}, the instance served another key for your own account than the one this device pinned. Tell the administrator. While the alarm is open, mark no safety number as verified.",
+  "account_alarm.lift": "Read the key again and lift",
+  "account_alarm.lifted": "The instance serves the pinned key again: alarm lifted.",
+  "global.account_alarm.view": "View",
+
   "friends.title": "Friends",
   "friends.add.title": "Add a friend",
   "friends.add.placeholder": "handle",
@@ -692,6 +773,89 @@ const fr: Catalogue = {
     "Les clés de vos amis ont été épinglées de nouveau. Comparez de nouveau les numéros de sécurité.",
   "global.store_reset.ack": "Compris",
 
+  "trust.back": "Conversation avec {name}",
+  "trust.title": "Sécurité · {name}",
+  "trust.open": "Sécurité",
+  "trust.level.verified": "Vérifié sur cet appareil",
+  "trust.level.unverified": "Non vérifié",
+  "trust.level.key_changed": "Changement de clé vu",
+  "trust.level.repinned": "À revérifier",
+  "trust.alarm.identity.title": "L'instance a servi une autre clé pour {name}",
+  "trust.alarm.identity.body":
+    "Changement vu le {date}. Une même personne ne change jamais de clé : c'est peut-être une erreur de l'instance, ou une tentative d'interception. Rien n'est envoyé ni lu dans cette conversation tant que vous n'avez pas décidé.",
+  "trust.alarm.device.title": "Un appareil de {name} a changé de clé",
+  "trust.alarm.device.body":
+    "Changement vu le {date}. Un appareil ne change jamais de clé : c'est peut-être une erreur de l'instance, ou une tentative d'interception. Rien n'est envoyé ni lu dans cette conversation tant que vous n'avez pas décidé.",
+  "trust.alarm.keep_help":
+    "Garder la clé épinglée recrée cette conversation avec la clé que vous connaissez. Si vous avez d'autres conversations avec {name}, faites-le dans chacune.",
+  "trust.alarm.keep": "Garder la clé épinglée",
+  "trust.alarm.tell_admin": "Et prévenez l'administrateur de l'instance.",
+  "trust.alarm.recreating": "Recréation avec les clés épinglées en cours.",
+  "trust.alarm.waiting":
+    "En attente : l'instance sert encore l'autre clé, la recréation reprendra quand elle servira de nouveau celle que vous connaissez.",
+  "trust.alarm.other.title": "Alarme de sécurité",
+  "trust.alarm.leaf":
+    "Vu le {date}. Un membre du groupe a présenté une clé ou un certificat qui ne correspond pas à son appareil.",
+  "trust.alarm.policy":
+    "Vu le {date}. L'instance a laissé passer une opération que les règles de cette conversation interdisent.",
+  "trust.alarm.unknown_proposal":
+    "Vu le {date}. L'instance a laissé passer un changement du groupe que ce client n'accepte pas.",
+  "trust.alarm.invalid_commit":
+    "Vu le {date}. L'instance a laissé passer un changement invalide du groupe.",
+  "trust.alarm.other.help":
+    "Rien n'est envoyé ni lu dans cette conversation tant que l'alarme n'est pas levée. Levez-la après avoir prévenu l'administrateur de l'instance.",
+  "trust.alarm.lift": "Lever l'alarme",
+  "trust.alarm.lifted": "Alarme levée.",
+  "trust.alarm.kept": "Clé épinglée gardée : la conversation est recréée avec elle.",
+  "trust.number.title": "Numéro de sécurité",
+  "trust.number.help":
+    "Comparez-le avec {name}, en personne ou par un autre moyen que Tavern. Il est le même sur tous vos appareils.",
+  "trust.number.label": "Numéro de sécurité avec {name}, en 12 groupes de 5 chiffres",
+  "trust.qr.label": "QR code du numéro de sécurité avec {name}",
+  "trust.qr.caption": "À scanner depuis un téléphone (bientôt). Sur ordinateur, comparez les chiffres.",
+  "trust.note.key_changed":
+    "Calculé avec la clé épinglée. La marque « vérifié » est suspendue tant que le changement n'est pas résolu.",
+  "trust.note.verified": "Vérifié sur cet appareil le {date}.",
+  "trust.note.verified_undated": "Vérifié sur cet appareil.",
+  "trust.note.repinned":
+    "Clé épinglée de nouveau après une réinitialisation de cet appareil : comparez de nouveau.",
+  "trust.note.account_alarm":
+    "L'alarme du compte est ouverte : ce numéro est calculé avec votre propre clé épinglée, et l'instance en sert une autre. Ne marquez rien comme vérifié avant la levée de l'alarme.",
+  "trust.verify": "Marquer comme vérifié",
+  "trust.verify.title": "Marquer {name} comme vérifié ?",
+  "trust.verify.confirm":
+    "Seulement si les 60 chiffres sont ceux que voit {name}, comparés en personne ou par un autre moyen que Tavern. La marque vaut pour cet appareil.",
+  "trust.verified": "Marqué comme vérifié sur cet appareil.",
+  "trust.devices.title": "Appareils de {name}",
+  "trust.devices.device": "Appareil {id}",
+  "trust.devices.pinned": "épinglé le {date}",
+  "trust.devices.changed": "clé changée le {date}",
+  "trust.devices.none": "Aucun appareil de {name} n'est encore épinglé sur cet appareil.",
+  "trust.history.title": "Historique de sécurité",
+  "trust.history.help":
+    "Conservé sur cet appareil, jamais effacé. Seule la dernière vérification est gardée.",
+  "trust.history.identity_pinned": "Clé de {name} épinglée",
+  "trust.history.verified": "Numéro vérifié sur cet appareil",
+  "trust.history.identity_change_seen": "Autre clé servie par l'instance (non acceptée)",
+  "trust.history.identity_change_kept": "Clé épinglée gardée face à l'autre clé",
+  "trust.history.device_pinned": "Appareil {id} épinglé",
+  "trust.history.device_change_seen": "Autre clé servie pour l'appareil {id} (non acceptée)",
+  "trust.history.device_change_kept": "Clé épinglée de l'appareil {id} gardée",
+  "error.trust_refused.keep_the_pinned_key":
+    "Une clé changée est ouverte dans cette conversation : gardez d'abord la clé épinglée.",
+  "error.trust_refused.no_such_alarm": "Cette alarme n'est plus ouverte.",
+  "error.trust_refused.key_served_differently":
+    "L'instance sert encore une autre clé : l'alarme reste ouverte.",
+  "error.trust_refused.no_key_pinned": "Cet appareil n'a pas encore de clé épinglée pour cet utilisateur.",
+  "error.trust_refused.instance_unreachable":
+    "L'instance est injoignable : sa clé ne peut pas être relue. Réessayez une fois connecté.",
+  "account_alarm.title": "Alarme du compte",
+  "account_alarm.body":
+    "Le {date}, l'instance a servi pour votre propre compte une autre clé que celle épinglée sur cet appareil. Prévenez l'administrateur. Tant que l'alarme est ouverte, ne marquez aucun numéro de sécurité comme vérifié.",
+  "account_alarm.lift": "Relire la clé et lever",
+  "account_alarm.lifted": "L'instance sert de nouveau la clé épinglée : alarme levée.",
+  "global.account_alarm.view": "Voir",
+
   "friends.title": "Amis",
   "friends.add.title": "Ajouter un ami",
   "friends.add.placeholder": "identifiant",
@@ -1093,6 +1257,13 @@ export function errorMessage(error: { code: string; detail?: string }): string {
   }
   const general = `error.${error.code}`;
   return isMessageKey(general) ? t(general) : t("error.internal");
+}
+
+/** A date and its time as the user's locale writes them. */
+export function formatDateTime(ms: number): string {
+  return new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeStyle: "short" }).format(
+    new Date(ms),
+  );
 }
 
 /** A date as the user's locale writes it. */

@@ -244,6 +244,18 @@ export interface FriendRequestResult {
   outcome: "request_sent" | "friends";
 }
 
+/** Where this device stands with a user's key. */
+export type TrustLevel = "unverified" | "verified" | "key_changed" | "repinned";
+
+/** A user's identity key as this device trusts it. */
+export interface UserTrust {
+  userId: string;
+  /** 60 digits, to compare with the user's. */
+  safetyNumber: string;
+  qrPayload: string;
+  level: TrustLevel;
+}
+
 /** A device of a user, as pinned on this device. */
 export interface PinnedDevice {
   deviceId: string;
@@ -438,6 +450,21 @@ export const api = {
   block: (userId: string) => invoke<void>("block", { userId }),
   unblock: (userId: string) => invoke<void>("unblock", { userId }),
   trustQr: (userId: string) => invoke<QrMatrix>("trust_qr", { userId }),
+  userTrust: (userId: string) => invoke<UserTrust>("user_trust", { userId }),
+  /** The user compared the safety numbers with `userId` and they match. */
+  markVerified: (userId: string) => invoke<void>("mark_verified", { userId }),
+  conversationAlarms: (conversationId: string) =>
+    invoke<AlarmItem[]>("conversation_alarms", { conversationId }),
+  /** Lifts the alarms a plain lifting lifts; refused while a key change is open. */
+  liftAlarm: (conversationId: string) => invoke<AlarmItem[]>("lift_alarm", { conversationId }),
+  /** Keeps the pinned key against a changed one: the group is recreated with it. */
+  keepPinnedKey: (
+    conversationId: string,
+    userId: string,
+    alarm: "identity_changed" | "device_changed",
+  ) => invoke<void>("keep_pinned_key", { conversationId, userId, alarm }),
+  /** Refused while the instance serves another key for this account. */
+  liftAccountAlarm: () => invoke<void>("lift_account_alarm"),
   userDevices: (userId: string) => invoke<PinnedDevice[]>("user_devices", { userId }),
   trustHistory: (userId: string) => invoke<TrustEvent[]>("trust_history", { userId }),
   /** When this device's store was reset, if not acknowledged yet. */

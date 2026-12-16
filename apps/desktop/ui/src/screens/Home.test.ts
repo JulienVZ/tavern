@@ -34,6 +34,9 @@ beforeEach(() => {
   };
   session.newDevices = [];
   session.securityNotices = [];
+  nav.view = "conversations";
+  nav.conversation = null;
+  nav.trust = null;
   session.instanceWentBack = false;
   session.offline = false;
   session.clockSkew = false;
@@ -337,6 +340,9 @@ describe("the account's alarm", () => {
     render(Home);
     expect(await screen.findByText("Account alarm")).toBeTruthy();
     expect(screen.getByText("Account alarm").closest("section")?.getAttribute("role")).toBe("alert");
+    await fireEvent.click(screen.getByRole("button", { name: "View" }));
+    expect(nav.view).toBe("settings");
+    expect(nav.settingsTab).toBe("account");
   });
 
   it("is not shown once lifted", async () => {
