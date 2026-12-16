@@ -86,6 +86,13 @@ exceptions = [
     # public-domain blessing, and libtomcrypt's WTFPL (shipped in the crate,
     # not compiled in our builds). Approved for this crate only, 2026-11-16.
     { crate = "sqlcipher-src", allow = ["blessing", "WTFPL"] },
+    # The clipboard of the desktop client ("Copy the text" of a message that
+    # could not be sent, task 12): `arboard` pulls these two crates on
+    # Windows only. BSL-1.0 is a permissive, OSI-approved licence. Approved
+    # for these two crates only, 2026-12-16. To be removed with `arboard`,
+    # or as soon as it no longer pulls them (checked at each update of it).
+    { crate = "clipboard-win", allow = ["BSL-1.0"] },
+    { crate = "error-code", allow = ["BSL-1.0"] },
 ]
 
 [licenses.private]

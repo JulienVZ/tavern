@@ -45,14 +45,19 @@ async fn read_as(
     messages: Vec<proto::StoredMessage>,
     neutral: bool,
 ) -> Result<Read, Failure> {
-    let (participants, keys, device) =
-        (dm.participants.clone(), dm.keys.clone(), dm.alice.device_id);
+    let (participants, keys, device, user) = (
+        dm.participants.clone(),
+        dm.keys.clone(),
+        dm.alice.device_id,
+        dm.alice.user_id,
+    );
     dm.alice
         .store
         .transaction(move |transaction| {
             let conversation = kept::conversation(transaction, CONVERSATION)?.unwrap();
             let reader = Reader {
                 device,
+                user,
                 expected: expected(&participants),
                 roster: &keys,
                 now_ms: NOW_MS,
@@ -124,6 +129,20 @@ async fn messages_are_read_in_order_once() {
         [(2, 1, b"one".to_vec()), (3, 1, b"two".to_vec())]
     );
     assert_eq!(cursor(&dm).await, 3);
+    // Task 12: each sender is the user of the credential verified.
+    let bob = dm.bob.user_id;
+    let senders = dm
+        .alice
+        .store
+        .transaction(|transaction| {
+            kept::messages(transaction, CONVERSATION, kept::Page::After(0), 10)
+        })
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| row.sender_user)
+        .collect::<Vec<_>>();
+    assert_eq!(senders, [Some(bob), Some(bob)]);
 }
 
 /// A gap stops the batch: what precedes it is kept, the gap written.
@@ -240,6 +259,21 @@ async fn its_own_message_is_matched_to_its_outbox_entry() {
         .unwrap();
     assert!(outbox.is_empty());
     assert_eq!(outbox_id, Some(local));
+    // Task 12: found in the sequence, it is this account's, never unread.
+    let me = dm.alice.user_id;
+    let (sender, unread) = dm
+        .alice
+        .store
+        .transaction(move |transaction| {
+            let row = kept::messages(transaction, CONVERSATION, kept::Page::After(1), 1)?;
+            Ok::<_, crate::local::LocalStoreError>((
+                row[0].sender_user,
+                kept::unread(transaction, CONVERSATION, me)?,
+            ))
+        })
+        .await
+        .unwrap();
+    assert_eq!((sender, unread), (Some(me), 0));
 }
 
 /// Its own commit without the pending commit of that hash: out of sync.

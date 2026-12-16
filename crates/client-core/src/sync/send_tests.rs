@@ -27,6 +27,7 @@ use uuid::Uuid;
 use super::engine_tests::{Running, connected, kept_conversation, start, stop, until};
 use super::testing::{CONVERSATION, Dm, FakeInstance, NOW_MS};
 use super::*;
+use crate::error::MessageRefusal;
 use crate::local::sync::{self as kept, Conversation, OutboxStatus, State};
 
 /// Alice's conversation, joined, her leaf already updated (number 2):
@@ -131,7 +132,7 @@ async fn a_text_is_sent_and_read_by_the_peer() {
     until("sent", || async { outbox(&dm).await.is_empty() }).await;
     let rows = running
         .engine
-        .messages(CONVERSATION, None, 10)
+        .messages(CONVERSATION, kept::Page::Before(None), 10)
         .await
         .unwrap();
     let mine = rows.last().unwrap();
@@ -434,6 +435,7 @@ async fn a_build_whose_keys_failed_is_tried_again() {
             let conversation = kept::conversation(transaction, CONVERSATION)?.unwrap();
             let reader = read::Reader {
                 device,
+                user: Uuid::from_u128(1),
                 expected: super::testing::expected(&participants),
                 roster: &keys,
                 now_ms: NOW_MS,
@@ -700,6 +702,18 @@ async fn refusals_of_the_outbox_by_class() {
     })
     .await;
     assert_eq!(outbox(&dm).await[0].status, OutboxStatus::Failed);
+    // Task 12: why it failed is kept; refused for good, it is never sent
+    // again as it is.
+    assert_eq!(
+        outbox(&dm).await[0].failure,
+        Some(kept::OutboxFailure::RefusedPermanently)
+    );
+    let retried = running
+        .engine
+        .outbox_action(CONVERSATION, too_large, screens::OutboxAction::Retry)
+        .await
+        .unwrap();
+    assert_eq!(retried, Err(MessageRefusal::RefusedPermanently));
 
     instance.answers.lock().unwrap().extend([
         refused(proto::ErrorCode::Internal),
@@ -728,6 +742,38 @@ async fn refusals_of_the_outbox_by_class() {
     assert!(
         started.elapsed() >= Duration::from_secs(3),
         "waits of 1 and 2 s"
+    );
+    assert_eq!(entry.failure, Some(kept::OutboxFailure::FailedTransient));
+
+    // Task 12: deleting a message still waiting is refused; a message that
+    // failed is deleted; one that failed transiently is sent again with
+    // its id, its failures counted from zero.
+    let sent_before = sends(&instance).len();
+    let id_before = sends(&instance).last().unwrap().client_message_id.clone();
+    running
+        .engine
+        .outbox_action(CONVERSATION, too_large, screens::OutboxAction::Discard)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(outbox(&dm).await.iter().all(|entry| entry.id != too_large));
+    running
+        .engine
+        .outbox_action(CONVERSATION, transient, screens::OutboxAction::Retry)
+        .await
+        .unwrap()
+        .unwrap();
+    until("sent again", || async { outbox(&dm).await.is_empty() }).await;
+    let sent = sends(&instance);
+    assert_eq!(sent.len(), sent_before + 1);
+    assert_eq!(sent.last().unwrap().client_message_id, id_before);
+    assert_eq!(
+        running
+            .engine
+            .outbox_action(CONVERSATION, transient, screens::OutboxAction::Discard)
+            .await
+            .unwrap(),
+        Err(MessageRefusal::NoSuchMessage)
     );
     stop(running.engine).await;
 }

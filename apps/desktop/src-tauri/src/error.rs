@@ -6,7 +6,7 @@
 use serde::Serialize;
 use tavern_client_core::local::LocalStoreError;
 use tavern_client_core::password::PasswordIssue;
-use tavern_client_core::{ClientError, InstanceUrlError, TrustRefusal};
+use tavern_client_core::{ClientError, InstanceUrlError, MessageRefusal, TrustRefusal};
 use tavern_protocol::handle::HandleError;
 
 /// Failure of a command.
@@ -118,6 +118,17 @@ impl From<ClientError> for CommandError {
                     TrustRefusal::InstanceUnreachable => "instance_unreachable",
                 },
             ),
+            ClientError::MessageRefused(refusal) => Self::detailed(
+                "message_refused",
+                match refusal {
+                    MessageRefusal::TooLong => "too_long",
+                    MessageRefusal::NoSuchMessage => "no_such_message",
+                    MessageRefusal::NotFailed => "not_failed",
+                    MessageRefusal::Expired => "expired",
+                    MessageRefusal::RefusedPermanently => "refused_permanently",
+                    MessageRefusal::BeforeAndAfter => "before_and_after",
+                },
+            ),
             ClientError::Store(_) => Self::code("keychain_unavailable"),
             ClientError::LocalStore(LocalStoreError::TooNew { .. }) => {
                 Self::code("local_store_too_new")
@@ -208,6 +219,21 @@ mod tests {
             )))
             .unwrap(),
             r#"{"code":"trust_refused","detail":"instance_unreachable"}"#
+        );
+    }
+
+    #[test]
+    fn refusals_of_a_message_carry_their_reason() {
+        assert_eq!(
+            serde_json::to_string(&CommandError::from(ClientError::MessageRefused(
+                MessageRefusal::TooLong
+            )))
+            .unwrap(),
+            r#"{"code":"message_refused","detail":"too_long"}"#
+        );
+        assert_eq!(
+            CommandError::from(ClientError::MessageRefused(MessageRefusal::Expired)),
+            CommandError::detailed("message_refused", "expired")
         );
     }
 

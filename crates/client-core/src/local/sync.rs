@@ -844,6 +844,32 @@ impl OutboxStatus {
     }
 }
 
+/// Why an outbox entry failed (task 12): kept with it, for the screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OutboxFailure {
+    /// The instance refused it for good: never sent again as it is.
+    RefusedPermanently,
+    /// Three transient failures: it may be sent again.
+    FailedTransient,
+}
+
+impl OutboxFailure {
+    fn code(self) -> i64 {
+        match self {
+            Self::RefusedPermanently => 1,
+            Self::FailedTransient => 2,
+        }
+    }
+
+    fn from_code(code: i64) -> Option<Self> {
+        Some(match code {
+            1 => Self::RefusedPermanently,
+            2 => Self::FailedTransient,
+            _ => return None,
+        })
+    }
+}
+
 /// A message written on this device, not yet in the sequence.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct OutboxEntry {
@@ -861,11 +887,14 @@ pub(crate) struct OutboxEntry {
     /// The first send, and the retention the instance announced then.
     pub(crate) first_sent: Option<(u64, u32)>,
     pub(crate) created_at_ms: u64,
+    /// Why it failed, when it did (`None` for a failure of an earlier
+    /// version).
+    pub(crate) failure: Option<OutboxFailure>,
 }
 
 const OUTBOX_COLUMNS: &str = "id, conversation_id, client_message_id, body, ciphertext, \
     generation, epoch, status, failures, next_attempt_at_ms, first_sent_at_ms, retention_days, \
-    created_at_ms";
+    created_at_ms, failure";
 
 fn outbox_row(row: &Row<'_>) -> rusqlite::Result<OutboxEntry> {
     let conversation: Vec<u8> = row.get(1)?;
@@ -889,6 +918,10 @@ fn outbox_row(row: &Row<'_>) -> rusqlite::Result<OutboxEntry> {
         next_attempt_at_ms: row.get::<_, Option<i64>>(9)?.map(unsigned).transpose()?,
         first_sent,
         created_at_ms: unsigned(row.get(12)?)?,
+        failure: row
+            .get::<_, Option<i64>>(13)?
+            .map(|code| OutboxFailure::from_code(code).ok_or(rusqlite::Error::InvalidQuery))
+            .transpose()?,
     })
 }
 
@@ -971,7 +1004,7 @@ pub(crate) fn update_outbox(
         .execute(
             "UPDATE outbox SET ciphertext = ?2, generation = ?3, epoch = ?4, status = ?5, \
                  failures = ?6, next_attempt_at_ms = ?7, first_sent_at_ms = ?8, \
-                 retention_days = ?9 \
+                 retention_days = ?9, failure = ?10 \
              WHERE id = ?1",
             params![
                 entry.id,
@@ -983,6 +1016,7 @@ pub(crate) fn update_outbox(
                 entry.next_attempt_at_ms.map(int),
                 entry.first_sent.map(|(at, _)| int(at)),
                 entry.first_sent.map(|(_, days)| i64::from(days)),
+                entry.failure.map(OutboxFailure::code),
             ],
         )
         .map(|_| ())
@@ -990,12 +1024,14 @@ pub(crate) fn update_outbox(
 }
 
 /// The entry `id` is in the sequence at `seq`: its text becomes a message
-/// there, with its local id, and leaves the outbox.
+/// there, with its local id and this account as its sender (`me`: never an
+/// unread message, task 12), and leaves the outbox.
 pub(crate) fn deliver_outbox(
     connection: &Connection,
     id: i64,
     seq: u64,
     sender_device: Uuid,
+    me: Uuid,
     sent_at_ms: u64,
 ) -> Result<(), LocalStoreError> {
     let conversation: Option<Vec<u8>> = connection
@@ -1024,17 +1060,26 @@ pub(crate) fn deliver_outbox(
     connection
         .execute(
             "INSERT INTO messages (conversation_id, seq, sender_device_id, sent_at_ms, body, \
-                 kind, outbox_id) \
-             SELECT conversation_id, ?2, ?3, ?4, body, 1, id FROM outbox WHERE id = ?1 \
+                 kind, outbox_id, sender_user) \
+             SELECT conversation_id, ?2, ?3, ?4, body, 1, id, ?5 FROM outbox WHERE id = ?1 \
              ON CONFLICT (conversation_id, seq) DO NOTHING",
             params![
                 id,
                 int(seq),
                 sender_device.as_bytes().as_slice(),
-                int(sent_at_ms)
+                int(sent_at_ms),
+                me.as_bytes().as_slice(),
             ],
         )
         .map_err(|error| database(&error))?;
+    connection
+        .execute("DELETE FROM outbox WHERE id = ?1", [id])
+        .map(|_| ())
+        .map_err(|error| database(&error))
+}
+
+/// Deletes the outbox entry `id` (the user deleted a message that failed).
+pub(crate) fn delete_outbox(connection: &Connection, id: i64) -> Result<(), LocalStoreError> {
     connection
         .execute("DELETE FROM outbox WHERE id = ?1", [id])
         .map(|_| ())
@@ -1477,7 +1522,10 @@ pub(crate) fn open_alarms(
     conversation: Uuid,
 ) -> Result<Vec<(AlarmCause, Option<Uuid>)>, LocalStoreError> {
     let mut statement = connection
-        .prepare("SELECT cause, user_id FROM alarms WHERE conversation_id = ?1 AND lifted = 0")
+        .prepare(
+            "SELECT cause, user_id FROM alarms WHERE conversation_id = ?1 AND lifted = 0 \
+             ORDER BY id",
+        )
         .map_err(|error| database(&error))?;
     statement
         .query_map([conversation.as_bytes().as_slice()], |row| {
@@ -1723,6 +1771,206 @@ pub(crate) fn store_reset_at(connection: &Connection) -> Result<Option<u64>, Loc
         .transpose()
 }
 
+/// The name, in `client_state`, of the store reset the user acknowledged
+/// last (task 12): its banner shows while a later reset is kept.
+const STORE_RESET_SEEN: &str = "store_reset_seen_at_ms";
+
+/// The store reset to tell the user: when it happened, if no later
+/// acknowledgement covers it.
+pub(crate) fn store_reset_unseen(connection: &Connection) -> Result<Option<u64>, LocalStoreError> {
+    let Some(reset) = store_reset_at(connection)? else {
+        return Ok(None);
+    };
+    let seen = connection
+        .query_row(
+            "SELECT value FROM client_state WHERE name = ?1",
+            [STORE_RESET_SEEN],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()
+        .map_err(|error| database(&error))?
+        .map(|value| unsigned(value).map_err(|error| database(&error)))
+        .transpose()?;
+    Ok(match seen {
+        Some(seen) if seen >= reset => None,
+        _ => Some(reset),
+    })
+}
+
+/// The user acknowledged the store reset of `reset_at_ms`.
+pub(crate) fn acknowledge_store_reset(
+    connection: &Connection,
+    reset_at_ms: u64,
+) -> Result<(), LocalStoreError> {
+    connection
+        .execute(
+            "INSERT INTO client_state (name, value) VALUES (?1, ?2) \
+             ON CONFLICT (name) DO UPDATE SET value = max(value, excluded.value)",
+            params![STORE_RESET_SEEN, int(reset_at_ms)],
+        )
+        .map(|_| ())
+        .map_err(|error| database(&error))
+}
+
+/// A device of a user, as pinned on this device (task 12, trust screen).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PinnedDevice {
+    pub(crate) device_id: Uuid,
+    pub(crate) pinned_at_ms: u64,
+    /// When another key was seen for it, each once, oldest first.
+    pub(crate) changes_seen_at_ms: Vec<u64>,
+}
+
+/// The devices pinned for `user`, oldest pin first.
+pub(crate) fn pinned_devices(
+    connection: &Connection,
+    user: Uuid,
+) -> Result<Vec<PinnedDevice>, LocalStoreError> {
+    let mut statement = connection
+        .prepare(
+            "SELECT device_id, pinned_at_ms FROM device_keys WHERE user_id = ?1 \
+             ORDER BY pinned_at_ms, device_id",
+        )
+        .map_err(|error| database(&error))?;
+    let devices = statement
+        .query_map([user.as_bytes().as_slice()], |row| {
+            let device: Vec<u8> = row.get(0)?;
+            Ok((uuid(&device)?, unsigned(row.get(1)?)?))
+        })
+        .map_err(|error| database(&error))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| database(&error))?;
+    let mut changes = connection
+        .prepare(
+            "SELECT seen_at_ms FROM device_key_changes WHERE user_id = ?1 AND device_id = ?2 \
+             ORDER BY seen_at_ms",
+        )
+        .map_err(|error| database(&error))?;
+    devices
+        .into_iter()
+        .map(|(device_id, pinned_at_ms)| {
+            let changes_seen_at_ms = changes
+                .query_map(
+                    params![user.as_bytes().as_slice(), device_id.as_bytes().as_slice()],
+                    |row| unsigned(row.get(0)?),
+                )
+                .map_err(|error| database(&error))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|error| database(&error))?;
+            Ok(PinnedDevice {
+                device_id,
+                pinned_at_ms,
+                changes_seen_at_ms,
+            })
+        })
+        .collect()
+}
+
+/// An event of trust with a user, as kept on this device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TrustEvent {
+    /// The user's identity key was pinned.
+    IdentityPinned,
+    /// The safety numbers were compared on this device (the current mark
+    /// only: an earlier one is replaced).
+    Verified,
+    /// The instance served another identity key, not accepted.
+    IdentityChangeSeen,
+    /// The user kept the pinned identity key against that change.
+    IdentityChangeKept,
+    /// A device of the user showed up with another key.
+    DeviceChangeSeen { device: Uuid },
+    /// The user kept the device's pinned key against that change.
+    DeviceChangeKept { device: Uuid },
+    /// A device of the user was pinned.
+    DevicePinned { device: Uuid },
+}
+
+/// The events of trust with `user`, latest first (task 12, trust screen):
+/// read from what this device keeps, never erased.
+pub(crate) fn trust_history(
+    connection: &Connection,
+    user: Uuid,
+) -> Result<Vec<(u64, TrustEvent)>, LocalStoreError> {
+    let mut events: Vec<(u64, TrustEvent)> = Vec::new();
+    if let Some((pinned, verified)) = connection
+        .query_row(
+            "SELECT pinned_at_ms, verified_at_ms FROM identity_keys WHERE user_id = ?1",
+            [user.as_bytes().as_slice()],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<i64>>(1)?)),
+        )
+        .optional()
+        .map_err(|error| database(&error))?
+    {
+        events.push((
+            unsigned(pinned).map_err(|error| database(&error))?,
+            TrustEvent::IdentityPinned,
+        ));
+        if let Some(verified) = verified {
+            events.push((
+                unsigned(verified).map_err(|error| database(&error))?,
+                TrustEvent::Verified,
+            ));
+        }
+    }
+    let mut statement = connection
+        .prepare("SELECT seen_at_ms, kept_at_ms FROM identity_key_changes WHERE user_id = ?1")
+        .map_err(|error| database(&error))?;
+    let changes = statement
+        .query_map([user.as_bytes().as_slice()], |row| {
+            Ok((unsigned(row.get(0)?)?, row.get::<_, Option<i64>>(1)?))
+        })
+        .map_err(|error| database(&error))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| database(&error))?;
+    for (seen, kept) in changes {
+        events.push((seen, TrustEvent::IdentityChangeSeen));
+        if let Some(kept) = kept {
+            events.push((
+                unsigned(kept).map_err(|error| database(&error))?,
+                TrustEvent::IdentityChangeKept,
+            ));
+        }
+    }
+    let mut statement = connection
+        .prepare(
+            "SELECT device_id, seen_at_ms, kept_at_ms FROM device_key_changes WHERE user_id = ?1",
+        )
+        .map_err(|error| database(&error))?;
+    let changes = statement
+        .query_map([user.as_bytes().as_slice()], |row| {
+            let device: Vec<u8> = row.get(0)?;
+            Ok((
+                uuid(&device)?,
+                unsigned(row.get(1)?)?,
+                row.get::<_, Option<i64>>(2)?,
+            ))
+        })
+        .map_err(|error| database(&error))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| database(&error))?;
+    for (device, seen, kept) in changes {
+        events.push((seen, TrustEvent::DeviceChangeSeen { device }));
+        if let Some(kept) = kept {
+            events.push((
+                unsigned(kept).map_err(|error| database(&error))?,
+                TrustEvent::DeviceChangeKept { device },
+            ));
+        }
+    }
+    for device in pinned_devices(connection, user)? {
+        events.push((
+            device.pinned_at_ms,
+            TrustEvent::DevicePinned {
+                device: device.device_id,
+            },
+        ));
+    }
+    // Latest first; at the same time, in the order of the list above.
+    events.sort_by_key(|event| std::cmp::Reverse(event.0));
+    Ok(events)
+}
+
 /// The alarms of `conversation` (`None`: of the account), oldest first.
 pub(crate) fn alarms(
     connection: &Connection,
@@ -1793,36 +2041,49 @@ pub(crate) struct MessageRow {
     pub(crate) kind: MessageKind,
     /// The local id of this device's own message.
     pub(crate) outbox_id: Option<i64>,
+    /// The user who sent it, from the credential the engine verified (this
+    /// account for its own); `None` when unknown.
+    pub(crate) sender_user: Option<Uuid>,
 }
 
-/// The rows of `conversation` before `before` (all if `None`), the latest
-/// `limit` of them, in order: the history, page by page, with the line of
-/// each generation entered at its number.
+/// Which rows of a conversation to read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Page {
+    /// The latest rows numbered before this one (all if `None`).
+    Before(Option<u64>),
+    /// The first rows numbered after this one (task 12, I3): what follows a
+    /// window whose end was let go.
+    After(u64),
+}
+
+/// The rows of `conversation` of `page`, at most `limit` of them, in order:
+/// the history, page by page, with the line of each generation entered at
+/// its number.
 pub(crate) fn messages(
     connection: &Connection,
     conversation: Uuid,
-    before: Option<u64>,
+    page: Page,
     limit: u32,
 ) -> Result<Vec<MessageRow>, LocalStoreError> {
+    let (filter, order, bound) = match page {
+        Page::Before(before) => ("seq < ?2", "DESC", before.map_or(i64::MAX, int)),
+        Page::After(after) => ("seq > ?2", "ASC", int(after)),
+    };
     let mut statement = connection
-        .prepare(
+        .prepare(&format!(
             "SELECT seq, sender_device_id, sent_at_ms, body, kind, gap_until, outbox_id, \
-                    NULL, NULL, NULL \
-             FROM messages WHERE conversation_id = ?1 AND seq < ?2 \
+                    NULL, NULL, NULL, sender_user \
+             FROM messages WHERE conversation_id = ?1 AND {filter} \
              UNION ALL \
              SELECT seq, NULL, written_at_ms, NULL, 4, NULL, NULL, \
-                    generation, cause, backup_taken_at_ms \
-             FROM generation_lines WHERE conversation_id = ?1 AND seq < ?2 \
-             ORDER BY 1 DESC, 5 DESC LIMIT ?3",
-        )
+                    generation, cause, backup_taken_at_ms, NULL \
+             FROM generation_lines WHERE conversation_id = ?1 AND {filter} \
+             ORDER BY 1 {order}, 5 {order} LIMIT ?3"
+        ))
         .map_err(|error| database(&error))?;
     let mut rows = statement
         .query_map(
-            params![
-                conversation.as_bytes().as_slice(),
-                before.map_or(i64::MAX, int),
-                i64::from(limit)
-            ],
+            params![conversation.as_bytes().as_slice(), bound, i64::from(limit)],
             |row| {
                 let sender: Option<Vec<u8>> = row.get(1)?;
                 let kind = match (row.get::<_, i64>(4)?, row.get::<_, Option<i64>>(5)?) {
@@ -1847,20 +2108,155 @@ pub(crate) fn messages(
                     },
                     _ => return Err(rusqlite::Error::InvalidQuery),
                 };
+                let sender_user: Option<Vec<u8>> = row.get(10)?;
                 Ok(MessageRow {
                     seq: unsigned(row.get(0)?)?,
                     sender_device: sender.as_deref().map(uuid).transpose()?,
                     sent_at_ms: unsigned(row.get(2)?)?,
                     kind,
                     outbox_id: row.get(6)?,
+                    sender_user: sender_user.as_deref().map(uuid).transpose()?,
                 })
             },
         )
         .map_err(|error| database(&error))?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| database(&error))?;
-    rows.reverse();
+    if matches!(page, Page::Before(_)) {
+        rows.reverse();
+    }
     Ok(rows)
+}
+
+/// The number of messages of `conversation` the user has not read on this
+/// device (task 12, I4): the rows after its read cursor, counted (never a
+/// difference of numbers), messages and unreadable ones only, without this
+/// account's own (its sender, or an outbox entry's row).
+pub(crate) fn unread(
+    connection: &Connection,
+    conversation: Uuid,
+    me: Uuid,
+) -> Result<u64, LocalStoreError> {
+    connection
+        .query_row(
+            "SELECT count(*) FROM messages m \
+             WHERE m.conversation_id = ?1 AND m.kind IN (1, 2) AND m.outbox_id IS NULL \
+               AND (m.sender_user IS NULL OR m.sender_user != ?2) \
+               AND (m.sender_device_id IS NULL \
+                    OR m.sender_device_id != (SELECT device_id FROM store_info WHERE id = 1)) \
+               AND m.seq > coalesce((SELECT read_up_to_seq FROM conversations c \
+                                     WHERE c.conversation_id = ?1), 0)",
+            params![conversation.as_bytes().as_slice(), me.as_bytes().as_slice()],
+            |row| row.get::<_, i64>(0),
+        )
+        .map_err(|error| database(&error))
+        .and_then(|count| unsigned(count).map_err(|error| database(&error)))
+}
+
+/// The user read `conversation` up to `seq` on this device: its read cursor
+/// moves there, never back, and never past its last row.
+/// Returns whether it moved.
+pub(crate) fn mark_read(
+    connection: &Connection,
+    conversation: Uuid,
+    seq: u64,
+) -> Result<bool, LocalStoreError> {
+    let target = "min(?2, coalesce((SELECT max(coalesce(m.gap_until, m.seq)) FROM messages m \
+                  WHERE m.conversation_id = ?1), 0))";
+    connection
+        .execute(
+            &format!(
+                "UPDATE conversations SET read_up_to_seq = {target} \
+                 WHERE conversation_id = ?1 AND read_up_to_seq < {target}"
+            ),
+            params![conversation.as_bytes().as_slice(), int(seq)],
+        )
+        .map(|changed| changed > 0)
+        .map_err(|error| database(&error))
+}
+
+/// The last row of `conversation` (a message, an unreadable one, a gap's
+/// end, a generation's line): its number and when it came.
+pub(crate) fn last_activity(
+    connection: &Connection,
+    conversation: Uuid,
+) -> Result<Option<MessageRow>, LocalStoreError> {
+    Ok(messages(connection, conversation, Page::Before(None), 1)?
+        .into_iter()
+        .next())
+}
+
+/// A user's name and handle as the friend list last showed them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UserName {
+    pub(crate) user_id: Uuid,
+    pub(crate) handle: String,
+    pub(crate) display_name: String,
+}
+
+/// Keeps the names the friend list shows (task 12, D2a): for display only.
+pub(crate) fn see_user_names(
+    connection: &Connection,
+    names: &[UserName],
+    now_ms: u64,
+) -> Result<(), LocalStoreError> {
+    for name in names {
+        connection
+            .execute(
+                "INSERT INTO user_names (user_id, handle, display_name, seen_at_ms) \
+                 VALUES (?1, ?2, ?3, ?4) \
+                 ON CONFLICT (user_id) DO UPDATE SET handle = excluded.handle, \
+                     display_name = excluded.display_name, seen_at_ms = excluded.seen_at_ms",
+                params![
+                    name.user_id.as_bytes().as_slice(),
+                    name.handle,
+                    name.display_name,
+                    int(now_ms)
+                ],
+            )
+            .map_err(|error| database(&error))?;
+    }
+    Ok(())
+}
+
+/// The name kept for `user`, if the friend list ever showed them.
+pub(crate) fn user_name(
+    connection: &Connection,
+    user: Uuid,
+) -> Result<Option<UserName>, LocalStoreError> {
+    connection
+        .query_row(
+            "SELECT handle, display_name FROM user_names WHERE user_id = ?1",
+            [user.as_bytes().as_slice()],
+            |row| {
+                Ok(UserName {
+                    user_id: user,
+                    handle: row.get(0)?,
+                    display_name: row.get(1)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|error| database(&error))
+}
+
+/// The other user of the DM `conversation`, if kept.
+pub(crate) fn dm_peer(
+    connection: &Connection,
+    conversation: Uuid,
+) -> Result<Option<Uuid>, LocalStoreError> {
+    let peer: Option<Vec<u8>> = connection
+        .query_row(
+            "SELECT peer FROM dm_peers WHERE conversation_id = ?1",
+            [conversation.as_bytes().as_slice()],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| database(&error))?;
+    peer.as_deref()
+        .map(uuid)
+        .transpose()
+        .map_err(|error| database(&error))
 }
 
 /// The identity keys pinned for `users`, those this device has.

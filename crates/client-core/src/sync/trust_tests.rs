@@ -98,13 +98,17 @@ async fn this_account_s_key_served_differently_alarms_the_account() {
     let alice = Device::new(1, &root());
     let me = alice.user_id;
     let (k, f) = (vec![7_u8; 32], vec![9_u8; 32]);
-    served(&alice, vec![(me, k.clone())], vec![me], NOW_MS).await;
+    let pinned = served(&alice, vec![(me, k.clone())], vec![me], NOW_MS).await;
+    assert!(!pinned.account_alarm, "the application is told of nothing");
     for at in 1..4 {
         let lie = served(&alice, vec![(me, f.clone())], vec![me], NOW_MS + at).await;
         assert!(
             lie.changed.is_empty() && lie.pending.is_empty(),
             "no conversation"
         );
+        // Task 12 (I2): raised, or still open, the application is told
+        // (`SyncEvent::Account`).
+        assert!(lie.account_alarm);
     }
     assert_eq!(
         count(
@@ -119,7 +123,8 @@ async fn this_account_s_key_served_differently_alarms_the_account() {
         .execute_for_tests("UPDATE alarms SET lifted = 1, lifted_at_ms = 5")
         .await
         .unwrap();
-    served(&alice, vec![(me, k)], vec![me], NOW_MS + 5).await;
+    let right = served(&alice, vec![(me, k)], vec![me], NOW_MS + 5).await;
+    assert!(!right.account_alarm);
     assert_eq!(
         count(&alice, "SELECT count(*) FROM alarms WHERE lifted = 0").await,
         0

@@ -134,7 +134,9 @@ async fn a_dead_group_is_recreated_at_this_device_s_turn() {
     let rows = dm
         .alice
         .store
-        .transaction(|transaction| kept::messages(transaction, CONVERSATION, None, 100))
+        .transaction(|transaction| {
+            kept::messages(transaction, CONVERSATION, kept::Page::Before(None), 100)
+        })
         .await
         .unwrap();
     assert!(rows.iter().any(|row| row.kind

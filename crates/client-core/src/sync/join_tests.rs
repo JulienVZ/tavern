@@ -295,7 +295,7 @@ async fn an_external_commit_joins_without_the_earlier_state() {
     assert!(
         running
             .engine
-            .messages(CONVERSATION, None, 10)
+            .messages(CONVERSATION, kept::Page::Before(None), 10)
             .await
             .unwrap()
             .is_empty()
@@ -338,7 +338,7 @@ async fn a_resync_writes_the_numbers_missed_as_a_gap() {
     let cursor = kept_conversation(&dm).await.unwrap().cursor;
     let rows = running
         .engine
-        .messages(CONVERSATION, None, 10)
+        .messages(CONVERSATION, kept::Page::Before(None), 10)
         .await
         .unwrap();
     assert_eq!(rows[0].seq, 2);
@@ -457,7 +457,7 @@ async fn a_device_back_after_its_removal_sees_the_gap() {
     .await;
     let rows = running
         .engine
-        .messages(CONVERSATION, None, 10)
+        .messages(CONVERSATION, kept::Page::Before(None), 10)
         .await
         .unwrap();
     assert_eq!(rows.len(), 1, "{rows:?}");
@@ -740,7 +740,9 @@ async fn a_participant_without_a_trusted_key_makes_it_wait() {
 async fn rows_of(dm: &Dm) -> Vec<kept::MessageRow> {
     dm.alice
         .store
-        .transaction(|transaction| kept::messages(transaction, CONVERSATION, None, 100))
+        .transaction(|transaction| {
+            kept::messages(transaction, CONVERSATION, kept::Page::Before(None), 100)
+        })
         .await
         .unwrap()
 }

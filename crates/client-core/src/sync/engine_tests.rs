@@ -737,6 +737,7 @@ async fn a_removal_behind_the_cursor_is_found_from_the_list() {
             let conversation = kept::conversation(transaction, CONVERSATION)?.unwrap();
             let reader = read::Reader {
                 device,
+                user: Uuid::from_u128(1),
                 expected: super::testing::expected(&participants),
                 roster: &keys,
                 now_ms: NOW_MS,

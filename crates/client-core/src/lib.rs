@@ -26,7 +26,7 @@ mod sync;
 pub use account::{
     Client, InstanceClient, LoginStep, NewAccount, PendingTotp, Registered, SignedIn,
 };
-pub use error::{ClientError, TrustRefusal};
+pub use error::{ClientError, MessageRefusal, TrustRefusal};
 pub use gateway::{
     Gateway, GatewayEvent, NewDevice, Relation, RequestError, SecurityNotice, SecurityNoticeKind,
     SessionEnd,
@@ -38,8 +38,10 @@ pub use store::{
     KeychainStore, KnownAccount, KnownAccounts, MemoryStore, SecretStore, StoredDevice,
 };
 pub use sync::{
-    AlarmKind, AlarmView, ConversationState, ConversationView, GenerationCause, MessageContent,
-    MessageView, OutgoingStatus, OutgoingView, SyncEngine, SyncEvent, TrustLevel, UserTrustView,
+    AlarmKind, AlarmView, ConversationState, ConversationSummary, ConversationView,
+    GenerationCause, MessageContent, MessageView, OutgoingFailure, OutgoingStatus, OutgoingView,
+    PinnedDeviceView, ResyncRetryView, SyncEngine, SyncEvent, TrustEventView, TrustLevel,
+    UserNameView, UserTrustView,
 };
 #[cfg(feature = "test-faults")]
 pub use sync::{CommitSent, CrashPoint, FaultCommit, MessageSent};

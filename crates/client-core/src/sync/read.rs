@@ -58,6 +58,8 @@ pub(crate) struct Read {
 pub(crate) struct Reader<'a, R: Roster> {
     /// This device.
     pub(crate) device: Uuid,
+    /// This account: the sender of its own messages (task 12).
+    pub(crate) user: Uuid,
     pub(crate) expected: ExpectedGroup<'a>,
     pub(crate) roster: &'a R,
     pub(crate) now_ms: u64,
@@ -198,6 +200,7 @@ pub(crate) fn read_batch<R: Roster>(
                         entry.id,
                         message.seq,
                         reader.device,
+                        reader.user,
                         message.server_time_ms,
                     )?;
                     read.delivered += 1;
@@ -205,12 +208,16 @@ pub(crate) fn read_batch<R: Roster>(
             }
             proto::MessageKind::Application => {
                 match current.process(&provider, &message.mls_message, reader.roster) {
-                    Ok(Incoming::Application { content, .. }) => store_text(
+                    Ok(Incoming::Application {
+                        content,
+                        sender: verified,
+                    }) => store_text(
                         transaction,
                         &StoredText {
                             conversation: id,
                             seq: message.seq,
                             sender_device: sender(message),
+                            sender_user: verified.map(|leaf| Uuid::from_bytes(leaf.user_id)),
                             sent_at_ms: message.server_time_ms,
                             body: content.expose(),
                         },

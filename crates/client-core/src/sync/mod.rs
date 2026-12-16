@@ -13,10 +13,13 @@ pub(crate) mod pace;
 pub(crate) mod state;
 
 pub(crate) mod read;
+pub(crate) mod screens;
 
 pub use self::live::{
-    AlarmKind, AlarmView, ConversationState, ConversationView, GenerationCause, MessageContent,
-    MessageView, OutgoingStatus, OutgoingView, SyncEngine, TrustLevel, UserTrustView,
+    AlarmKind, AlarmView, ConversationState, ConversationSummary, ConversationView,
+    GenerationCause, MessageContent, MessageView, OutgoingFailure, OutgoingStatus, OutgoingView,
+    PinnedDeviceView, ResyncRetryView, SyncEngine, TrustEventView, TrustLevel, UserNameView,
+    UserTrustView,
 };
 pub(crate) use self::live::{Checked, Live, trusted_identity_keys};
 #[cfg(test)]
@@ -326,6 +329,9 @@ pub(crate) struct TrustedKeys {
     /// The users whose served key is the pinned one again: a change of
     /// circumstances (Im6).
     pub(crate) restored: Vec<Uuid>,
+    /// The alarm of the account was raised, or is still open (task 12, I2):
+    /// the application is told.
+    pub(crate) account_alarm: bool,
 }
 
 /// The identity keys a conversation's devices are checked against.
@@ -575,6 +581,9 @@ pub enum SyncEvent {
     /// The application fell behind: events of the gateway were dropped
     /// for this one. It reads everything again, as at a `Connected`.
     Reload,
+    /// The alarm of the account was raised, raised again or lifted (task
+    /// 12, I2): the application reads it again.
+    Account,
 }
 
 /// The members of a conversation, from the list.
@@ -620,6 +629,8 @@ enum Input {
     ReadOld(AfterOldRead),
     /// Claims, builds and keeps this device's recreation of the group.
     Recreate,
+    /// The user's action on a message of the outbox (task 12).
+    Outbox(Arc<screens::OutboxAsk>),
 }
 
 impl Input {
@@ -642,6 +653,7 @@ impl Input {
             Self::Report => "report",
             Self::ReadOld(_) => "read-old",
             Self::Recreate => "recreate",
+            Self::Outbox(_) => "outbox",
         }
     }
 
@@ -815,6 +827,15 @@ struct Shared<I: Instance> {
 pub(crate) struct Engine<I: Instance> {
     shared: Arc<Shared<I>>,
     stop: Arc<watch::Sender<bool>>,
+}
+
+impl<I: Instance> Clone for Engine<I> {
+    fn clone(&self) -> Self {
+        Self {
+            shared: Arc::clone(&self.shared),
+            stop: Arc::clone(&self.stop),
+        }
+    }
 }
 
 impl<I: Instance> Engine<I> {
@@ -1070,42 +1091,17 @@ impl<I: Instance> Engine<I> {
         Ok(id)
     }
 
-    /// The rows of `conversation` before `before`, the latest `limit`.
+    /// The rows of `conversation` of `page`, at most `limit`.
     pub(crate) async fn messages(
         &self,
         conversation: Uuid,
-        before: Option<u64>,
+        page: kept::Page,
         limit: u32,
     ) -> Result<Vec<MessageRow>, Failure> {
         Ok(self
             .shared
             .store
-            .transaction(move |transaction| {
-                kept::messages(transaction, conversation, before, limit)
-            })
-            .await?)
-    }
-
-    /// The conversation as this device keeps it, its messages not yet in
-    /// the sequence (waiting, failed or past the retention), and the DM
-    /// that continues it after a restore, if one does.
-    pub(crate) async fn conversation(
-        &self,
-        conversation: Uuid,
-    ) -> Result<Option<(Conversation, Vec<OutboxEntry>, Option<Uuid>)>, Failure> {
-        Ok(self
-            .shared
-            .store
-            .transaction(move |transaction| {
-                Ok::<_, LocalStoreError>(match kept::conversation(transaction, conversation)? {
-                    Some(found) => Some((
-                        found,
-                        kept::outbox(transaction, conversation)?,
-                        kept::continued_by(transaction, conversation)?,
-                    )),
-                    None => None,
-                })
-            })
+            .transaction(move |transaction| kept::messages(transaction, conversation, page, limit))
             .await?)
     }
 }
@@ -1545,6 +1541,9 @@ impl<I: Instance> Shared<I> {
             let epoch = self.trust_epoch.load(Ordering::Acquire);
             match self.instance.identity_keys(missing.clone()).await {
                 Ok(found) => {
+                    if found.account_alarm {
+                        self.tell(SyncEvent::Account);
+                    }
                     // Kept only if nothing made them stale meanwhile (a
                     // decision of trust): a user kept waiting in memory
                     // would raise its alarm again and again.
@@ -1960,9 +1959,12 @@ async fn handle_events<I: Instance>(
                 // each connection (task 11, S): the alarm of the account.
                 let own = Arc::clone(shared);
                 spawn(shared, async move {
-                    if let Err(error) = own.instance.identity_keys(vec![own.instance.user()]).await
-                    {
-                        tracing::warn!(%error, "cannot compare this account's identity key");
+                    match own.instance.identity_keys(vec![own.instance.user()]).await {
+                        Ok(found) if found.account_alarm => own.tell(SyncEvent::Account),
+                        Ok(_) => {}
+                        Err(error) => {
+                            tracing::warn!(%error, "cannot compare this account's identity key");
+                        }
                     }
                 });
                 let pass = Arc::clone(shared);
@@ -2514,6 +2516,7 @@ async fn handle<I: Instance>(
         Input::Report => report(shared, id).await,
         Input::ReadOld(after) => read_old(shared, id, *after).await,
         Input::Recreate => recreate(shared, id).await,
+        Input::Outbox(ask) => screens::outbox_action(shared, id, ask).await,
     }
 }
 
@@ -2682,6 +2685,7 @@ async fn read_messages<I: Instance>(
             let trust = Trust::read(transaction, &roster, me)?;
             let reader = read::Reader {
                 device,
+                user: me,
                 expected: ExpectedGroup {
                     identity: identity(&current),
                     participants: &members.0,
@@ -4124,6 +4128,7 @@ async fn sent<I: Instance>(
             shared.crash_point(CrashPoint::MessageAccepted).await;
             let local = entry.id;
             let (now_ms, minor) = ((shared.now)(), shared.known());
+            let me = shared.instance.user();
             let sent = shared
                 .store
                 .transaction(move |transaction| {
@@ -4132,7 +4137,14 @@ async fn sent<I: Instance>(
                     if kept::outbox_entry(transaction, local)?.is_none() {
                         return Ok(None);
                     }
-                    kept::deliver_outbox(transaction, local, ack.seq, device, ack.server_time_ms)?;
+                    kept::deliver_outbox(
+                        transaction,
+                        local,
+                        ack.seq,
+                        device,
+                        me,
+                        ack.server_time_ms,
+                    )?;
                     // Counted for the leaf's update (decision 3).
                     Ok::<_, Failure>(Some(transition(
                         transaction,
@@ -4153,6 +4165,7 @@ async fn sent<I: Instance>(
             // Definitive: failed at once.
             E::InvalidArgument | E::PayloadTooLarge => {
                 entry.status = OutboxStatus::Failed;
+                entry.failure = Some(kept::OutboxFailure::RefusedPermanently);
                 update(shared, entry).await?;
                 shared.tell(SyncEvent::Conversation(id));
                 Ok(true)
@@ -4192,6 +4205,7 @@ async fn sent<I: Instance>(
                 entry.failures = entry.failures.saturating_add(1);
                 if entry.failures >= SEND_FAILURES {
                     entry.status = OutboxStatus::Failed;
+                    entry.failure = Some(kept::OutboxFailure::FailedTransient);
                     entry.next_attempt_at_ms = None;
                 } else {
                     let wait = backoff(entry.failures);
@@ -4858,3 +4872,7 @@ mod recreate_tests;
 #[cfg(test)]
 #[path = "restore_tests.rs"]
 mod restore_tests;
+
+#[cfg(test)]
+#[path = "screens_tests.rs"]
+mod screens_tests;

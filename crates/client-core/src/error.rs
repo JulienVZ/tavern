@@ -83,6 +83,8 @@ pub enum ClientError {
     /// 0019, task 11).
     #[error("this decision of trust is refused: {0:?}")]
     TrustRefused(TrustRefusal),
+    #[error("this action on a message is refused: {0:?}")]
+    MessageRefused(MessageRefusal),
     /// The account's keys are stored in a format that this client no longer
     /// reads: the account was created by a much older version of Tavern and
     /// cannot be used any more. Not a sign of tampering.
@@ -146,6 +148,24 @@ impl From<CryptoError> for ClientError {
             other => Self::Crypto(other),
         }
     }
+}
+
+/// Why an action on a message is refused (task 12).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MessageRefusal {
+    /// Larger than the content a message can hold (64 KiB less the length
+    /// of the padding's header), in UTF-8 bytes.
+    TooLong,
+    /// No such message waits on this device.
+    NoSuchMessage,
+    /// Only a message that failed, or past the retention, is deleted.
+    NotFailed,
+    /// Past the retention since its first send: never sent again.
+    Expired,
+    /// The instance refused it for good: never sent again as it is.
+    RefusedPermanently,
+    /// Rows before one number and after another are asked at once.
+    BeforeAndAfter,
 }
 
 /// Why a decision of trust is refused (ADR 0019, task 11).

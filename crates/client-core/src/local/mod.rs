@@ -143,19 +143,11 @@ impl ProfileLock {
     pub fn acquire(local_data: &Path, profile: Option<&str>) -> Result<Self, LocalStoreError> {
         let directory = local_data.join("profiles");
         std::fs::create_dir_all(&directory)?;
-        // Any profile name, as a file name: its bytes in hexadecimal.
-        let name = profile.map_or_else(
-            || "default".to_owned(),
-            |profile| {
-                let hex: String = profile.bytes().map(|byte| format!("{byte:02x}")).collect();
-                format!("profile-{hex}")
-            },
-        );
         let file = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
-            .open(directory.join(format!("{name}.lock")))?;
+            .open(directory.join(format!("{}.lock", profile_file_name(profile))))?;
         match file.try_lock() {
             Ok(()) => Ok(Self {
                 _file: file,
@@ -176,6 +168,26 @@ impl ProfileLock {
     pub fn profile(&self) -> Option<&str> {
         self.profile.as_deref()
     }
+
+    /// The file of the profile's settings of the interface (task 12: the
+    /// theme), readable before any sign-in; never a secret.
+    pub fn settings_file(&self) -> PathBuf {
+        self.local_data.join("profiles").join(format!(
+            "{}.settings.json",
+            profile_file_name(self.profile.as_deref())
+        ))
+    }
+}
+
+/// Any profile name, as a file name: its bytes in hexadecimal.
+fn profile_file_name(profile: Option<&str>) -> String {
+    profile.map_or_else(
+        || "default".to_owned(),
+        |profile| {
+            let hex: String = profile.bytes().map(|byte| format!("{byte:02x}")).collect();
+            format!("profile-{hex}")
+        },
+    )
 }
 
 /// What a store belongs to besides its account and device: the profile this
@@ -601,6 +613,8 @@ pub(crate) struct StoredText<'a> {
     pub(crate) conversation: Uuid,
     pub(crate) seq: u64,
     pub(crate) sender_device: Option<Uuid>,
+    /// The user of the credential the engine verified (task 12).
+    pub(crate) sender_user: Option<Uuid>,
     pub(crate) sent_at_ms: u64,
     pub(crate) body: &'a [u8],
 }
@@ -623,14 +637,16 @@ pub(crate) fn store_text(
         .map_err(|error| database(&error))?;
     transaction
         .execute(
-            "INSERT INTO messages (conversation_id, seq, sender_device_id, sent_at_ms, body) \
-             VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT INTO messages (conversation_id, seq, sender_device_id, sent_at_ms, body, \
+                 sender_user) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             (
                 text.conversation.as_bytes().as_slice(),
                 i64::try_from(text.seq).unwrap_or(i64::MAX),
                 text.sender_device.map(|device| device.as_bytes().to_vec()),
                 i64::try_from(text.sent_at_ms).unwrap_or(i64::MAX),
                 text.body,
+                text.sender_user.map(|user| user.as_bytes().to_vec()),
             ),
         )
         .map(|_| ())
@@ -884,6 +900,8 @@ fn create_private_dir(path: &Path) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod mls_tests;
+#[cfg(test)]
+mod screens_tests;
 #[cfg(test)]
 mod sync_tests;
 #[cfg(test)]

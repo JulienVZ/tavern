@@ -16,12 +16,18 @@ use tavern_protocol::rest;
 use tokio::sync::OnceCell;
 use uuid::Uuid;
 
+use super::screens::{
+    Kept, MAX_TEXT_BYTES, OutboxAction, Window, listed, outgoing_status, text_fits,
+};
 use super::{Engine, Instance, Trust, TrustedKeys};
 use crate::account::{Client, now_ms};
 use crate::error::ClientError;
+use crate::error::MessageRefusal;
 use crate::error::TrustRefusal;
 use crate::gateway::{Gateway, RequestError};
-use crate::local::sync::{self as kept, AlarmCause, BrokenCause, MessageKind, OutboxStatus, State};
+use crate::local::sync::{
+    self as kept, AlarmCause, BrokenCause, MessageKind, MessageRow, OutboxFailure, Page, State,
+};
 
 /// The connection whose instance generation the client checked last (task
 /// 10c, C): the transmitter sets it once that check passed, before it hands
@@ -200,6 +206,7 @@ pub(crate) fn record_served(
             // Its own key served differently: the alarm of the
             // account, raised once while open (task 11, S).
             if seen.inserted || seen.pending {
+                trusted.account_alarm = true;
                 kept::record_alarm(
                     transaction,
                     None,
@@ -236,6 +243,11 @@ pub(crate) fn record_served(
 /// (ADR 0019, task 10b). Started by [`Client::start_sync`]. Stop it with
 /// [`SyncEngine::stop`] before the local store closes (signing out), before
 /// erasing the device, and when the session ended.
+///
+/// A clone is another handle on the same engine (task 12: the shell takes
+/// one and releases its session before any network wait); stopping one
+/// stops the engine.
+#[derive(Clone)]
 pub struct SyncEngine {
     engine: Engine<Live>,
     live: Arc<Live>,
@@ -323,6 +335,100 @@ pub struct ConversationView {
     /// is not updated: when the first was sent (or its Welcome came), plus
     /// the retention the instance announced.
     pub messages_lost_from_ms: Option<u64>,
+    /// The user's retry of a conversation broken by its resyncs (task 10c,
+    /// decision 4): `None`, the retry is offered; `Failed`, the recreation.
+    pub resync_retry: ResyncRetryView,
+    /// The user kept the pinned keys: the group is recreated with them
+    /// (with `creation_failed`, the instance still serves another key).
+    pub recreate_pinned: bool,
+    /// The kinds of the alarms open in the conversation, those that only
+    /// keeping the pinned key lifts first.
+    pub open_alarms: Vec<AlarmKind>,
+    /// Its messages the user has not read on this device.
+    pub unread: u64,
+    /// For a DM, the other user.
+    pub peer: Option<Uuid>,
+    /// Their name and handle as the friend list last showed them (display
+    /// only, never trust).
+    pub peer_name: Option<UserNameView>,
+    /// In `Joined`, how many devices each participant has in the group.
+    pub member_devices: Option<Vec<(Uuid, u32)>>,
+}
+
+impl ConversationView {
+    /// The participants with no device in the group (`Joined` only).
+    pub fn members_without_device(&self) -> Vec<Uuid> {
+        self.member_devices
+            .iter()
+            .flatten()
+            .filter(|(_, count)| *count == 0)
+            .map(|(user, _)| *user)
+            .collect()
+    }
+}
+
+/// The user's retry of a conversation broken by its resyncs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResyncRetryView {
+    /// Not tried: the retry is offered.
+    None,
+    /// Under way (the conversation resyncs).
+    Trying,
+    /// It failed: the recreation is offered.
+    Failed,
+}
+
+/// A user's name and handle, as the friend list last showed them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserNameView {
+    pub handle: String,
+    pub display_name: String,
+}
+
+/// A conversation in the list: its view, its last row, and its unread
+/// messages with those of the DMs it continues.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConversationSummary {
+    pub view: ConversationView,
+    pub last: Option<MessageView>,
+    pub unread: u64,
+}
+
+/// A device of a user, as pinned on this device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinnedDeviceView {
+    pub device_id: Uuid,
+    pub pinned_at_ms: u64,
+    /// When another key was seen for it, oldest first.
+    pub changes_seen_at_ms: Vec<u64>,
+}
+
+/// An event of trust with a user, as kept on this device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrustEventView {
+    IdentityPinned,
+    /// The safety numbers compared on this device (the current mark only).
+    Verified,
+    IdentityChangeSeen,
+    IdentityChangeKept,
+    DeviceChangeSeen {
+        device: Uuid,
+    },
+    DeviceChangeKept {
+        device: Uuid,
+    },
+    DevicePinned {
+        device: Uuid,
+    },
+}
+
+/// Why a message of this device failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutgoingFailure {
+    /// Refused for good by the instance: not sent again as it is.
+    RefusedPermanently,
+    /// Three transient failures: it may be sent again.
+    FailedTransient,
 }
 
 /// Where a message of this device not yet in the sequence stands.
@@ -330,6 +436,8 @@ pub struct ConversationView {
 pub enum OutgoingStatus {
     /// Sending, or waiting to be sent.
     Sending,
+    /// Waiting: the conversation does not send now (not joined, read only).
+    Waiting,
     /// Not sent: refused, or three transient failures.
     Failed,
     /// Past the retention since its first send: never sent again.
@@ -344,6 +452,8 @@ pub struct OutgoingView {
     pub text: String,
     pub status: OutgoingStatus,
     pub created_at_ms: u64,
+    /// Why it failed, when it did and the cause is known.
+    pub failure: Option<OutgoingFailure>,
 }
 
 /// What a row of a conversation holds.
@@ -398,6 +508,9 @@ pub struct MessageView {
     pub sent_at_ms: u64,
     /// The local id of this device's own message.
     pub local_id: Option<i64>,
+    /// The user who sent it, from the credential the engine verified (this
+    /// account for its own); `None` when unknown.
+    pub sender_user: Option<Uuid>,
     pub content: MessageContent,
 }
 
@@ -560,6 +673,30 @@ fn text(body: &[u8]) -> String {
     String::from_utf8_lossy(body).into_owned()
 }
 
+fn message_view(row: MessageRow) -> MessageView {
+    MessageView {
+        seq: row.seq,
+        sender_device: row.sender_device,
+        sent_at_ms: row.sent_at_ms,
+        local_id: row.outbox_id,
+        sender_user: row.sender_user,
+        content: match row.kind {
+            MessageKind::Text(body) => MessageContent::Text(text(&body)),
+            MessageKind::Unreadable => MessageContent::Unreadable,
+            MessageKind::Gap { until } => MessageContent::Gap { until },
+            MessageKind::Generation {
+                generation,
+                cause,
+                backup_taken_at_ms,
+            } => MessageContent::Generation {
+                generation,
+                cause: cause.map(GenerationCause::from),
+                backup_taken_at_ms,
+            },
+        },
+    }
+}
+
 impl SyncEngine {
     pub(crate) fn new(engine: Engine<Live>, live: Arc<Live>) -> Self {
         Self { engine, live }
@@ -572,13 +709,20 @@ impl SyncEngine {
     }
 
     /// Queues `text` to send in `conversation`; returns its local id. Sent
-    /// in order, at the engine's pace, kept across restarts.
+    /// in order, at the engine's pace, kept across restarts. Refused past
+    /// the content a message holds, in UTF-8 bytes (task 12).
     pub async fn send_text(&self, conversation: Uuid, text: &str) -> Result<i64, ClientError> {
+        if !text_fits(text) {
+            return Err(ClientError::MessageRefused(MessageRefusal::TooLong));
+        }
         Ok(self
             .engine
             .send_text(conversation, text.as_bytes().to_vec())
             .await?)
     }
+
+    /// The largest text a message holds, in UTF-8 bytes.
+    pub const MAX_TEXT_BYTES: usize = MAX_TEXT_BYTES;
 
     /// The rows of `conversation` numbered before `before` (all if `None`),
     /// the latest `limit` of them, in order.
@@ -590,29 +734,27 @@ impl SyncEngine {
     ) -> Result<Vec<MessageView>, ClientError> {
         Ok(self
             .engine
-            .messages(conversation, before, limit)
+            .messages(conversation, Page::Before(before), limit)
             .await?
             .into_iter()
-            .map(|row| MessageView {
-                seq: row.seq,
-                sender_device: row.sender_device,
-                sent_at_ms: row.sent_at_ms,
-                local_id: row.outbox_id,
-                content: match row.kind {
-                    MessageKind::Text(body) => MessageContent::Text(text(&body)),
-                    MessageKind::Unreadable => MessageContent::Unreadable,
-                    MessageKind::Gap { until } => MessageContent::Gap { until },
-                    MessageKind::Generation {
-                        generation,
-                        cause,
-                        backup_taken_at_ms,
-                    } => MessageContent::Generation {
-                        generation,
-                        cause: cause.map(GenerationCause::from),
-                        backup_taken_at_ms,
-                    },
-                },
-            })
+            .map(message_view)
+            .collect())
+    }
+
+    /// The rows of `conversation` numbered after `after`, the first `limit`
+    /// of them, in order (task 12, I3).
+    pub async fn messages_after(
+        &self,
+        conversation: Uuid,
+        after: u64,
+        limit: u32,
+    ) -> Result<Vec<MessageView>, ClientError> {
+        Ok(self
+            .engine
+            .messages(conversation, Page::After(after), limit)
+            .await?
+            .into_iter()
+            .map(message_view)
             .collect())
     }
 
@@ -621,39 +763,248 @@ impl SyncEngine {
         &self,
         conversation: Uuid,
     ) -> Result<Option<ConversationView>, ClientError> {
-        let Some((kept, outbox, continued_by)) = self.engine.conversation(conversation).await?
-        else {
-            return Ok(None);
+        Ok(self
+            .engine
+            .kept(conversation, None)
+            .await?
+            .map(|kept| self.view(kept).0))
+    }
+
+    /// `conversation` and the rows of a window of it, read in one
+    /// transaction (task 12, minor 2): rows before `before` (the latest
+    /// `limit`), or after `after` (the first `limit`). Never both.
+    pub async fn conversation_window(
+        &self,
+        conversation: Uuid,
+        before: Option<u64>,
+        after: Option<u64>,
+        limit: u32,
+    ) -> Result<Option<(ConversationView, Vec<MessageView>)>, ClientError> {
+        let page = match (before, after) {
+            (Some(_), Some(_)) => {
+                return Err(ClientError::MessageRefused(MessageRefusal::BeforeAndAfter));
+            }
+            (_, Some(after)) => Page::After(after),
+            (before, None) => Page::Before(before),
         };
-        Ok(Some(ConversationView {
+        Ok(self
+            .engine
+            .kept(conversation, Some(Window { page, limit }))
+            .await?
+            .map(|kept| {
+                let (view, rows) = self.view(kept);
+                (view, rows.into_iter().map(message_view).collect())
+            }))
+    }
+
+    /// The conversations to list, in no order: a DM continued after a
+    /// restore is not listed, its continuation is, with the unread messages
+    /// of both, and the last row of the earlier one while the continuation
+    /// has none (task 12).
+    pub async fn conversations(&self) -> Result<Vec<ConversationSummary>, ClientError> {
+        let all = self.engine.all_kept().await?;
+        Ok(listed(all)
+            .into_iter()
+            .map(|listed| {
+                let (view, _) = self.view(listed.kept);
+                ConversationSummary {
+                    view,
+                    last: listed.last.map(message_view),
+                    unread: listed.unread,
+                }
+            })
+            .collect())
+    }
+
+    /// The user read `conversation` up to `seq` on this device.
+    pub async fn mark_read(&self, conversation: Uuid, seq: u64) -> Result<(), ClientError> {
+        Ok(self.engine.mark_read(conversation, seq).await?)
+    }
+
+    /// Sends again the message `local_id` of `conversation` that failed
+    /// (task 12, minor 3): its id and first send kept, its transient
+    /// failures counted from zero. Refused past the retention, and for a
+    /// message the instance refused for good.
+    pub async fn retry_message(
+        &self,
+        conversation: Uuid,
+        local_id: i64,
+    ) -> Result<(), ClientError> {
+        self.engine
+            .outbox_action(conversation, local_id, OutboxAction::Retry)
+            .await?
+            .map_err(ClientError::MessageRefused)
+    }
+
+    /// Deletes the message `local_id` of `conversation`, one that failed or
+    /// is past the retention.
+    pub async fn discard_message(
+        &self,
+        conversation: Uuid,
+        local_id: i64,
+    ) -> Result<(), ClientError> {
+        self.engine
+            .outbox_action(conversation, local_id, OutboxAction::Discard)
+            .await?
+            .map_err(ClientError::MessageRefused)
+    }
+
+    /// The friend list, its names kept for the conversations of former
+    /// friends (display only, task 12, D2a).
+    pub async fn friends(&self) -> Result<rest::FriendList, ClientError> {
+        let list = self.live.client.friends().await?;
+        let names: Vec<kept::UserName> = list
+            .friends
+            .iter()
+            .chain(&list.received)
+            .chain(&list.sent)
+            .chain(&list.blocked)
+            .map(|user| kept::UserName {
+                user_id: user.user_id,
+                handle: user.handle.clone(),
+                display_name: user.display_name.clone(),
+            })
+            .collect();
+        let now = now_ms();
+        self.live
+            .client
+            .local_store()
+            .transaction(move |transaction| kept::see_user_names(transaction, &names, now))
+            .await?;
+        Ok(list)
+    }
+
+    /// The devices pinned for `user` on this device, oldest first.
+    pub async fn user_devices(&self, user: Uuid) -> Result<Vec<PinnedDeviceView>, ClientError> {
+        let devices = self
+            .live
+            .client
+            .local_store()
+            .transaction(move |transaction| kept::pinned_devices(transaction, user))
+            .await?;
+        Ok(devices
+            .into_iter()
+            .map(|device| PinnedDeviceView {
+                device_id: device.device_id,
+                pinned_at_ms: device.pinned_at_ms,
+                changes_seen_at_ms: device.changes_seen_at_ms,
+            })
+            .collect())
+    }
+
+    /// The events of trust with `user` kept on this device, latest first.
+    pub async fn trust_history(
+        &self,
+        user: Uuid,
+    ) -> Result<Vec<(u64, TrustEventView)>, ClientError> {
+        let events = self
+            .live
+            .client
+            .local_store()
+            .transaction(move |transaction| kept::trust_history(transaction, user))
+            .await?;
+        Ok(events
+            .into_iter()
+            .map(|(at, event)| {
+                (
+                    at,
+                    match event {
+                        kept::TrustEvent::IdentityPinned => TrustEventView::IdentityPinned,
+                        kept::TrustEvent::Verified => TrustEventView::Verified,
+                        kept::TrustEvent::IdentityChangeSeen => TrustEventView::IdentityChangeSeen,
+                        kept::TrustEvent::IdentityChangeKept => TrustEventView::IdentityChangeKept,
+                        kept::TrustEvent::DeviceChangeSeen { device } => {
+                            TrustEventView::DeviceChangeSeen { device }
+                        }
+                        kept::TrustEvent::DeviceChangeKept { device } => {
+                            TrustEventView::DeviceChangeKept { device }
+                        }
+                        kept::TrustEvent::DevicePinned { device } => {
+                            TrustEventView::DevicePinned { device }
+                        }
+                    },
+                )
+            })
+            .collect())
+    }
+
+    /// When this device's store replaced one it had, if the user has not
+    /// acknowledged it yet (task 12): the keys of their friends were pinned
+    /// again.
+    pub async fn store_reset(&self) -> Result<Option<u64>, ClientError> {
+        Ok(self
+            .live
+            .client
+            .local_store()
+            .transaction(|transaction| kept::store_reset_unseen(transaction))
+            .await?)
+    }
+
+    /// The user acknowledged the store reset of `reset_at_ms`.
+    pub async fn acknowledge_store_reset(&self, reset_at_ms: u64) -> Result<(), ClientError> {
+        Ok(self
+            .live
+            .client
+            .local_store()
+            .transaction(move |transaction| kept::acknowledge_store_reset(transaction, reset_at_ms))
+            .await?)
+    }
+
+    /// The view of a conversation kept, and the rows read with it.
+    fn view(&self, kept: Kept) -> (ConversationView, Vec<MessageRow>) {
+        let conversation = kept.conversation.id;
+        let view = ConversationView {
             conversation_id: conversation,
-            state: kept.state.into(),
-            read_only: kept.read_only,
+            state: kept.conversation.state.into(),
+            read_only: kept.conversation.read_only,
             instance_too_old: self.engine.instance_too_old(),
-            creation_failed: kept.creation_failed(),
+            creation_failed: kept.conversation.creation_failed(),
             stalled: self.engine.stalled(conversation),
             keys_unavailable: self.engine.keys_unavailable(conversation),
-            continuation_of: kept.continuation_of,
-            continued_by,
-            client_outdated_since_ms: kept.client_outdated.map(|outdated| outdated.since_ms),
+            continuation_of: kept.conversation.continuation_of,
+            continued_by: kept.continued_by,
+            client_outdated_since_ms: kept
+                .conversation
+                .client_outdated
+                .map(|outdated| outdated.since_ms),
             messages_lost_from_ms: super::messages_lost_from(
-                kept.client_outdated,
+                kept.conversation.client_outdated,
                 self.engine.retention_ms(),
             ),
-            outgoing: outbox
+            resync_retry: match kept.conversation.resync_retry {
+                kept::ResyncRetry::None => ResyncRetryView::None,
+                kept::ResyncRetry::Trying => ResyncRetryView::Trying,
+                kept::ResyncRetry::Failed => ResyncRetryView::Failed,
+            },
+            recreate_pinned: kept.conversation.recreate_pinned.is_some(),
+            open_alarms: kept
+                .open_alarms
+                .iter()
+                .map(|(cause, _)| AlarmKind::from(*cause))
+                .collect(),
+            unread: kept.unread,
+            peer: kept.peer,
+            peer_name: kept.peer_name.map(|name| UserNameView {
+                handle: name.handle,
+                display_name: name.display_name,
+            }),
+            member_devices: kept.member_devices,
+            outgoing: kept
+                .outbox
                 .into_iter()
                 .map(|entry| OutgoingView {
                     local_id: entry.id,
                     text: text(&entry.body),
-                    status: match entry.status {
-                        OutboxStatus::Waiting => OutgoingStatus::Sending,
-                        OutboxStatus::Failed => OutgoingStatus::Failed,
-                        OutboxStatus::Expired => OutgoingStatus::Expired,
-                    },
+                    status: outgoing_status(entry.status, &kept.conversation),
                     created_at_ms: entry.created_at_ms,
+                    failure: entry.failure.map(|failure| match failure {
+                        OutboxFailure::RefusedPermanently => OutgoingFailure::RefusedPermanently,
+                        OutboxFailure::FailedTransient => OutgoingFailure::FailedTransient,
+                    }),
                 })
                 .collect(),
-        }))
+        };
+        (view, kept.rows)
     }
 
     /// Whether a participant of `conversation` has no identity key this
@@ -782,6 +1133,8 @@ impl SyncEngine {
                 kept::lift_own_alarm(transaction, me, now)
             })
             .await?;
+        // Lifted, or kept open (raised again if the key served differs).
+        self.engine.account_changed();
         if lifted {
             Ok(())
         } else {

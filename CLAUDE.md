@@ -358,6 +358,7 @@ cd deploy && ./scripts/backup.sh && ./scripts/restore.sh backups/<archive>.tar.g
 - Dépendances autorisées : MIT, Apache-2.0, BSD, ISC, MPL-2.0, Zlib, Unicode, AGPL/GPL compatibles. À configurer dans `deny.toml`.
 - **BlueOak-1.0.0** : acceptée pour les dépendances de développement et de test **uniquement** (décision du 2026-11-15 ; aujourd'hui `lru-cache`, tirée par `jsdom`). Jamais pour une dépendance embarquée dans le client ou le serveur.
 - **`blessing` et `WTFPL`** : acceptées pour la seule crate `sqlcipher-src` (SQLite et libtomcrypt, décision du 2026-11-16, ADR 0018).
+- **BSL-1.0** : acceptée pour les seules crates `clipboard-win` et `error-code`, tirées sous Windows par `arboard` (presse-papiers du client de bureau, tâche 12 ; décision du 2026-12-16). À retirer avec `arboard`, ou dès qu'il ne les tire plus (`cargo deny` le signale par l'avertissement `license-exception-not-encountered`, sans échouer : à vérifier à chaque mise à jour).
 - Ajouter un en-tête SPDX (`// SPDX-License-Identifier: AGPL-3.0-or-later`) dans chaque fichier source.
 
 ---

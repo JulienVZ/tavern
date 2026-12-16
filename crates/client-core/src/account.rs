@@ -73,6 +73,10 @@ fn current_platform() -> Platform {
 /// The events waiting between the gateway and the sync engine at most.
 const EVENTS_TO_ENGINE: usize = 4096;
 
+/// How long the upkeep waits for the application to take the news of a
+/// clock's skew, before it drops it.
+const CLOCK_SKEW_SEND: std::time::Duration = std::time::Duration::from_secs(5);
+
 pub(crate) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1563,7 +1567,17 @@ impl Client {
                     offset_ms,
                     "this device's clock makes the instance refuse its KeyPackages"
                 );
-                let _ = events.try_send(crate::gateway::GatewayEvent::ClockSkew { offset_ms });
+                // Told once a day at most (the gate): waited for a while
+                // rather than dropped when the application is busy (task
+                // 12), never for long.
+                let told = tokio::time::timeout(
+                    CLOCK_SKEW_SEND,
+                    events.send(crate::gateway::GatewayEvent::ClockSkew { offset_ms }),
+                )
+                .await;
+                if !matches!(told, Ok(Ok(()))) {
+                    tracing::warn!("the application could not be told of the clock's skew");
+                }
             }
             Err(error) => tracing::warn!(%error, "cannot keep the KeyPackages up"),
         }

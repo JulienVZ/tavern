@@ -450,6 +450,47 @@ const V10_TRUST: &str = "
     BEGIN SELECT RAISE(ABORT, 'a pinned key is never replaced'); END;
 ";
 
+const V11_INTERFACE: &str = "
+    -- What the messaging screens read (task 12). `read_up_to_seq`: the
+    -- number up to which the user read the conversation on this device;
+    -- the unread messages are the rows after it, counted (never a
+    -- difference of numbers: a restore skips 2^32 of them, a gap covers
+    -- several). Starts at the last row there: nothing shows as unread
+    -- after the upgrade.
+    ALTER TABLE conversations ADD COLUMN read_up_to_seq INTEGER NOT NULL DEFAULT 0
+        CHECK (read_up_to_seq >= 0);
+    UPDATE conversations SET read_up_to_seq = coalesce(
+        (SELECT max(coalesce(m.gap_until, m.seq)) FROM messages m
+         WHERE m.conversation_id = conversations.conversation_id), 0);
+
+    -- The user who sent each message, from the credential the engine
+    -- verified (this account for its own messages, found by their
+    -- acknowledgement or in the sequence). Earlier rows: this account's
+    -- own (this device's, or an outbox entry's), else the user a pinned
+    -- device belongs to; else unknown.
+    ALTER TABLE messages ADD COLUMN sender_user BLOB CHECK (length(sender_user) = 16);
+    UPDATE messages SET sender_user = (SELECT user_id FROM store_info WHERE id = 1)
+        WHERE kind IN (1, 2) AND (outbox_id IS NOT NULL
+            OR sender_device_id = (SELECT device_id FROM store_info WHERE id = 1));
+    UPDATE messages SET sender_user = (
+            SELECT d.user_id FROM device_keys d
+            WHERE d.device_id = messages.sender_device_id LIMIT 1)
+        WHERE sender_user IS NULL AND kind IN (1, 2) AND sender_device_id IS NOT NULL;
+
+    -- Why an outbox entry failed: 1 refused for good, 2 three transient
+    -- failures. NULL otherwise, and for the failures of earlier versions.
+    ALTER TABLE outbox ADD COLUMN failure INTEGER CHECK (failure IN (1, 2));
+
+    -- The name and handle of each user the friend list showed, last seen:
+    -- to name a former friend's DM. For display only, never for trust.
+    CREATE TABLE user_names (
+        user_id      BLOB    PRIMARY KEY CHECK (length(user_id) = 16),
+        handle       TEXT    NOT NULL,
+        display_name TEXT    NOT NULL,
+        seen_at_ms   INTEGER NOT NULL
+    ) STRICT, WITHOUT ROWID;
+";
+
 pub(super) const MIGRATIONS: &[&str] = &[
     V1_STORE_INFO,
     V2_MLS,
@@ -461,6 +502,7 @@ pub(super) const MIGRATIONS: &[&str] = &[
     V8_RECREATIONS,
     V9_DM_PEERS,
     V10_TRUST,
+    V11_INTERFACE,
 ];
 
 /// The schema version this client writes.

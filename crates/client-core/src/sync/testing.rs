@@ -1116,6 +1116,7 @@ impl Instance for FakeInstance {
             changed: only(&changed),
             pending: only(&pending),
             restored: only(&restored),
+            account_alarm: false,
         })
     }
 }

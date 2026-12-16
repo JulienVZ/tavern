@@ -13,6 +13,9 @@ use std::path::Path;
 
 use uuid::Uuid;
 
+/// This account, in the tests of the store.
+const ME: Uuid = Uuid::from_u128(0xA11CE);
+
 use super::sync::*;
 use super::{Binding, DATABASE_FILE, LocalStore, LocalStoreError};
 
@@ -354,7 +357,7 @@ async fn the_outbox_moves_a_message_into_the_sequence() {
     let local = sent.id;
     let (left, row) = with(&store, move |tx| {
         update_outbox(tx, &sent)?;
-        deliver_outbox(tx, local, 5, sender, NOW_MS + 10)?;
+        deliver_outbox(tx, local, 5, sender, ME, NOW_MS + 10)?;
         let row: (Vec<u8>, i64, Option<i64>) = tx
             .query_row(
                 "SELECT body, kind, outbox_id FROM messages WHERE conversation_id = ?1 AND seq = 5",
@@ -370,7 +373,7 @@ async fn the_outbox_moves_a_message_into_the_sequence() {
     assert_eq!(left.len(), 1);
     assert_eq!(left[0].body, b"second");
     let again = with(&store, move |tx| {
-        deliver_outbox(tx, local, 6, sender, NOW_MS)
+        deliver_outbox(tx, local, 6, sender, ME, NOW_MS)
     })
     .await;
     assert!(again.is_err(), "delivered twice");
@@ -426,13 +429,14 @@ async fn an_unreadable_row_gives_way_to_the_text() {
         conversation: id,
         seq,
         sender_device: Some(Uuid::from_u128(7)),
+        sender_user: Some(Uuid::from_u128(70)),
         sent_at_ms: NOW_MS,
         body,
     };
     let rows = with(&store, move |tx| {
         store_unreadable(tx, id, 3, Some(Uuid::from_u128(7)), NOW_MS)?;
         super::store_text(tx, &text(3, b"read"))?;
-        messages(tx, id, None, 10)
+        messages(tx, id, Page::Before(None), 10)
     })
     .await
     .unwrap();
@@ -1116,7 +1120,7 @@ async fn a_gap_is_written_around_the_rows_kept() {
         }
         store_gap(tx, id, 10, 11, NOW_MS)?;
         store_gap(tx, id, 6, 13, NOW_MS)?;
-        messages(tx, id, None, 100)
+        messages(tx, id, Page::Before(None), 100)
     })
     .await
     .unwrap();
@@ -1145,9 +1149,9 @@ async fn an_acknowledgement_inside_a_gap_cuts_it() {
         store_gap(tx, id, 5, 9, NOW_MS)?;
         let first = queue_message(tx, id, Uuid::new_v4(), b"first", NOW_MS)?;
         let middle = queue_message(tx, id, Uuid::new_v4(), b"middle", NOW_MS)?;
-        deliver_outbox(tx, first, 5, Uuid::from_u128(9), NOW_MS)?;
-        deliver_outbox(tx, middle, 7, Uuid::from_u128(9), NOW_MS)?;
-        messages(tx, id, None, 100)
+        deliver_outbox(tx, first, 5, Uuid::from_u128(9), ME, NOW_MS)?;
+        deliver_outbox(tx, middle, 7, Uuid::from_u128(9), ME, NOW_MS)?;
+        messages(tx, id, Page::Before(None), 100)
     })
     .await
     .unwrap();
@@ -1299,8 +1303,8 @@ async fn a_restore_s_line_carries_the_backup_s_date() {
         )?;
         put_generation_line(tx, dead, 4, 7, Some(RecreationCause::DeadGroup), NOW_MS)?;
         Ok((
-            messages(tx, restored, None, 10)?,
-            messages(tx, dead, None, 10)?,
+            messages(tx, restored, Page::Before(None), 10)?,
+            messages(tx, dead, Page::Before(None), 10)?,
         ))
     })
     .await

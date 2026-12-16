@@ -405,7 +405,7 @@ pub async fn next_event(events: &mut Receiver<SyncEvent>) -> GatewayEvent {
         loop {
             match events.recv().await.expect("the engine stopped") {
                 SyncEvent::Gateway(event) => return event,
-                SyncEvent::Conversation(_) | SyncEvent::Reload => {}
+                SyncEvent::Conversation(_) | SyncEvent::Reload | SyncEvent::Account => {}
             }
         }
     })

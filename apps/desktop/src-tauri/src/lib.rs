@@ -10,6 +10,7 @@
 //! recovery-key rotation.
 
 mod error;
+mod settings;
 
 use std::sync::Arc;
 
@@ -19,14 +20,16 @@ use tavern_client_core::local::{LocalStoreError, ProfileLock};
 use tavern_client_core::password::{self, PasswordStrength};
 use tavern_client_core::qr::{self, QrMatrix};
 use tavern_client_core::{
-    AlarmKind, AlarmView, Client, ClientError, Compatibility, ConversationState, ConversationView,
-    GatewayEvent, GenerationCause, InstanceClient, InstanceUrl, KeychainStore, LoginStep,
-    MessageContent, MessageView, NewAccount, OutgoingStatus, PendingTotp, SecretStore,
-    SecurityNotice, SecurityNoticeKind, SessionEnd, SignedIn, SyncEngine, SyncEvent, TrustLevel,
-    UserTrustView, compatibility, fetch_health, fetch_version,
+    AlarmKind, AlarmView, Client, ClientError, Compatibility, ConversationState,
+    ConversationSummary, ConversationView, GatewayEvent, GenerationCause, InstanceClient,
+    InstanceUrl, KeychainStore, LoginStep, MessageContent, MessageRefusal, MessageView, NewAccount,
+    OutgoingFailure, OutgoingStatus, PendingTotp, PinnedDeviceView, ResyncRetryView, SecretStore,
+    SecurityNotice, SecurityNoticeKind, SessionEnd, SignedIn, SyncEngine, SyncEvent,
+    TrustEventView, TrustLevel, UserTrustView, compatibility, fetch_health, fetch_version,
 };
 use tavern_protocol::rest::{
-    AdminUser, CreatedInvite, DeviceInfo, HealthResponse, InviteInfo, Platform,
+    AdminUser, CreatedInvite, DeviceInfo, FriendList, HealthResponse, InviteInfo, Platform,
+    RequestOutcome, UserSummary,
 };
 use tokio::sync::Mutex;
 use uuid::Uuid;
@@ -38,6 +41,13 @@ const GATEWAY_EVENT: &str = "tavern://gateway";
 /// Name of the event that tells the webview a conversation changed: its
 /// messages, its state, or its outgoing messages.
 const CONVERSATION_EVENT: &str = "tavern://conversation";
+/// Name of the event that tells the webview the friend list changed.
+const FRIENDS_EVENT: &str = "tavern://friends";
+/// Name of the event that tells the webview this device's clock is off.
+const CLOCK_SKEW_EVENT: &str = "tavern://clock_skew";
+/// Name of the event that tells the webview the alarm of the account
+/// changed: it reads the account's alarms again.
+const ACCOUNT_EVENT: &str = "tavern://account";
 
 /// What the shell keeps between commands.
 #[derive(Default)]
@@ -82,6 +92,9 @@ struct Shell {
     /// when another window has it, and every account operation is refused.
     profile_lock: std::result::Result<Arc<ProfileLock>, LocalStoreError>,
     session: Mutex<Session>,
+    /// The system's clipboard, opened at the first copy and kept: on Linux
+    /// what was copied is served from it for as long as it lives.
+    clipboard: std::sync::Mutex<Option<arboard::Clipboard>>,
 }
 
 type Result<T> = std::result::Result<T, CommandError>;
@@ -284,13 +297,21 @@ impl GatewayView {
             | GatewayEvent::Sequenced(_)
             | GatewayEvent::Welcome(_)
             | GatewayEvent::KeyPackagesLow { .. }
-            // Shown by the interface of task 12.
+            // Their own events (task 12).
             | GatewayEvent::ClockSkew { .. }
             // The engine of task 10b reads the sequences again.
             | GatewayEvent::EventsMissed
             | GatewayEvent::WelcomesMissed => return None,
         })
     }
+}
+
+/// This device's clock is off by more than an hour from the instance's.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ClockSkewView {
+    /// The instance's clock minus this device's, in milliseconds.
+    offset_ms: i64,
 }
 
 async fn account_view(client: &Client) -> Result<AccountView> {
@@ -352,6 +373,20 @@ async fn attach(app: &AppHandle, session: &mut Session, client: Client) -> Resul
                             }
                         }
                     }
+                    match &event {
+                        GatewayEvent::FriendshipChanged { .. } => {
+                            let _ = app.emit(FRIENDS_EVENT, ());
+                        }
+                        GatewayEvent::ClockSkew { offset_ms } => {
+                            let _ = app.emit(
+                                CLOCK_SKEW_EVENT,
+                                ClockSkewView {
+                                    offset_ms: *offset_ms,
+                                },
+                            );
+                        }
+                        _ => {}
+                    }
                     if let Some(view) = GatewayView::of(event) {
                         let _ = app.emit(GATEWAY_EVENT, view);
                     }
@@ -369,6 +404,9 @@ async fn attach(app: &AppHandle, session: &mut Session, client: Client) -> Resul
                 }
                 SyncEvent::Reload => {
                     let _ = app.emit(GATEWAY_EVENT, GatewayView::Reload);
+                }
+                SyncEvent::Account => {
+                    let _ = app.emit(ACCOUNT_EVENT, ());
                 }
             }
         }
@@ -401,6 +439,22 @@ fn client(session: &Session) -> Result<&Client> {
         .client
         .as_ref()
         .ok_or(CommandError::code("not_signed_in"))
+}
+
+/// The signed-in client, the session released at once: no command holds it
+/// while it waits on the network (task 12), except those that change it.
+async fn signed(shell: &Shell) -> Result<Client> {
+    client(&*shell.session.lock().await).cloned()
+}
+
+/// The instance chosen, the session released at once.
+async fn chosen(shell: &Shell) -> Result<InstanceClient> {
+    instance(&*shell.session.lock().await).cloned()
+}
+
+/// The sync engine, the session released at once.
+async fn engine(shell: &Shell) -> Result<SyncEngine> {
+    sync(&*shell.session.lock().await).cloned()
 }
 
 // --- Instance -----------------------------------------------------------------
@@ -509,8 +563,8 @@ async fn register(
     display_name: String,
     password: String,
 ) -> Result<RegisteredView> {
-    let session = shell.session.lock().await;
-    let registered = instance(&session)?
+    let instance = chosen(&shell).await?;
+    let registered = instance
         .register(NewAccount {
             invite_code: invite_code.trim(),
             handle: handle.trim(),
@@ -632,26 +686,26 @@ async fn session_ended(shell: State<'_, Shell>) -> Result<()> {
 
 #[tauri::command]
 async fn account(shell: State<'_, Shell>) -> Result<AccountView> {
-    let session = shell.session.lock().await;
-    account_view(client(&session)?).await
+    let client = signed(&shell).await?;
+    account_view(&client).await
 }
 
 #[tauri::command]
 async fn devices(shell: State<'_, Shell>) -> Result<Vec<DeviceView>> {
-    let session = shell.session.lock().await;
-    let list = client(&session)?.devices().await?;
+    let client = signed(&shell).await?;
+    let list = client.devices().await?;
     Ok(list.devices.into_iter().map(DeviceView::from).collect())
 }
 
 #[tauri::command]
 async fn revoke_device(app: AppHandle, shell: State<'_, Shell>, device_id: Uuid) -> Result<()> {
-    let mut session = shell.session.lock().await;
-    let client = client(&session)?.clone();
+    let client = signed(&shell).await?;
     if device_id != client.device_id() {
         return Ok(client.revoke_device(device_id).await?);
     }
     // This device: its store closes and is deleted, the engine stops first
     // (and starts again if the instance refused).
+    let mut session = shell.session.lock().await;
     session.stop_sync().await;
     if let Err(error) = client.revoke_device(device_id).await {
         attach(&app, &mut session, client).await?;
@@ -663,8 +717,8 @@ async fn revoke_device(app: AppHandle, shell: State<'_, Shell>, device_id: Uuid)
 /// The user has seen the devices announced by the gateway.
 #[tauri::command]
 async fn ack_new_devices(shell: State<'_, Shell>) -> Result<()> {
-    let session = shell.session.lock().await;
-    match &session.sync {
+    let sync = shell.session.lock().await.sync.clone();
+    match sync {
         Some(sync) => Ok(sync.ack_device_list().await?),
         None => Ok(()),
     }
@@ -673,8 +727,8 @@ async fn ack_new_devices(shell: State<'_, Shell>) -> Result<()> {
 /// The user dismissed these security notices on this device.
 #[tauri::command]
 async fn ack_security_notices(shell: State<'_, Shell>, notice_ids: Vec<Uuid>) -> Result<()> {
-    let session = shell.session.lock().await;
-    match &session.sync {
+    let sync = shell.session.lock().await.sync.clone();
+    match sync {
         Some(sync) => Ok(sync.ack_security_notices(&notice_ids).await?),
         None => Err(CommandError::code("not_signed_in")),
     }
@@ -722,6 +776,30 @@ struct ConversationItem {
     /// From when the messages this client cannot read yet are lost if it is
     /// not updated.
     messages_lost_from_ms: Option<u64>,
+    /// The user's retry of a conversation broken by its resyncs: `none`
+    /// offers it, `failed` offers the recreation.
+    resync_retry: &'static str,
+    /// The user kept the pinned keys: the group is recreated with them.
+    recreate_pinned: bool,
+    /// The kinds of its open alarms, those only keeping the pinned key
+    /// lifts first.
+    open_alarms: Vec<&'static str>,
+    unread: u64,
+    /// For a DM, the other user, and their names as the friend list last
+    /// showed them.
+    peer_id: Option<Uuid>,
+    peer_handle: Option<String>,
+    peer_display_name: Option<String>,
+    /// In `joined`: each participant's devices in the group.
+    member_devices: Option<Vec<MemberDevices>>,
+}
+
+/// How many devices a participant has in a conversation's group.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MemberDevices {
+    user_id: Uuid,
+    devices: u32,
 }
 
 /// A message of this device not yet in the conversation's sequence.
@@ -732,6 +810,8 @@ struct OutgoingItem {
     text: String,
     status: &'static str,
     created_at_ms: u64,
+    /// Why it failed: `refused_permanently` or `failed_transient`.
+    failure: Option<&'static str>,
 }
 
 /// A row of a conversation.
@@ -740,6 +820,8 @@ struct OutgoingItem {
 struct MessageItem {
     seq: u64,
     sender_device_id: Option<Uuid>,
+    /// The user who sent it, from the credential the engine verified.
+    sender_user_id: Option<Uuid>,
     sent_at_ms: u64,
     local_id: Option<i64>,
     #[serde(flatten)]
@@ -791,6 +873,23 @@ impl From<ConversationView> for ConversationItem {
             continued_by: view.continued_by,
             client_outdated_since_ms: view.client_outdated_since_ms,
             messages_lost_from_ms: view.messages_lost_from_ms,
+            resync_retry: match view.resync_retry {
+                ResyncRetryView::None => "none",
+                ResyncRetryView::Trying => "trying",
+                ResyncRetryView::Failed => "failed",
+            },
+            recreate_pinned: view.recreate_pinned,
+            open_alarms: view.open_alarms.iter().copied().map(alarm_kind).collect(),
+            unread: view.unread,
+            peer_id: view.peer,
+            peer_handle: view.peer_name.as_ref().map(|name| name.handle.clone()),
+            peer_display_name: view.peer_name.map(|name| name.display_name),
+            member_devices: view.member_devices.map(|members| {
+                members
+                    .into_iter()
+                    .map(|(user_id, devices)| MemberDevices { user_id, devices })
+                    .collect()
+            }),
             outgoing: view
                 .outgoing
                 .into_iter()
@@ -799,10 +898,15 @@ impl From<ConversationView> for ConversationItem {
                     text: outgoing.text,
                     status: match outgoing.status {
                         OutgoingStatus::Sending => "sending",
+                        OutgoingStatus::Waiting => "waiting",
                         OutgoingStatus::Failed => "failed",
                         OutgoingStatus::Expired => "expired",
                     },
                     created_at_ms: outgoing.created_at_ms,
+                    failure: outgoing.failure.map(|failure| match failure {
+                        OutgoingFailure::RefusedPermanently => "refused_permanently",
+                        OutgoingFailure::FailedTransient => "failed_transient",
+                    }),
                 })
                 .collect(),
         }
@@ -814,6 +918,7 @@ impl From<MessageView> for MessageItem {
         Self {
             seq: view.seq,
             sender_device_id: view.sender_device,
+            sender_user_id: view.sender_user,
             sent_at_ms: view.sent_at_ms,
             local_id: view.local_id,
             content: match view.content {
@@ -842,23 +947,245 @@ impl From<MessageView> for MessageItem {
 /// instance numbers it.
 #[tauri::command]
 async fn send_text(shell: State<'_, Shell>, conversation_id: Uuid, text: String) -> Result<i64> {
-    let session = shell.session.lock().await;
-    Ok(sync(&session)?.send_text(conversation_id, &text).await?)
+    let sync = engine(&shell).await?;
+    Ok(sync.send_text(conversation_id, &text).await?)
 }
 
-/// The rows of a conversation numbered before `before`, the latest `limit`.
+/// The most rows a command reads at once.
+const ROWS_AT_MOST: u32 = 500;
+
+/// The rows of a conversation numbered before `before` (the latest
+/// `limit`), or after `after` (the first `limit`), in order; not both.
 #[tauri::command]
 async fn messages(
     shell: State<'_, Shell>,
     conversation_id: Uuid,
     before: Option<u64>,
+    after: Option<u64>,
     limit: u32,
 ) -> Result<Vec<MessageItem>> {
-    let session = shell.session.lock().await;
-    let rows = sync(&session)?
-        .messages(conversation_id, before, limit.min(500))
-        .await?;
+    let sync = engine(&shell).await?;
+    let limit = limit.min(ROWS_AT_MOST);
+    let rows = match (before, after) {
+        (Some(_), Some(_)) => {
+            return Err(ClientError::MessageRefused(MessageRefusal::BeforeAndAfter).into());
+        }
+        (_, Some(after)) => sync.messages_after(conversation_id, after, limit).await?,
+        (before, None) => sync.messages(conversation_id, before, limit).await?,
+    };
     Ok(rows.into_iter().map(MessageItem::from).collect())
+}
+
+/// A conversation and a window of its rows, read together.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ConversationWindow {
+    conversation: ConversationItem,
+    messages: Vec<MessageItem>,
+}
+
+/// A conversation and the rows before `before` or after `after`, read in
+/// one transaction; `null` before it is known.
+#[tauri::command]
+async fn conversation_window(
+    shell: State<'_, Shell>,
+    conversation_id: Uuid,
+    before: Option<u64>,
+    after: Option<u64>,
+    limit: u32,
+) -> Result<Option<ConversationWindow>> {
+    let sync = engine(&shell).await?;
+    let window = sync
+        .conversation_window(conversation_id, before, after, limit.min(ROWS_AT_MOST))
+        .await?;
+    Ok(window.map(|(view, rows)| ConversationWindow {
+        conversation: view.into(),
+        messages: rows.into_iter().map(MessageItem::from).collect(),
+    }))
+}
+
+/// A conversation of the list.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ConversationSummaryItem {
+    conversation: ConversationItem,
+    /// Its last row (that of the DM it continues while it has none).
+    last: Option<MessageItem>,
+    /// Its unread messages and those of the DMs it continues.
+    unread: u64,
+}
+
+impl From<ConversationSummary> for ConversationSummaryItem {
+    fn from(summary: ConversationSummary) -> Self {
+        Self {
+            conversation: summary.view.into(),
+            last: summary.last.map(MessageItem::from),
+            unread: summary.unread,
+        }
+    }
+}
+
+/// The conversations to list, without the network.
+#[tauri::command]
+async fn conversations(shell: State<'_, Shell>) -> Result<Vec<ConversationSummaryItem>> {
+    let sync = engine(&shell).await?;
+    let all = sync.conversations().await?;
+    Ok(all.into_iter().map(ConversationSummaryItem::from).collect())
+}
+
+/// The user read a conversation up to `seq` on this device.
+#[tauri::command]
+async fn mark_read(shell: State<'_, Shell>, conversation_id: Uuid, seq: u64) -> Result<()> {
+    let sync = engine(&shell).await?;
+    Ok(sync.mark_read(conversation_id, seq).await?)
+}
+
+/// Sends again a message that failed.
+#[tauri::command]
+async fn retry_message(
+    shell: State<'_, Shell>,
+    conversation_id: Uuid,
+    local_id: i64,
+) -> Result<()> {
+    let sync = engine(&shell).await?;
+    Ok(sync.retry_message(conversation_id, local_id).await?)
+}
+
+/// Deletes a message that failed or is past the retention.
+#[tauri::command]
+async fn discard_message(
+    shell: State<'_, Shell>,
+    conversation_id: Uuid,
+    local_id: i64,
+) -> Result<()> {
+    let sync = engine(&shell).await?;
+    Ok(sync.discard_message(conversation_id, local_id).await?)
+}
+
+/// Retries a conversation broken by its resyncs, once past the bounds.
+#[tauri::command]
+async fn retry_conversation(shell: State<'_, Shell>, conversation_id: Uuid) -> Result<()> {
+    engine(&shell).await?.retry_conversation(conversation_id);
+    Ok(())
+}
+
+/// Recreates a conversation whose retry failed.
+#[tauri::command]
+async fn recreate_conversation(shell: State<'_, Shell>, conversation_id: Uuid) -> Result<()> {
+    engine(&shell).await?.recreate_conversation(conversation_id);
+    Ok(())
+}
+
+/// Opens the DM with a friend (one per pair); returns its id.
+#[tauri::command]
+async fn create_dm(shell: State<'_, Shell>, user_id: Uuid) -> Result<Uuid> {
+    let sync = engine(&shell).await?;
+    Ok(sync.create_dm(user_id).await?.conversation_id)
+}
+
+// --- Friends (ADR 0020; task 12) --------------------------------------------------
+
+/// A user of the friend list, as displayed. Their identity key never
+/// crosses to the webview: trust is read from this device's pins only.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FriendItem {
+    user_id: Uuid,
+    handle: String,
+    display_name: String,
+    /// When the friendship was accepted, the request sent, or the block made.
+    since_ms: u64,
+}
+
+impl From<UserSummary> for FriendItem {
+    fn from(user: UserSummary) -> Self {
+        Self {
+            user_id: user.user_id,
+            handle: user.handle,
+            display_name: user.display_name,
+            since_ms: user.since_ms,
+        }
+    }
+}
+
+/// The four tabs of the friends screen.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FriendsView {
+    friends: Vec<FriendItem>,
+    received: Vec<FriendItem>,
+    sent: Vec<FriendItem>,
+    blocked: Vec<FriendItem>,
+}
+
+impl From<FriendList> for FriendsView {
+    fn from(list: FriendList) -> Self {
+        let items = |users: Vec<UserSummary>| users.into_iter().map(FriendItem::from).collect();
+        Self {
+            friends: items(list.friends),
+            received: items(list.received),
+            sent: items(list.sent),
+            blocked: items(list.blocked),
+        }
+    }
+}
+
+/// The friend list; the names in it are kept to name former friends' DMs.
+#[tauri::command]
+async fn friends(shell: State<'_, Shell>) -> Result<FriendsView> {
+    let sync = engine(&shell).await?;
+    Ok(sync.friends().await?.into())
+}
+
+/// What a friend request led to.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FriendRequestView {
+    user_id: Uuid,
+    /// `request_sent`, or `friends` when it crossed one from that user.
+    outcome: RequestOutcome,
+}
+
+/// Sends a friend request to the user with this handle, as typed.
+#[tauri::command]
+async fn send_friend_request(shell: State<'_, Shell>, handle: String) -> Result<FriendRequestView> {
+    let client = signed(&shell).await?;
+    let answer = client.send_friend_request(handle.trim()).await?;
+    Ok(FriendRequestView {
+        user_id: answer.user_id,
+        outcome: answer.outcome,
+    })
+}
+
+#[tauri::command]
+async fn accept_friend_request(shell: State<'_, Shell>, user_id: Uuid) -> Result<()> {
+    let client = signed(&shell).await?;
+    Ok(client.accept_friend_request(user_id).await?)
+}
+
+/// Declines a request received, or cancels one sent.
+#[tauri::command]
+async fn remove_friend_request(shell: State<'_, Shell>, user_id: Uuid) -> Result<()> {
+    let client = signed(&shell).await?;
+    Ok(client.remove_friend_request(user_id).await?)
+}
+
+#[tauri::command]
+async fn remove_friend(shell: State<'_, Shell>, user_id: Uuid) -> Result<()> {
+    let client = signed(&shell).await?;
+    Ok(client.remove_friend(user_id).await?)
+}
+
+#[tauri::command]
+async fn block(shell: State<'_, Shell>, user_id: Uuid) -> Result<()> {
+    let client = signed(&shell).await?;
+    Ok(client.block(user_id).await?)
+}
+
+#[tauri::command]
+async fn unblock(shell: State<'_, Shell>, user_id: Uuid) -> Result<()> {
+    let client = signed(&shell).await?;
+    Ok(client.unblock(user_id).await?)
 }
 
 /// A conversation as this device keeps it; `null` before it is known.
@@ -867,23 +1194,23 @@ async fn conversation(
     shell: State<'_, Shell>,
     conversation_id: Uuid,
 ) -> Result<Option<ConversationItem>> {
-    let session = shell.session.lock().await;
-    let view = sync(&session)?.conversation(conversation_id).await?;
+    let sync = engine(&shell).await?;
+    let view = sync.conversation(conversation_id).await?;
     Ok(view.map(ConversationItem::from))
 }
 
 /// Whether a conversation's steps fail on this device again and again.
 #[tauri::command]
 async fn stalled(shell: State<'_, Shell>, conversation_id: Uuid) -> Result<bool> {
-    let session = shell.session.lock().await;
-    Ok(sync(&session)?.stalled(conversation_id))
+    let sync = engine(&shell).await?;
+    Ok(sync.stalled(conversation_id))
 }
 
 /// Tries again the creation of a conversation's group.
 #[tauri::command]
 async fn retry_creation(shell: State<'_, Shell>, conversation_id: Uuid) -> Result<()> {
-    let session = shell.session.lock().await;
-    sync(&session)?.retry_creation(conversation_id);
+    let sync = engine(&shell).await?;
+    sync.retry_creation(conversation_id);
     Ok(())
 }
 
@@ -971,8 +1298,8 @@ async fn conversation_alarms(
     shell: State<'_, Shell>,
     conversation_id: Uuid,
 ) -> Result<Vec<AlarmItem>> {
-    let session = shell.session.lock().await;
-    let alarms = sync(&session)?.alarms(conversation_id).await?;
+    let sync = engine(&shell).await?;
+    let alarms = sync.alarms(conversation_id).await?;
     Ok(alarms.into_iter().map(AlarmItem::from).collect())
 }
 
@@ -980,8 +1307,8 @@ async fn conversation_alarms(
 /// returns them; refused while a changed identity or device key is open.
 #[tauri::command]
 async fn lift_alarm(shell: State<'_, Shell>, conversation_id: Uuid) -> Result<Vec<AlarmItem>> {
-    let session = shell.session.lock().await;
-    let lifted = sync(&session)?.lift_alarm(conversation_id).await?;
+    let sync = engine(&shell).await?;
+    let lifted = sync.lift_alarm(conversation_id).await?;
     Ok(lifted.into_iter().map(AlarmItem::from).collect())
 }
 
@@ -995,21 +1322,19 @@ async fn keep_pinned_key(
     user_id: Uuid,
     alarm: KeptAlarm,
 ) -> Result<()> {
-    let session = shell.session.lock().await;
+    let sync = engine(&shell).await?;
     let kind = match alarm {
         KeptAlarm::IdentityChanged => AlarmKind::IdentityChanged,
         KeptAlarm::DeviceChanged => AlarmKind::DeviceChanged,
     };
-    Ok(sync(&session)?
-        .keep_pinned_key(conversation_id, user_id, kind)
-        .await?)
+    Ok(sync.keep_pinned_key(conversation_id, user_id, kind).await?)
 }
 
 /// The alarms of this account, lifted or not, oldest first.
 #[tauri::command]
 async fn account_alarms(shell: State<'_, Shell>) -> Result<Vec<AlarmItem>> {
-    let session = shell.session.lock().await;
-    let alarms = sync(&session)?.account_alarms().await?;
+    let sync = engine(&shell).await?;
+    let alarms = sync.account_alarms().await?;
     Ok(alarms.into_iter().map(AlarmItem::from).collect())
 }
 
@@ -1017,23 +1342,160 @@ async fn account_alarms(shell: State<'_, Shell>) -> Result<Vec<AlarmItem>> {
 /// another identity key for this account than the pinned one.
 #[tauri::command]
 async fn lift_account_alarm(shell: State<'_, Shell>) -> Result<()> {
-    let session = shell.session.lock().await;
-    Ok(sync(&session)?.lift_account_alarm().await?)
+    let sync = engine(&shell).await?;
+    Ok(sync.lift_account_alarm().await?)
 }
 
 /// A user's safety number with this account, and where this device stands
 /// with their key.
 #[tauri::command]
 async fn user_trust(shell: State<'_, Shell>, user_id: Uuid) -> Result<UserTrustItem> {
-    let session = shell.session.lock().await;
-    Ok(sync(&session)?.trust(user_id).await?.into())
+    let sync = engine(&shell).await?;
+    Ok(sync.trust(user_id).await?.into())
 }
 
 /// The user compared the safety numbers with a user and they match.
 #[tauri::command]
 async fn mark_verified(shell: State<'_, Shell>, user_id: Uuid) -> Result<()> {
-    let session = shell.session.lock().await;
-    Ok(sync(&session)?.mark_verified(user_id).await?)
+    let sync = engine(&shell).await?;
+    Ok(sync.mark_verified(user_id).await?)
+}
+
+/// The safety number's QR code with a user, computed here from the keys
+/// this device pinned: the webview never hands what it shows (task 12).
+#[tauri::command]
+async fn trust_qr(shell: State<'_, Shell>, user_id: Uuid) -> Result<QrMatrix> {
+    let sync = engine(&shell).await?;
+    let trust = sync.trust(user_id).await?;
+    let payload: String = trust
+        .qr_payload
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    Ok(qr::encode(&payload)?)
+}
+
+/// A device of a user, as pinned on this device.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PinnedDeviceItem {
+    device_id: Uuid,
+    pinned_at_ms: u64,
+    /// When another key was seen for it, oldest first.
+    changes_seen_at_ms: Vec<u64>,
+}
+
+impl From<PinnedDeviceView> for PinnedDeviceItem {
+    fn from(view: PinnedDeviceView) -> Self {
+        Self {
+            device_id: view.device_id,
+            pinned_at_ms: view.pinned_at_ms,
+            changes_seen_at_ms: view.changes_seen_at_ms,
+        }
+    }
+}
+
+/// The devices pinned for a user on this device, oldest first.
+#[tauri::command]
+async fn user_devices(shell: State<'_, Shell>, user_id: Uuid) -> Result<Vec<PinnedDeviceItem>> {
+    let sync = engine(&shell).await?;
+    let devices = sync.user_devices(user_id).await?;
+    Ok(devices.into_iter().map(PinnedDeviceItem::from).collect())
+}
+
+/// An event of trust with a user, as displayed.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TrustEventItem {
+    at_ms: u64,
+    kind: &'static str,
+    device_id: Option<Uuid>,
+}
+
+impl TrustEventItem {
+    fn of(at_ms: u64, event: TrustEventView) -> Self {
+        let (kind, device_id) = match event {
+            TrustEventView::IdentityPinned => ("identity_pinned", None),
+            TrustEventView::Verified => ("verified", None),
+            TrustEventView::IdentityChangeSeen => ("identity_change_seen", None),
+            TrustEventView::IdentityChangeKept => ("identity_change_kept", None),
+            TrustEventView::DeviceChangeSeen { device } => ("device_change_seen", Some(device)),
+            TrustEventView::DeviceChangeKept { device } => ("device_change_kept", Some(device)),
+            TrustEventView::DevicePinned { device } => ("device_pinned", Some(device)),
+        };
+        Self {
+            at_ms,
+            kind,
+            device_id,
+        }
+    }
+}
+
+/// The events of trust with a user kept on this device, latest first.
+#[tauri::command]
+async fn trust_history(shell: State<'_, Shell>, user_id: Uuid) -> Result<Vec<TrustEventItem>> {
+    let sync = engine(&shell).await?;
+    let events = sync.trust_history(user_id).await?;
+    Ok(events
+        .into_iter()
+        .map(|(at_ms, event)| TrustEventItem::of(at_ms, event))
+        .collect())
+}
+
+/// When this device's store replaced the one it had, if the user has not
+/// acknowledged it yet.
+#[tauri::command]
+async fn store_reset(shell: State<'_, Shell>) -> Result<Option<u64>> {
+    let sync = engine(&shell).await?;
+    Ok(sync.store_reset().await?)
+}
+
+/// The user acknowledged the store reset of `reset_at_ms` (« Compris »).
+#[tauri::command]
+async fn acknowledge_store_reset(shell: State<'_, Shell>, reset_at_ms: u64) -> Result<()> {
+    let sync = engine(&shell).await?;
+    Ok(sync.acknowledge_store_reset(reset_at_ms).await?)
+}
+
+// --- Appearance and clipboard (task 12) ------------------------------------------
+
+/// The profile's appearance, readable before any sign-in.
+#[tauri::command]
+fn appearance(shell: State<'_, Shell>) -> Result<settings::Appearance> {
+    let lock = held(&shell.profile_lock)?;
+    Ok(settings::read(&lock.settings_file()))
+}
+
+/// Keeps the profile's appearance.
+#[tauri::command]
+fn set_appearance(shell: State<'_, Shell>, appearance: settings::Appearance) -> Result<()> {
+    let lock = held(&shell.profile_lock)?;
+    settings::write(&lock.settings_file(), &appearance)
+        .map_err(|_| CommandError::code("settings_unavailable"))
+}
+
+/// Copies a text to the system's clipboard (the text of a message that
+/// could not be sent): the webview has no access to the clipboard itself.
+#[tauri::command]
+fn copy_text(shell: State<'_, Shell>, text: String) -> Result<()> {
+    if text.len() > SyncEngine::MAX_TEXT_BYTES {
+        return Err(ClientError::MessageRefused(MessageRefusal::TooLong).into());
+    }
+    let mut clipboard = shell
+        .clipboard
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if clipboard.is_none() {
+        *clipboard = Some(
+            arboard::Clipboard::new().map_err(|_| CommandError::code("clipboard_unavailable"))?,
+        );
+    }
+    match clipboard.as_mut() {
+        Some(opened) => opened
+            .set_text(text)
+            .map_err(|_| CommandError::code("clipboard_unavailable")),
+        None => Err(CommandError::code("clipboard_unavailable")),
+    }
 }
 
 /// What the user needs to add the account to an authenticator app.
@@ -1050,8 +1512,8 @@ struct TotpEnrolmentView {
 
 #[tauri::command]
 async fn totp_enable(shell: State<'_, Shell>) -> Result<TotpEnrolmentView> {
-    let session = shell.session.lock().await;
-    let enrolment = client(&session)?.totp_enable().await?;
+    let client = signed(&shell).await?;
+    let enrolment = client.totp_enable().await?;
     let qr = qr::encode(&enrolment.otpauth_url)?;
     Ok(TotpEnrolmentView {
         secret: enrolment.secret,
@@ -1062,17 +1524,14 @@ async fn totp_enable(shell: State<'_, Shell>) -> Result<TotpEnrolmentView> {
 
 #[tauri::command]
 async fn totp_confirm(shell: State<'_, Shell>, code: String) -> Result<Vec<String>> {
-    let session = shell.session.lock().await;
-    Ok(client(&session)?
-        .totp_confirm(code.trim())
-        .await?
-        .recovery_codes)
+    let client = signed(&shell).await?;
+    Ok(client.totp_confirm(code.trim()).await?.recovery_codes)
 }
 
 #[tauri::command]
 async fn totp_disable(shell: State<'_, Shell>, code: String) -> Result<()> {
-    let session = shell.session.lock().await;
-    Ok(client(&session)?.totp_disable(code.trim()).await?)
+    let client = signed(&shell).await?;
+    Ok(client.totp_disable(code.trim()).await?)
 }
 
 // --- Credential changes -----------------------------------------------------------------
@@ -1085,8 +1544,8 @@ async fn recover(
     recovery_key: String,
     new_password: String,
 ) -> Result<()> {
-    let session = shell.session.lock().await;
-    Ok(instance(&session)?
+    let instance = chosen(&shell).await?;
+    Ok(instance
         .recover(handle.trim(), &recovery_key, &new_password)
         .await?)
 }
@@ -1100,8 +1559,7 @@ async fn change_password(
     totp_code: Option<String>,
     new_password: String,
 ) -> Result<()> {
-    let session = shell.session.lock().await;
-    let client = client(&session)?;
+    let client = signed(&shell).await?;
     // Refuse a weak password before asking the instance for anything.
     let me = client.me().await?;
     if let Err(issue) = password::check(&new_password, &[&me.handle, &me.display_name]) {
@@ -1123,8 +1581,7 @@ async fn rotate_recovery_key(
     current_password: String,
     totp_code: Option<String>,
 ) -> Result<String> {
-    let session = shell.session.lock().await;
-    let client = client(&session)?;
+    let client = signed(&shell).await?;
     let code = totp_code
         .as_deref()
         .map(str::trim)
@@ -1145,28 +1602,26 @@ async fn admin_create_invite(
     max_uses: Option<u32>,
     expires_in_hours: Option<u32>,
 ) -> Result<CreatedInvite> {
-    let session = shell.session.lock().await;
-    Ok(client(&session)?
-        .create_invite(max_uses, expires_in_hours)
-        .await?)
+    let client = signed(&shell).await?;
+    Ok(client.create_invite(max_uses, expires_in_hours).await?)
 }
 
 #[tauri::command]
 async fn admin_invites(shell: State<'_, Shell>) -> Result<Vec<InviteInfo>> {
-    let session = shell.session.lock().await;
-    Ok(client(&session)?.invites().await?.invites)
+    let client = signed(&shell).await?;
+    Ok(client.invites().await?.invites)
 }
 
 #[tauri::command]
 async fn admin_revoke_invite(shell: State<'_, Shell>, invite_id: Uuid) -> Result<()> {
-    let session = shell.session.lock().await;
-    Ok(client(&session)?.revoke_invite(invite_id).await?)
+    let client = signed(&shell).await?;
+    Ok(client.revoke_invite(invite_id).await?)
 }
 
 #[tauri::command]
 async fn admin_users(shell: State<'_, Shell>) -> Result<Vec<AdminUser>> {
-    let session = shell.session.lock().await;
-    Ok(client(&session)?.users().await?.users)
+    let client = signed(&shell).await?;
+    Ok(client.users().await?.users)
 }
 
 #[tauri::command]
@@ -1175,16 +1630,14 @@ async fn admin_set_user_disabled(
     user_id: Uuid,
     disabled: bool,
 ) -> Result<()> {
-    let session = shell.session.lock().await;
-    Ok(client(&session)?
-        .set_user_disabled(user_id, disabled)
-        .await?)
+    let client = signed(&shell).await?;
+    Ok(client.set_user_disabled(user_id, disabled).await?)
 }
 
 #[tauri::command]
 async fn admin_disable_user_totp(shell: State<'_, Shell>, user_id: Uuid) -> Result<()> {
-    let session = shell.session.lock().await;
-    Ok(client(&session)?.disable_user_totp(user_id).await?)
+    let client = signed(&shell).await?;
+    Ok(client.disable_user_totp(user_id).await?)
 }
 
 /// Starts the desktop application and blocks until it exits.
@@ -1207,6 +1660,7 @@ pub fn run() -> std::result::Result<(), tauri::Error> {
                 store: Arc::new(KeychainStore::new(&identifier)),
                 profile_lock,
                 session: Mutex::new(Session::default()),
+                clipboard: std::sync::Mutex::new(None),
             });
             Ok(())
         })
@@ -1238,7 +1692,6 @@ pub fn run() -> std::result::Result<(), tauri::Error> {
             admin_set_user_disabled,
             admin_disable_user_totp,
             send_text,
-            messages,
             conversation,
             stalled,
             retry_creation,
@@ -1249,6 +1702,30 @@ pub fn run() -> std::result::Result<(), tauri::Error> {
             lift_account_alarm,
             user_trust,
             mark_verified,
+            messages,
+            conversation_window,
+            conversations,
+            mark_read,
+            retry_message,
+            discard_message,
+            retry_conversation,
+            recreate_conversation,
+            create_dm,
+            friends,
+            send_friend_request,
+            accept_friend_request,
+            remove_friend_request,
+            remove_friend,
+            block,
+            unblock,
+            trust_qr,
+            user_devices,
+            trust_history,
+            store_reset,
+            acknowledge_store_reset,
+            appearance,
+            set_appearance,
+            copy_text,
         ])
         .run(tauri::generate_context!())
 }
@@ -1338,6 +1815,7 @@ mod tests {
             serde_json::to_string(&MessageItem::from(MessageView {
                 seq: 4,
                 sender_device: None,
+                sender_user: Some(Uuid::from_u128(8)),
                 sent_at_ms: 9,
                 local_id: Some(2),
                 content,
@@ -1346,15 +1824,15 @@ mod tests {
         };
         assert_eq!(
             row(MessageContent::Text("hi".to_owned())),
-            r#"{"seq":4,"senderDeviceId":null,"sentAtMs":9,"localId":2,"kind":"text","text":"hi"}"#
+            r#"{"seq":4,"senderDeviceId":null,"senderUserId":"00000000-0000-0000-0000-000000000008","sentAtMs":9,"localId":2,"kind":"text","text":"hi"}"#
         );
         assert_eq!(
             row(MessageContent::Gap { until: 6 }),
-            r#"{"seq":4,"senderDeviceId":null,"sentAtMs":9,"localId":2,"kind":"gap","until":6}"#
+            r#"{"seq":4,"senderDeviceId":null,"senderUserId":"00000000-0000-0000-0000-000000000008","sentAtMs":9,"localId":2,"kind":"gap","until":6}"#
         );
         assert_eq!(
             row(MessageContent::Unreadable),
-            r#"{"seq":4,"senderDeviceId":null,"sentAtMs":9,"localId":2,"kind":"unreadable"}"#
+            r#"{"seq":4,"senderDeviceId":null,"senderUserId":"00000000-0000-0000-0000-000000000008","sentAtMs":9,"localId":2,"kind":"unreadable"}"#
         );
         assert_eq!(
             row(MessageContent::Generation {
@@ -1362,7 +1840,7 @@ mod tests {
                 cause: Some(GenerationCause::Restore),
                 backup_taken_at_ms: Some(7),
             }),
-            r#"{"seq":4,"senderDeviceId":null,"sentAtMs":9,"localId":2,"kind":"generation","generation":65536,"cause":"restore","backupTakenAtMs":7}"#
+            r#"{"seq":4,"senderDeviceId":null,"senderUserId":"00000000-0000-0000-0000-000000000008","sentAtMs":9,"localId":2,"kind":"generation","generation":65536,"cause":"restore","backupTakenAtMs":7}"#
         );
         let item = ConversationItem::from(ConversationView {
             conversation_id: id,
@@ -1376,17 +1854,37 @@ mod tests {
             continued_by: Some(id),
             client_outdated_since_ms: Some(5),
             messages_lost_from_ms: Some(6),
-            outgoing: vec![tavern_client_core::OutgoingView {
-                local_id: 1,
-                text: "later".to_owned(),
-                status: OutgoingStatus::Failed,
-                created_at_ms: 3,
-            }],
+            resync_retry: ResyncRetryView::Failed,
+            recreate_pinned: true,
+            open_alarms: vec![AlarmKind::DeviceChanged, AlarmKind::Leaf],
+            unread: 4,
+            peer: Some(id),
+            peer_name: Some(tavern_client_core::UserNameView {
+                handle: "bob".to_owned(),
+                display_name: "Bob".to_owned(),
+            }),
+            member_devices: Some(vec![(id, 0)]),
+            outgoing: vec![
+                tavern_client_core::OutgoingView {
+                    local_id: 1,
+                    text: "later".to_owned(),
+                    status: OutgoingStatus::Failed,
+                    created_at_ms: 3,
+                    failure: Some(OutgoingFailure::RefusedPermanently),
+                },
+                tavern_client_core::OutgoingView {
+                    local_id: 2,
+                    text: "waits".to_owned(),
+                    status: OutgoingStatus::Waiting,
+                    created_at_ms: 4,
+                    failure: None,
+                },
+            ],
         });
         assert_eq!(
             serde_json::to_string(&item).unwrap(),
             format!(
-                r#"{{"conversationId":"{id}","state":"broken_by_alarm","readOnly":false,"instanceTooOld":true,"creationFailed":false,"stalled":true,"keysUnavailable":false,"outgoing":[{{"localId":1,"text":"later","status":"failed","createdAtMs":3}}],"continuationOf":null,"continuedBy":"{id}","clientOutdatedSinceMs":5,"messagesLostFromMs":6}}"#
+                r#"{{"conversationId":"{id}","state":"broken_by_alarm","readOnly":false,"instanceTooOld":true,"creationFailed":false,"stalled":true,"keysUnavailable":false,"outgoing":[{{"localId":1,"text":"later","status":"failed","createdAtMs":3,"failure":"refused_permanently"}},{{"localId":2,"text":"waits","status":"waiting","createdAtMs":4,"failure":null}}],"continuationOf":null,"continuedBy":"{id}","clientOutdatedSinceMs":5,"messagesLostFromMs":6,"resyncRetry":"failed","recreatePinned":true,"openAlarms":["device_changed","leaf"],"unread":4,"peerId":"{id}","peerHandle":"bob","peerDisplayName":"Bob","memberDevices":[{{"userId":"{id}","devices":0}}]}}"#
             )
         );
     }
@@ -1423,6 +1921,136 @@ mod tests {
         );
         let kept: KeptAlarm = serde_json::from_str(r#""device_changed""#).unwrap();
         assert!(matches!(kept, KeptAlarm::DeviceChanged));
+    }
+
+    /// Task 12: the friend list as the webview gets it, without anyone's
+    /// identity key (trust is read from this device's pins only).
+    #[test]
+    fn friends_reach_the_webview_without_their_keys() {
+        let id = Uuid::from_u128(7);
+        let user = |handle: &str| UserSummary {
+            user_id: id,
+            handle: handle.to_owned(),
+            display_name: format!("{handle}!"),
+            identity_key: tavern_protocol::rest::B64(vec![0xab; 32]),
+            since_ms: 5,
+        };
+        let view = FriendsView::from(FriendList {
+            friends: vec![user("bob")],
+            received: vec![user("carol")],
+            sent: Vec::new(),
+            blocked: vec![user("eve")],
+        });
+        let json = serde_json::to_string(&view).unwrap();
+        assert_eq!(
+            json,
+            format!(
+                r#"{{"friends":[{{"userId":"{id}","handle":"bob","displayName":"bob!","sinceMs":5}}],"received":[{{"userId":"{id}","handle":"carol","displayName":"carol!","sinceMs":5}}],"sent":[],"blocked":[{{"userId":"{id}","handle":"eve","displayName":"eve!","sinceMs":5}}]}}"#
+            )
+        );
+        assert!(!json.contains("identity"));
+        assert_eq!(
+            serde_json::to_string(&FriendRequestView {
+                user_id: id,
+                outcome: RequestOutcome::Friends,
+            })
+            .unwrap(),
+            format!(r#"{{"userId":"{id}","outcome":"friends"}}"#)
+        );
+        assert_eq!(
+            serde_json::to_string(&ClockSkewView { offset_ms: -7 }).unwrap(),
+            r#"{"offsetMs":-7}"#
+        );
+    }
+
+    /// Task 12: the devices and history of trust as the webview gets them.
+    #[test]
+    fn devices_and_history_of_trust_are_named() {
+        let id = Uuid::from_u128(7);
+        assert_eq!(
+            serde_json::to_string(&PinnedDeviceItem::from(PinnedDeviceView {
+                device_id: id,
+                pinned_at_ms: 1,
+                changes_seen_at_ms: vec![2, 3],
+            }))
+            .unwrap(),
+            format!(r#"{{"deviceId":"{id}","pinnedAtMs":1,"changesSeenAtMs":[2,3]}}"#)
+        );
+        assert_eq!(
+            serde_json::to_string(&TrustEventItem::of(
+                4,
+                TrustEventView::DeviceChangeKept { device: id }
+            ))
+            .unwrap(),
+            format!(r#"{{"atMs":4,"kind":"device_change_kept","deviceId":"{id}"}}"#)
+        );
+        assert_eq!(
+            serde_json::to_string(&TrustEventItem::of(4, TrustEventView::Verified)).unwrap(),
+            r#"{"atMs":4,"kind":"verified","deviceId":null}"#
+        );
+    }
+
+    /// Task 12: no command holds the session while it waits on the
+    /// network, except those that change it (sign-in, sign-out, erasure,
+    /// the choice of instance, this device's revocation). A command that
+    /// reads the client or the engine takes a handle and releases it.
+    #[test]
+    fn commands_release_the_session_before_the_network() {
+        const CHANGE_THE_SESSION: [&str; 8] = [
+            "probe_instance",
+            "login",
+            "submit_totp",
+            "logout",
+            "erase_device",
+            "session_ended",
+            "revoke_device",
+            // Reads the engine only, released at the end of its statement.
+            "ack_new_devices",
+        ];
+        let source = include_str!("lib.rs");
+        let mut checked = 0;
+        for command in source.split("#[tauri::command]\n").skip(1) {
+            let name = command
+                .split_once("fn ")
+                .and_then(|(_, rest)| rest.split_once('('))
+                .map(|(name, _)| name.trim())
+                .unwrap();
+            let body = &command[..command.find("\n}\n").unwrap()];
+            checked += 1;
+            if body.contains("shell.session.lock()") {
+                assert!(
+                    CHANGE_THE_SESSION.contains(&name)
+                        || body.contains("shell.session.lock().await.sync.clone()"),
+                    "{name} holds the session"
+                );
+            }
+        }
+        assert!(checked > 60, "{checked} commands checked");
+    }
+
+    /// The handles taken release the session at once.
+    #[tokio::test]
+    async fn handles_release_the_session() {
+        let shell = Shell {
+            store: Arc::new(tavern_client_core::MemoryStore::default()),
+            profile_lock: Err(LocalStoreError::ProfileInUse),
+            session: Mutex::new(Session::default()),
+            clipboard: std::sync::Mutex::new(None),
+        };
+        assert!(signed(&shell).await.unwrap_err().is("not_signed_in"));
+        assert!(engine(&shell).await.err().unwrap().is("not_signed_in"));
+        assert!(chosen(&shell).await.unwrap_err().is("no_instance"));
+        assert!(shell.session.try_lock().is_ok());
+    }
+
+    /// Task 12: the QR code of trust is computed from the pinned keys only:
+    /// the command takes a user, never a payload from the webview.
+    #[test]
+    fn the_qr_of_trust_takes_no_payload() {
+        let source = include_str!("lib.rs");
+        assert!(source.contains(
+            "async fn trust_qr(shell: State<'_, Shell>, user_id: Uuid) -> Result<QrMatrix> {"
+        ));
     }
 
     /// The environment variable that makes [`second_window`] play its part.
