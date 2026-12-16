@@ -148,7 +148,7 @@ async fn ready_announces_the_retention() {
     let app = TestApp::spawn_configured(|settings| settings.message_retention_days = 10).await;
     let (_, device) = app.account_with_device("sc", false).await;
     let (_, ready) = common::ws::connect(&app, &device).await;
-    assert_eq!(ready.protocol_minor, 9);
+    assert_eq!(ready.protocol_minor, tavern_protocol::GATEWAY_MINOR_VERSION);
     assert_eq!(ready.limits.unwrap().message_retention_days, 10);
 }
 

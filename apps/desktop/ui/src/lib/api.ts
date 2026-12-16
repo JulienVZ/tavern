@@ -33,6 +33,11 @@ export interface InstanceProbe {
   account: Account | null;
   /** With `account`: its local store could not be opened and starts empty. */
   storeReset: boolean;
+  /**
+   * The saved session's device was revoked while this computer was away: its
+   * keys and local store were deleted, the next sign-in adds a new device.
+   */
+  deviceRevoked: boolean;
 }
 
 export type PasswordIssue = "too_short" | "too_long" | "too_guessable";

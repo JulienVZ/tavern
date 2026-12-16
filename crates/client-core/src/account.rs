@@ -41,7 +41,7 @@ use uuid::Uuid;
 
 use crate::api::{Api, Auth};
 use crate::error::ClientError;
-use crate::gateway::Gateway;
+use crate::gateway::{Gateway, SessionEnd};
 use crate::instance::InstanceUrl;
 use crate::key_packages;
 use crate::local::sync as kept;
@@ -713,6 +713,17 @@ impl InstanceClient {
         match me {
             Ok(_) => {}
             Err(ClientError::SessionEnded) => {
+                // Revoked while it was away (minor 10: the gateway tells
+                // why, the REST API never does): its store can never be
+                // opened again, it is deleted with the device's record.
+                let url = self.api.instance().gateway_url()?;
+                if crate::gateway::ended_session_reason(&url, &session_token).await
+                    == Some(SessionEnd::Revoked)
+                {
+                    self.records.forget_device(device.user_id)?;
+                    self.remove_local_store(device.user_id).await;
+                    return Err(ClientError::DeviceRevoked);
+                }
                 // Same as signing out: the device key stays, so the next
                 // login reopens this device; the store key goes.
                 device.sign_out();
@@ -1233,12 +1244,18 @@ impl Client {
             )
             .await?;
         if device_id == self.device_id {
-            // Its store can never be opened again (the instance erased its
-            // part of the key): close it and delete it.
-            self.instance.records.forget_device(self.user_id)?;
-            self.local.close();
-            self.instance.remove_local_store(self.user_id).await;
+            self.forget_revoked_device().await?;
         }
+        Ok(())
+    }
+
+    /// This device was revoked: its store can never be opened again (the
+    /// instance erased its part of the key), so it is closed and deleted
+    /// with the device's record. The sync engine must be stopped first.
+    pub async fn forget_revoked_device(&self) -> Result<(), ClientError> {
+        self.instance.records.forget_device(self.user_id)?;
+        self.local.close();
+        self.instance.remove_local_store(self.user_id).await;
         Ok(())
     }
 

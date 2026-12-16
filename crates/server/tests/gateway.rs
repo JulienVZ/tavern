@@ -182,6 +182,86 @@ async fn an_invalid_session_is_refused() {
     );
 }
 
+/// Minor 10: the `Hello` of a session whose device was revoked is answered
+/// with `SessionRevoked` (revoked), then 4003, to a client of minor 10 or
+/// more; an older client keeps the answer it knows (`Error`, then 4002).
+/// A disabled account is told as such; a session ended with its device
+/// kept has no reason to tell.
+#[tokio::test]
+#[ignore = "needs PostgreSQL"]
+async fn a_hello_learns_why_its_session_ended() {
+    let app = TestApp::spawn().await;
+    let hello_at = |device: &Device, minor: u32| {
+        ClientPayload::Hello(proto::Hello {
+            session_token: device.session_token.0.clone(),
+            protocol_minor: minor,
+            client_version: "test".to_owned(),
+            client_platform: "linux".to_owned(),
+        })
+    };
+    let answer = |device: Device, minor: u32| {
+        let app = &app;
+        async move {
+            let mut socket = open(app, Some(GATEWAY_SUBPROTOCOL)).await.unwrap();
+            send(&mut socket, 1, hello_at(&device, minor)).await;
+            let payload = expect_frame(&mut socket).await.payload;
+            (payload, expect_close(&mut socket).await, device)
+        }
+    };
+    let revoked_as = |reason: proto::RevocationReason| {
+        Some(ServerPayload::SessionRevoked(proto::SessionRevoked {
+            reason: reason.into(),
+        }))
+    };
+
+    let (_, device) = app.account_with_device("rv", false).await;
+    sqlx::query("UPDATE devices SET revoked_at = now() WHERE id = $1")
+        .bind(device.device_id)
+        .execute(&app.state.db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE sessions SET revoked_at = now() WHERE device_id = $1")
+        .bind(device.device_id)
+        .execute(&app.state.db)
+        .await
+        .unwrap();
+    let (payload, close, device) = answer(device, 10).await;
+    assert_eq!(payload, revoked_as(proto::RevocationReason::Revoked));
+    assert_eq!(close, Some(close_code::SESSION_REVOKED));
+    let (payload, close, _) = answer(device, 9).await;
+    assert!(
+        matches!(payload, Some(ServerPayload::Error(_))),
+        "{payload:?}"
+    );
+    assert_eq!(close, Some(close_code::AUTHENTICATION_FAILED));
+
+    let (account, device) = app.account_with_device("ds", false).await;
+    sqlx::query("UPDATE users SET disabled_at = now() WHERE id = $1")
+        .bind(account.user_id)
+        .execute(&app.state.db)
+        .await
+        .unwrap();
+    let (payload, close, _) = answer(device, 10).await;
+    assert_eq!(
+        payload,
+        revoked_as(proto::RevocationReason::AccountDisabled)
+    );
+    assert_eq!(close, Some(close_code::SESSION_REVOKED));
+
+    let (_, device) = app.account_with_device("so", false).await;
+    sqlx::query("UPDATE sessions SET revoked_at = now() WHERE device_id = $1")
+        .bind(device.device_id)
+        .execute(&app.state.db)
+        .await
+        .unwrap();
+    let (payload, close, _) = answer(device, 10).await;
+    assert!(
+        matches!(payload, Some(ServerPayload::Error(_))),
+        "{payload:?}"
+    );
+    assert_eq!(close, Some(close_code::AUTHENTICATION_FAILED));
+}
+
 #[tokio::test]
 #[ignore = "needs PostgreSQL"]
 async fn malformed_frames_close_the_connection() {

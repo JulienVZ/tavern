@@ -59,6 +59,7 @@ describe("the accounts known on this computer", () => {
       account: ACCOUNT,
       newDevice: true,
       storeReset: false,
+      deviceRevoked: false,
     }));
     render(Auth);
     await fireEvent.input(screen.getByLabelText("Handle"), { target: { value: "bob" } });

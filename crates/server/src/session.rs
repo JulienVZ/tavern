@@ -51,6 +51,49 @@ impl Session {
     }
 }
 
+/// Why the session behind `token` ended, when what is kept says it: its
+/// device revoked, or its account disabled. `None` for a session that
+/// expired, was revoked on a device still active (signed out, or changed
+/// credentials: the reason is not kept), or is unknown.
+pub async fn end_reason_of_token(db: &PgPool, token: &[u8]) -> ApiResult<Option<RevocationReason>> {
+    let row: Option<(bool, bool)> = sqlx::query_as(
+        "SELECT d.revoked_at IS NOT NULL, u.disabled_at IS NOT NULL \
+         FROM sessions s \
+         JOIN devices d ON d.id = s.device_id \
+         JOIN users u ON u.id = d.user_id \
+         WHERE s.token_hash = $1",
+    )
+    .bind(token::hash(token).as_slice())
+    .fetch_optional(db)
+    .await?;
+    Ok(row.and_then(end_reason))
+}
+
+/// The same for the session of `device`.
+pub async fn end_reason_of_device(
+    db: &PgPool,
+    device: Uuid,
+) -> ApiResult<Option<RevocationReason>> {
+    let row: Option<(bool, bool)> = sqlx::query_as(
+        "SELECT d.revoked_at IS NOT NULL, u.disabled_at IS NOT NULL \
+         FROM devices d JOIN users u ON u.id = d.user_id WHERE d.id = $1",
+    )
+    .bind(device)
+    .fetch_optional(db)
+    .await?;
+    Ok(row.and_then(end_reason))
+}
+
+fn end_reason((device_revoked, account_disabled): (bool, bool)) -> Option<RevocationReason> {
+    if device_revoked {
+        Some(RevocationReason::Revoked)
+    } else if account_disabled {
+        Some(RevocationReason::AccountDisabled)
+    } else {
+        None
+    }
+}
+
 /// Finds the live session for a token: not revoked, not expired, on a device
 /// that is not revoked, for an account that is not disabled.
 pub async fn lookup(db: &PgPool, token: &[u8], ttl: Duration) -> ApiResult<Option<Session>> {

@@ -695,6 +695,10 @@ enum Ended {
     Wait(Duration),
     /// The session is over.
     Session(SessionEnd),
+    /// Closed with 4003 without `SessionRevoked`: the session is over, its
+    /// reason unknown. Connected again once, at once, to learn it from the
+    /// answer to the `Hello` (minor 10); never more than once.
+    Ask,
     /// The application dropped the gateway.
     Stopped,
 }
@@ -719,6 +723,9 @@ async fn run(
     flags: Flags,
 ) {
     let mut backoff = BACKOFF_MIN;
+    // Connecting again only to learn why the session ended (4003 without
+    // its reason): once, never a loop.
+    let mut asking = false;
     loop {
         let mut connected = false;
         let ended = connection(
@@ -731,6 +738,17 @@ async fn run(
         )
         .await;
         flags.up.store(false, Ordering::Release);
+        if connected {
+            asking = false;
+        }
+        let ended = match ended {
+            // The one connection that was to learn the reason did not:
+            // the session is over all the same.
+            Ended::Ask | Ended::Dropped | Ended::Wait(_) if asking => {
+                Ended::Session(SessionEnd::Invalid)
+            }
+            other => other,
+        };
         // Requests sent while it was down get no answer: they fail now.
         while let Ok(command) = commands.try_recv() {
             if let Command::Request { reply, state, .. } = command
@@ -750,6 +768,10 @@ async fn run(
             _ => backoff,
         };
         let reconnect_at = tokio::time::Instant::now() + wait + Duration::from_millis(jitter);
+        if matches!(ended, Ended::Ask) {
+            asking = true;
+            continue;
+        }
         match ended {
             Ended::Stopped => return,
             // The task ends: nothing to keep alive while it waits.
@@ -768,7 +790,7 @@ async fn run(
                     return;
                 }
             }
-            Ended::Dropped | Ended::Wait(_) => {}
+            Ended::Dropped | Ended::Wait(_) | Ended::Ask => {}
         }
         tokio::time::sleep_until(reconnect_at).await;
         backoff = (backoff * 2).min(BACKOFF_MAX);
@@ -781,6 +803,31 @@ fn encode(request_id: u64, payload: ClientPayload) -> Message {
         payload: Some(payload),
     };
     Message::Binary(frame.encode_to_vec().into())
+}
+
+/// Why the session of `session_token` ended, asked once with a `Hello`
+/// (minor 10): the instance answers a session that ended for a reason it
+/// keeps (a revoked device, a disabled account) with `SessionRevoked`.
+/// `None` when it tells no reason, or cannot be reached. For a session the
+/// REST API refused, which never says why.
+pub async fn ended_session_reason(url: &Url, session_token: &B64) -> Option<SessionEnd> {
+    let mut socket = open(url).await?;
+    let hello = ClientPayload::Hello(proto::Hello {
+        session_token: session_token.0.clone(),
+        protocol_minor: GATEWAY_MINOR_VERSION,
+        client_version: env!("CARGO_PKG_VERSION").to_owned(),
+        client_platform: std::env::consts::OS.to_owned(),
+    });
+    socket.send(encode(1, hello)).await.ok()?;
+    let reason = match next_frame(&mut socket, READY_TIMEOUT).await {
+        Ok(proto::ServerFrame {
+            payload: Some(ServerPayload::SessionRevoked(revoked)),
+            ..
+        }) => Some(session_end(revoked.reason)),
+        _ => None,
+    };
+    let _ = socket.close(None).await;
+    reason
 }
 
 async fn open(url: &Url) -> Option<Socket> {
@@ -798,13 +845,15 @@ async fn open(url: &Url) -> Option<Socket> {
     }
 }
 
-fn session_end_for_close(code: Option<u16>) -> Option<SessionEnd> {
+/// How a close ends the connection: 4002 ends the session, 4004 replaces
+/// it, 4003 without `SessionRevoked` before it ends it for a reason to ask
+/// ([`Ended::Ask`]); any other is worth reconnecting.
+fn ended_by_close(code: Option<u16>) -> Ended {
     match code {
-        Some(close_code::SESSION_REVOKED | close_code::AUTHENTICATION_FAILED) => {
-            Some(SessionEnd::Invalid)
-        }
-        Some(close_code::REPLACED) => Some(SessionEnd::Replaced),
-        _ => None,
+        Some(close_code::AUTHENTICATION_FAILED) => Ended::Session(SessionEnd::Invalid),
+        Some(close_code::SESSION_REVOKED) => Ended::Ask,
+        Some(close_code::REPLACED) => Ended::Session(SessionEnd::Replaced),
+        _ => Ended::Dropped,
     }
 }
 
@@ -821,7 +870,7 @@ async fn next_frame(socket: &mut Socket, patience: Duration) -> Result<proto::Se
             }
             Message::Close(frame) => {
                 let code = frame.map(|frame| u16::from(frame.code));
-                return Err(session_end_for_close(code).map_or(Ended::Dropped, Ended::Session));
+                return Err(ended_by_close(code));
             }
             Message::Ping(_) | Message::Pong(_) => {}
             // Text and raw frames are not part of the protocol.
@@ -874,6 +923,13 @@ async fn connection(
             ..
         }) if error.code == proto::ErrorCode::RateLimited as i32 => {
             return Ended::Wait(Duration::from_millis(u64::from(error.retry_after_ms)));
+        }
+        // A session that ended for a reason the instance keeps (minor 10).
+        Ok(proto::ServerFrame {
+            payload: Some(ServerPayload::SessionRevoked(revoked)),
+            ..
+        }) => {
+            return Ended::Session(session_end(revoked.reason));
         }
         // The instance answers an invalid session with an error, then closes.
         Ok(proto::ServerFrame {
@@ -1240,12 +1296,16 @@ mod tests {
 
     #[test]
     fn close_codes_that_end_the_session_stop_reconnection() {
-        assert_eq!(session_end_for_close(Some(4002)), Some(SessionEnd::Invalid));
-        assert_eq!(session_end_for_close(Some(4003)), Some(SessionEnd::Invalid));
-        assert_eq!(
-            session_end_for_close(Some(4004)),
-            Some(SessionEnd::Replaced)
-        );
+        assert!(matches!(
+            ended_by_close(Some(4002)),
+            Ended::Session(SessionEnd::Invalid)
+        ));
+        // Without `SessionRevoked` before it: asked once (minor 10).
+        assert!(matches!(ended_by_close(Some(4003)), Ended::Ask));
+        assert!(matches!(
+            ended_by_close(Some(4004)),
+            Ended::Session(SessionEnd::Replaced)
+        ));
         // Timeouts, malformed frames and plain closes are worth a retry.
         for code in [
             None,
@@ -1255,7 +1315,7 @@ mod tests {
             Some(4006),
             Some(4008),
         ] {
-            assert_eq!(session_end_for_close(code), None, "{code:?}");
+            assert!(matches!(ended_by_close(code), Ended::Dropped), "{code:?}");
         }
     }
 
@@ -1963,5 +2023,169 @@ mod tests {
         let times = times.lock().unwrap().clone();
         assert_eq!(times.len(), 2);
         assert!(times[1] - times[0] >= Duration::from_millis(1_500));
+    }
+
+    /// How a fake instance answers each `Hello`, in turn.
+    #[derive(Clone, Copy)]
+    enum Turn {
+        /// `Ready`, then 4003 without `SessionRevoked` at the first request.
+        ReadyThenBareClose,
+        /// `SessionRevoked` (revoked device), then 4003 (minor 10).
+        Revoked,
+        /// 4003 without anything before it.
+        BareClose,
+    }
+
+    /// A fake instance that answers its connections by `turns`, in order
+    /// (the last one repeats), and counts them.
+    #[expect(
+        clippy::result_large_err,
+        reason = "the handshake callback's type is tungstenite's"
+    )]
+    async fn revoking_instance(turns: Vec<Turn>) -> (Url, Arc<std::sync::atomic::AtomicUsize>) {
+        use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+        use tokio_tungstenite::tungstenite::protocol::CloseFrame as Close;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse(&format!(
+            "ws://{}/gateway/v1",
+            listener.local_addr().unwrap()
+        ))
+        .unwrap();
+        let connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = Arc::clone(&connections);
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let number = count.fetch_add(1, Ordering::SeqCst);
+                let turn = turns[number.min(turns.len() - 1)];
+                tokio::spawn(async move {
+                    let mut socket = tokio_tungstenite::accept_hdr_async(
+                        stream,
+                        |_: &Request, mut response: Response| {
+                            response.headers_mut().insert(
+                                "sec-websocket-protocol",
+                                GATEWAY_SUBPROTOCOL.parse().unwrap(),
+                            );
+                            Ok(response)
+                        },
+                    )
+                    .await
+                    .unwrap();
+                    let send =
+                        |frame: proto::ServerFrame| Message::Binary(frame.encode_to_vec().into());
+                    let close = Message::Close(Some(Close {
+                        code: close_code::SESSION_REVOKED.into(),
+                        reason: "".into(),
+                    }));
+                    let Some(Ok(Message::Binary(hello))) = socket.next().await else {
+                        return;
+                    };
+                    let hello = proto::ClientFrame::decode(hello.as_ref()).unwrap();
+                    match turn {
+                        Turn::ReadyThenBareClose => {
+                            let ready = proto::Ready {
+                                limits: Some(proto::Limits {
+                                    heartbeat_interval_ms: 1_000,
+                                    ..proto::Limits::default()
+                                }),
+                                ..proto::Ready::default()
+                            };
+                            let _ = socket
+                                .send(send(server_frame(
+                                    hello.request_id,
+                                    ServerPayload::Ready(ready),
+                                )))
+                                .await;
+                            let _ = socket.next().await;
+                        }
+                        Turn::Revoked => {
+                            let _ = socket
+                                .send(send(server_frame(
+                                    hello.request_id,
+                                    ServerPayload::SessionRevoked(proto::SessionRevoked {
+                                        reason: proto::RevocationReason::Revoked.into(),
+                                    }),
+                                )))
+                                .await;
+                        }
+                        Turn::BareClose => {}
+                    }
+                    let _ = socket.send(close).await;
+                    while let Some(Ok(_)) = socket.next().await {}
+                });
+            }
+        });
+        (url, connections)
+    }
+
+    /// The next event that is not `Disconnected`, within 10 seconds.
+    async fn ending(events: &mut mpsc::Receiver<GatewayEvent>) -> GatewayEvent {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match events.recv().await.unwrap() {
+                    GatewayEvent::Disconnected => {}
+                    event => return event,
+                }
+            }
+        })
+        .await
+        .expect("the session did not end")
+    }
+
+    /// Minor 10: a `Hello` answered with `SessionRevoked` ends the session
+    /// for that reason (a device revoked while it was offline learns it).
+    #[tokio::test]
+    async fn a_hello_answered_with_its_revocation_ends_the_session_as_revoked() {
+        let (url, connections) = revoking_instance(vec![Turn::Revoked]).await;
+        let (_gateway, mut events) = Gateway::start_with(
+            url,
+            B64(vec![0; 32]),
+            REQUEST_TIMEOUT,
+            EVENT_QUEUE,
+            Arc::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            ending(&mut events).await,
+            GatewayEvent::SessionEnded(SessionEnd::Revoked)
+        );
+        assert_eq!(connections.load(Ordering::SeqCst), 1);
+    }
+
+    /// A 4003 without `SessionRevoked` before it: connected again once to
+    /// learn the reason, which the `Hello`'s answer gives.
+    #[tokio::test]
+    async fn a_close_without_its_reason_asks_for_it_once() {
+        let (url, connections) =
+            revoking_instance(vec![Turn::ReadyThenBareClose, Turn::Revoked]).await;
+        let (gateway, mut events) = connected(url, REQUEST_TIMEOUT).await;
+        let _ = gateway
+            .request(ClientPayload::Heartbeat(proto::Heartbeat {}))
+            .await;
+        assert_eq!(
+            ending(&mut events).await,
+            GatewayEvent::SessionEnded(SessionEnd::Revoked)
+        );
+        assert_eq!(connections.load(Ordering::SeqCst), 2);
+    }
+
+    /// The one connection that was to learn the reason closes without it
+    /// too: the session is over, never asked again (no loop).
+    #[tokio::test]
+    async fn a_reason_asked_in_vain_is_never_asked_again() {
+        let (url, connections) =
+            revoking_instance(vec![Turn::ReadyThenBareClose, Turn::BareClose]).await;
+        let (gateway, mut events) = connected(url, REQUEST_TIMEOUT).await;
+        let _ = gateway
+            .request(ClientPayload::Heartbeat(proto::Heartbeat {}))
+            .await;
+        assert_eq!(
+            ending(&mut events).await,
+            GatewayEvent::SessionEnded(SessionEnd::Invalid)
+        );
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        assert_eq!(connections.load(Ordering::SeqCst), 2);
     }
 }

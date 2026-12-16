@@ -52,8 +52,12 @@ pub const GATEWAY_MAJOR_VERSION: u32 = 1;
 ///   `ReportUnjoinable` (M2, ADR 0019);
 /// - 9: `SubmitCommit` idempotent (the original `CommitAck` for the same
 ///   bytes from the same device), `Limits.message_retention_days` and
-///   `WelcomeEvent.joined_seq` (M2, ADR 0019, task 10b).
-pub const GATEWAY_MINOR_VERSION: u32 = 9;
+///   `WelcomeEvent.joined_seq` (M2, ADR 0019, task 10b);
+/// - 10: a `Hello` whose session ended for a reason the server keeps (its
+///   device revoked, its account disabled) is answered with
+///   `SessionRevoked` and its reason, then 4003; the check of each request
+///   tells the reason too (M2, ADR 0019).
+pub const GATEWAY_MINOR_VERSION: u32 = 10;
 
 /// Largest number of notices one `AckSecurityNotices` frame may name.
 pub const MAX_SECURITY_NOTICE_ACKS: usize = 64;

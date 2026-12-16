@@ -27,7 +27,7 @@
       session.rememberedHandle = probe.rememberedHandle;
       session.knownHandles = probe.knownHandles;
       session.serverOutdated = probe.serverOutdated;
-      session.endedMessage = null;
+      session.endedMessage = probe.deviceRevoked ? { key: "error.device_revoked" } : null;
       if (probe.account !== null) {
         session.account = probe.account;
         session.showHistoryNotice = false;

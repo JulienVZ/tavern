@@ -249,6 +249,19 @@ async fn handshake(state: &AppState, mut socket: WebSocket) -> Option<(WebSocket
         .ok()
         .flatten();
     let Some(session) = session else {
+        // A session that ended for a reason kept (its device revoked, its
+        // account disabled): told as such to a client of minor 10 or more,
+        // as to a connected one, so that a device revoked while it was
+        // offline learns it (minor 10).
+        if hello.protocol_minor >= 10
+            && let Ok(Some(reason)) =
+                session::end_reason_of_token(&state.db, &hello.session_token).await
+        {
+            let (payload, code) = revocation(reason);
+            let _ = socket.send(frame(first.request_id, payload)).await;
+            close(socket, code).await;
+            return None;
+        }
         let _ = socket
             .send(error_frame(
                 first.request_id,
@@ -305,8 +318,8 @@ async fn serve(state: AppState, socket: WebSocket, translate: Translate) {
         // Checked again once the connection is registered: a session that
         // ended between the Hello and the registration had nothing to close
         // yet (`Registry::end_session`).
-        if let Some(code) = session_ended_code(&state, &session).await {
-            return Ok(Err(code));
+        if let Some(ended) = session_ended_code(&state, &session).await {
+            return Ok(Err(ended));
         }
         let notices = notices::pending(&state, &session).await?;
         let key_packages =
@@ -317,8 +330,19 @@ async fn serve(state: AppState, socket: WebSocket, translate: Translate) {
     let (security_notices, key_packages_remaining, instance_generation) =
         match failed(panics::guard(pending).await) {
             Ok(Ok(pending)) => pending,
-            Ok(Err(code)) => {
+            Ok(Err(ended)) => {
                 drop(registered);
+                let code = match ended {
+                    // Its answer to the `Hello`, as for a session that
+                    // ended before it.
+                    Next::Ended(reason) => {
+                        let (payload, code) = revocation(reason);
+                        let _ = socket.send(frame(hello_id, payload)).await;
+                        code
+                    }
+                    Next::Close(code) => code,
+                    Next::Reply(..) | Next::Continue | Next::Gone => close_code::SESSION_REVOKED,
+                };
                 close(socket, code).await;
                 return;
             }
@@ -508,6 +532,13 @@ async fn run(
                     Next::Reply(request_id, reply) => (request_id, reply),
                     Next::Continue => continue,
                     Next::Close(code) => return Some(code),
+                    // Found by the check of this request before the
+                    // registry told the connection (the revocation's
+                    // transaction committed first): told as the registry
+                    // would have.
+                    Next::Ended(reason) => {
+                        return session_ended(socket, translate, reason).await;
+                    }
                     Next::Gone => return None,
                 };
                 if socket.send(frame(request_id, reply)).await.is_err() {
@@ -538,6 +569,8 @@ enum Next {
     Continue,
     /// Close with this code.
     Close(u16),
+    /// The session ended for this reason: `SessionRevoked`, then the close.
+    Ended(RevocationReason),
     /// The peer is gone.
     Gone,
 }
@@ -560,8 +593,8 @@ async fn on_message(
     }
     // Every request, reads included: a session that ended without its
     // connection being told (it was not registered yet) is caught here.
-    if let Some(code) = session_ended_code(state, session).await {
-        return Next::Close(code);
+    if let Some(ended) = session_ended_code(state, session).await {
+        return ended;
     }
     let reply = match request.payload {
         Some(ClientPayload::SubmitCommit(request)) => answer(
@@ -665,13 +698,14 @@ async fn acknowledge_notices(
 }
 
 /// Whether the session behind a connection still exists and is usable:
-/// `None` if it does, otherwise the close code. A live connection is the
+/// `None` if it does, otherwise how the connection ends: with the reason
+/// of the end when it is kept, or a close code. A live connection is the
 /// device's activity, as a REST request is: recorded at most once an hour
 /// ([`session::touch`]), so that a device connected for longer than
 /// `TAVERN_DEVICE_INACTIVE_DAYS` is never removed as inactive. A database
 /// that cannot tell lets nothing through: the connection closes with 1011,
 /// and the client connects again (4003 would sign it out).
-async fn session_ended_code(state: &AppState, session: &Session) -> Option<u16> {
+async fn session_ended_code(state: &AppState, session: &Session) -> Option<Next> {
     let live: Result<Option<bool>, sqlx::Error> = sqlx::query_scalar(
         "SELECT s.last_used_at < now() - interval '1 hour' FROM sessions s \
              JOIN devices d ON d.id = s.device_id \
@@ -692,10 +726,17 @@ async fn session_ended_code(state: &AppState, session: &Session) -> Option<u16> 
             }
             None
         }
-        Ok(None) => Some(close_code::SESSION_REVOKED),
+        // With its reason when it is kept (a revoked device, a disabled
+        // account): the client must not take a revocation for another end.
+        Ok(None) => Some(
+            match session::end_reason_of_device(&state.db, session.device_id).await {
+                Ok(Some(reason)) => Next::Ended(reason),
+                Ok(None) | Err(_) => Next::Close(close_code::SESSION_REVOKED),
+            },
+        ),
         Err(error) => {
             tracing::error!(%error, "cannot check a connection's session");
-            Some(close_code::INTERNAL_ERROR)
+            Some(Next::Close(close_code::INTERNAL_ERROR))
         }
     }
 }
@@ -782,31 +823,35 @@ pub fn event_payload(event: Event) -> (ServerPayload, Option<u16>) {
             None,
         ),
         Event::SessionRevoked(reason) => {
-            let (reason, code) = match reason {
-                RevocationReason::Revoked => (
-                    proto::RevocationReason::Revoked,
-                    close_code::SESSION_REVOKED,
-                ),
-                RevocationReason::CredentialsChanged => (
-                    proto::RevocationReason::CredentialsChanged,
-                    close_code::SESSION_REVOKED,
-                ),
-                RevocationReason::AccountDisabled => (
-                    proto::RevocationReason::AccountDisabled,
-                    close_code::SESSION_REVOKED,
-                ),
-                RevocationReason::Replaced => {
-                    (proto::RevocationReason::Replaced, close_code::REPLACED)
-                }
-            };
-            (
-                ServerPayload::SessionRevoked(proto::SessionRevoked {
-                    reason: reason.into(),
-                }),
-                Some(code),
-            )
+            let (payload, code) = revocation(reason);
+            (payload, Some(code))
         }
     }
+}
+
+/// `SessionRevoked` with its reason, and the close code that follows it.
+fn revocation(reason: RevocationReason) -> (ServerPayload, u16) {
+    let (reason, code) = match reason {
+        RevocationReason::Revoked => (
+            proto::RevocationReason::Revoked,
+            close_code::SESSION_REVOKED,
+        ),
+        RevocationReason::CredentialsChanged => (
+            proto::RevocationReason::CredentialsChanged,
+            close_code::SESSION_REVOKED,
+        ),
+        RevocationReason::AccountDisabled => (
+            proto::RevocationReason::AccountDisabled,
+            close_code::SESSION_REVOKED,
+        ),
+        RevocationReason::Replaced => (proto::RevocationReason::Replaced, close_code::REPLACED),
+    };
+    (
+        ServerPayload::SessionRevoked(proto::SessionRevoked {
+            reason: reason.into(),
+        }),
+        code,
+    )
 }
 
 #[cfg(test)]

@@ -15,6 +15,7 @@ use tavern_client_core::{
     Client, ClientError, GatewayEvent, InstanceClient, InstanceUrl, LoginStep, MemoryStore,
     NewAccount, NewDevice, SessionEnd,
 };
+use tavern_e2e_tests::proxy::Proxy;
 use tavern_e2e_tests::{PASSWORD, Server, next_event, random_handle};
 use tavern_protocol::rest::ErrorCode;
 use totp_rs::{Algorithm, Builder, Secret as TotpSecret};
@@ -448,7 +449,6 @@ async fn a_revoked_device_is_signed_out_and_must_enrol_again() {
         desktop_client.me().await.unwrap_err(),
         ClientError::SessionEnded
     ));
-    assert!(desktop.resume().await.unwrap().is_none());
 
     // Its key is refused even with the right password; the record is dropped...
     let error = desktop.login(&handle, PASSWORD).await.unwrap_err();
@@ -458,6 +458,141 @@ async fn a_revoked_device_is_signed_out_and_must_enrol_again() {
     assert!(new_device);
     assert_ne!(again.device_id(), desktop_client.device_id());
     assert_eq!(laptop_client.devices().await.unwrap().devices.len(), 2);
+}
+
+/// The race of `a_revoked_device_is_signed_out_and_must_enrol_again`, made
+/// deterministic: the revocation committed, the connection not told yet
+/// (the registry's end of the session comes after the commit), and a
+/// request of the device in between. The per-request check of the session
+/// finds it ended first: the device must still learn it was revoked.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL"]
+async fn a_revocation_found_by_a_request_is_told_as_a_revocation() {
+    let server = Server::spawn().await;
+    let proxy = Proxy::spawn(server.addr).await;
+    let laptop = server.new_computer();
+    let desktop = server.computer_at(
+        &std::sync::Arc::new(MemoryStore::default()),
+        None,
+        proxy.addr,
+    );
+    let handle = register(&server, &laptop, "revrace", false).await;
+    let (_laptop_client, _) = login(&laptop, &handle).await;
+    let (desktop_client, _) = login(&desktop, &handle).await;
+    let (sync, mut desktop_events) = desktop_client.start_sync().await.unwrap();
+    assert!(matches!(
+        next_event(&mut desktop_events).await,
+        GatewayEvent::Connected { .. }
+    ));
+
+    // What the revocation's transaction writes, without the registry's
+    // end of the session that follows it.
+    let device = desktop_client.device_id();
+    sqlx::query("UPDATE devices SET revoked_at = now(), local_store_share = NULL WHERE id = $1")
+        .bind(device)
+        .execute(&server.state.db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE sessions SET revoked_at = now() WHERE device_id = $1")
+        .bind(device)
+        .execute(&server.state.db)
+        .await
+        .unwrap();
+    // A request of the device: the check of its session closes.
+    sync.ack_device_list().await.unwrap();
+
+    assert_eq!(
+        next_event(&mut desktop_events).await,
+        GatewayEvent::SessionEnded(SessionEnd::Revoked)
+    );
+    sync.stop().await;
+    // Told by the check itself, before its close: never asked again.
+    assert_eq!(proxy.seen().upgrades, 1, "no second Hello");
+}
+
+/// A device revoked while it was away learns it as a revocation (minor
+/// 10): its engine from the answer to its `Hello`, its saved session from
+/// the gateway too (the REST API never says why), and the saved session's
+/// keys and local store are deleted.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL"]
+async fn a_device_revoked_while_away_learns_it_was_revoked() {
+    let server = Server::spawn().await;
+    let laptop = server.new_computer();
+    let desktop = server.new_computer();
+    let handle = register(&server, &laptop, "away", false).await;
+    let (laptop_client, _) = login(&laptop, &handle).await;
+    let (desktop_client, _) = login(&desktop, &handle).await;
+    let revoked = desktop_client.device_id();
+    // It ran before (its certificate kept), then went away.
+    let (sync, mut desktop_events) = desktop_client.start_sync().await.unwrap();
+    assert!(matches!(
+        next_event(&mut desktop_events).await,
+        GatewayEvent::Connected { .. }
+    ));
+    sync.stop().await;
+    laptop_client.revoke_device(revoked).await.unwrap();
+
+    let (sync, mut desktop_events) = desktop_client.start_sync().await.unwrap();
+    assert_eq!(
+        next_event(&mut desktop_events).await,
+        GatewayEvent::SessionEnded(SessionEnd::Revoked)
+    );
+    sync.stop().await;
+    drop(desktop_client);
+
+    assert!(matches!(
+        desktop.resume().await,
+        Err(ClientError::DeviceRevoked)
+    ));
+    // Forgotten: the next login enrols a new device at once.
+    assert!(desktop.resume().await.unwrap().is_none());
+    let (again, new_device) = login(&desktop, &handle).await;
+    assert!(new_device);
+    assert_ne!(again.device_id(), revoked);
+}
+
+/// A session that ended while its device stays (signed out elsewhere, here
+/// by the database): no reason is kept, the device is not erased, and the
+/// engine asks once, never in a loop.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL"]
+async fn a_session_ended_without_a_kept_reason_is_not_a_revocation() {
+    let server = Server::spawn().await;
+    let proxy = Proxy::spawn(server.addr).await;
+    let laptop = server.computer_at(
+        &std::sync::Arc::new(MemoryStore::default()),
+        None,
+        proxy.addr,
+    );
+    let handle = register(&server, &laptop, "noreason", false).await;
+    let (client, _) = login(&laptop, &handle).await;
+    let (sync, mut events) = client.start_sync().await.unwrap();
+    assert!(matches!(
+        next_event(&mut events).await,
+        GatewayEvent::Connected { .. }
+    ));
+    sqlx::query("UPDATE sessions SET revoked_at = now() WHERE device_id = $1")
+        .bind(client.device_id())
+        .execute(&server.state.db)
+        .await
+        .unwrap();
+    sync.ack_device_list().await.unwrap();
+    assert_eq!(
+        next_event(&mut events).await,
+        GatewayEvent::SessionEnded(SessionEnd::Invalid)
+    );
+    sync.stop().await;
+    // 4003 alone, then one `Hello` to ask, refused without a reason.
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    let seen = proxy.seen();
+    assert_eq!(seen.upgrades, 2, "asked once, never more");
+    assert_eq!(seen.closes, [4003, 4002]);
+    drop(client);
+    // The device is kept: the next login reopens it.
+    assert!(laptop.resume().await.unwrap().is_none());
+    let (_again, new_device) = login(&laptop, &handle).await;
+    assert!(!new_device);
 }
 
 #[tokio::test(flavor = "multi_thread")]

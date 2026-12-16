@@ -20,6 +20,7 @@ const PROBE: InstanceProbe = {
   knownHandles: ["ann"],
   account: null,
   storeReset: false,
+  deviceRevoked: false,
 };
 
 const ANN = {
@@ -69,6 +70,16 @@ describe("connecting to an instance", () => {
     });
     expect(session.account).toEqual(ANN);
     expect(session.showStoreResetNotice).toBe(true);
+  });
+
+  it("says that a device revoked while it was away was erased", async () => {
+    onCommand("probe_instance", () => ({ ...PROBE, deviceRevoked: true }));
+    await connect();
+
+    await vi.waitFor(() => {
+      expect(session.screen).toBe("auth");
+    });
+    expect(session.endedMessage).toEqual({ key: "error.device_revoked" });
   });
 
   it("shows why the local store cannot be opened", async () => {

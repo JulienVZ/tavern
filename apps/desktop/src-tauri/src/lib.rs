@@ -120,6 +120,10 @@ struct InstanceProbe {
     account: Option<AccountView>,
     /// With `account`: its local store could not be opened and starts empty.
     store_reset: bool,
+    /// The saved session's device was revoked while this computer was
+    /// away: its keys and local store are deleted, the next sign-in enrols
+    /// a new device.
+    device_revoked: bool,
 }
 
 /// A new account. `recovery_key` is displayed once and never stored.
@@ -332,6 +336,22 @@ async fn attach(app: &AppHandle, session: &mut Session, client: Client) -> Resul
                         event,
                         GatewayEvent::SessionEnded(_) | GatewayEvent::InstanceWentBack { .. }
                     );
+                    // This device was revoked (not signed out: signing out
+                    // stops the engine first): its keys and local store are
+                    // deleted before the webview is told, engine stopped.
+                    if event == GatewayEvent::SessionEnded(SessionEnd::Revoked) {
+                        let shell = app.state::<Shell>();
+                        let mut session = shell.session.lock().await;
+                        if session.syncs_started == started {
+                            session.stop_sync().await;
+                            // A store left behind can never be opened again
+                            // (its part of the key is erased on the
+                            // instance), and the next sign-in replaces it.
+                            if let Some(client) = session.client.take() {
+                                let _ = client.forget_revoked_device().await;
+                            }
+                        }
+                    }
                     if let Some(view) = GatewayView::of(event) {
                         let _ = app.emit(GATEWAY_EVENT, view);
                     }
@@ -435,15 +455,18 @@ async fn probe_instance(
         ..Session::default()
     };
     let remembered_handle = instance.remembered_handle()?;
-    let known_handles = known_handles(&instance)?;
-    let (account, store_reset) = match instance.resume().await? {
-        Some(resumed) => {
+    let (account, store_reset, device_revoked) = match instance.resume().await {
+        Ok(Some(resumed)) => {
             let view = account_view(&resumed.client).await?;
             attach(&app, &mut session, resumed.client).await?;
-            (Some(view), resumed.store_reset)
+            (Some(view), resumed.store_reset, false)
         }
-        None => (None, false),
+        Ok(None) => (None, false, false),
+        Err(ClientError::DeviceRevoked) => (None, false, true),
+        Err(error) => return Err(error.into()),
     };
+    // Read after the resume: a revoked device is no longer known.
+    let known_handles = known_handles(&instance)?;
     let url = instance.instance().as_str().to_owned();
     session.instance = Some(instance);
     Ok(InstanceProbe {
@@ -455,6 +478,7 @@ async fn probe_instance(
         known_handles,
         account,
         store_reset,
+        device_revoked,
     })
 }
 
