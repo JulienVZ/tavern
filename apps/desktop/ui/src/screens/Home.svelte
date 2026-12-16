@@ -1,9 +1,11 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
 <script lang="ts">
   import { api, type CommandError, type SecurityNotice } from "../lib/api";
+  import { forgetFriends, friends, refreshFriends } from "../lib/friends.svelte";
   import { errorMessage, formatDate, t } from "../lib/i18n";
   import { nav, show, type View } from "../lib/nav.svelte";
   import { guarded, session } from "../lib/session.svelte";
+  import Friends from "./Friends.svelte";
   import Settings from "./Settings.svelte";
 
   /** An acknowledgement that the instance did not receive. */
@@ -52,6 +54,16 @@
   function go(view: View): void {
     show(view);
   }
+
+  // The friend list, read on arrival and again on each connection and
+  // `reload`; forgotten when the window signs out.
+  $effect(() => {
+    void session.reloads;
+    void refreshFriends();
+  });
+  $effect(() => forgetFriends);
+
+  const received = $derived(friends.lists.received.length);
 </script>
 
 {#if session.account !== null}
@@ -168,6 +180,10 @@
               <path d="M4 20c1-4 4.5-6 8-6s7 2 8 6" />
             </svg>
             {t("nav.friends")}
+            {#if received > 0}
+              <span class="badge count" aria-hidden="true">{received}</span>
+              <span class="visually-hidden">{t("nav.received", { count: received })}</span>
+            {/if}
           </button>
         </nav>
         <div class="list"></div>
@@ -199,6 +215,8 @@
       <main class="view">
         {#if nav.view === "settings"}
           <Settings />
+        {:else if nav.view === "friends"}
+          <Friends />
         {:else}
           <p class="muted empty">{t("home.empty")}</p>
         {/if}
@@ -313,6 +331,10 @@
   .entry.active {
     color: var(--accent-text);
     background: var(--accent-tint);
+  }
+
+  .entry .count {
+    margin-left: auto;
   }
 
   .list {

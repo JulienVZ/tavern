@@ -740,7 +740,18 @@ fn sync(session: &Session) -> Result<&SyncEngine> {
     session
         .sync
         .as_ref()
-        .ok_or(CommandError::code("not_signed_in"))
+        .ok_or_else(|| missing_sync(session.client.is_some()))
+}
+
+/// Why there is no engine. Signed in, it stopped for good (the instance
+/// went back): `sync_stopped`, never `not_signed_in`, which would sign the
+/// window out and hide what happened.
+fn missing_sync(signed_in: bool) -> CommandError {
+    CommandError::code(if signed_in {
+        "sync_stopped"
+    } else {
+        "not_signed_in"
+    })
 }
 
 /// A conversation changed, as sent to the webview.
@@ -2041,6 +2052,9 @@ mod tests {
         assert!(engine(&shell).await.err().unwrap().is("not_signed_in"));
         assert!(chosen(&shell).await.unwrap_err().is("no_instance"));
         assert!(shell.session.try_lock().is_ok());
+        // Signed in, an engine stopped for good is no end of the session.
+        assert!(missing_sync(true).is("sync_stopped"));
+        assert!(missing_sync(false).is("not_signed_in"));
     }
 
     /// Task 12: the QR code of trust is computed from the pinned keys only:

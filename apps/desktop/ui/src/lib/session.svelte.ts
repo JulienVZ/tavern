@@ -68,6 +68,11 @@ export const session = $state({
    * (`own_key_pin_wrong`): the one way out is to erase this device.
    */
   ownKeyPinWrong: null as string | null,
+  /**
+   * Counts the times what is shown must be read again: each connection
+   * (the instance may have changed anything meanwhile) and each `reload`.
+   */
+  reloads: 0,
 });
 
 /** Applies the result of `login` or `submit_totp`. */
@@ -137,6 +142,7 @@ export function handleGatewayEvent(event: GatewayEvent): void {
   switch (event.type) {
     case "connected":
       session.offline = false;
+      session.reloads += 1;
       addNewDevices(event.newDevices);
       // The instance lists everything this device has not acknowledged.
       session.securityNotices = event.securityNotices;
@@ -166,6 +172,7 @@ export function handleGatewayEvent(event: GatewayEvent): void {
       signedOut(`ended.${event.reason}`);
       break;
     case "reload":
+      session.reloads += 1;
       // Events were dropped: the account is read again now (a dropped
       // notice may have changed it); the devices and notices come again
       // with the next `connected`, which the instance replays.

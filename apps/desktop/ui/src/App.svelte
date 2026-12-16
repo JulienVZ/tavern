@@ -2,7 +2,8 @@
 <script lang="ts">
   import { onMount } from "svelte";
 
-  import { onGatewayEvent } from "./lib/api";
+  import { onFriendsChanged, onGatewayEvent } from "./lib/api";
+  import { refreshFriends } from "./lib/friends.svelte";
   import { errorMessage } from "./lib/i18n";
   import { handleGatewayEvent, session, startUp } from "./lib/session.svelte";
   import { loadAppearance } from "./lib/theme.svelte";
@@ -17,8 +18,15 @@
     void loadAppearance();
     void startUp();
     const subscription = onGatewayEvent(handleGatewayEvent);
+    // The instance says the friend list changed: read it again, signed in.
+    const friendships = onFriendsChanged(() => {
+      if (session.account !== null) {
+        void refreshFriends();
+      }
+    });
     return () => {
       void subscription.then((unlisten) => unlisten());
+      void friendships.then((unlisten) => unlisten());
     };
   });
 </script>

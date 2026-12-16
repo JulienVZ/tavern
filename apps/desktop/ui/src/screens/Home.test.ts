@@ -38,6 +38,39 @@ beforeEach(() => {
   session.endedMessage = null;
   onCommand("devices", () => []);
   onCommand("session_ended", () => undefined);
+  onCommand("friends", () => ({ friends: [], received: [], sent: [], blocked: [] }));
+});
+
+describe("the friend list", () => {
+  it("counts the requests received on the Friends entry", async () => {
+    onCommand("friends", () => ({
+      friends: [],
+      received: [
+        { userId: "00000000-0000-7000-8000-000000000003", handle: "ines", displayName: "Inès", sinceMs: 0 },
+      ],
+      sent: [],
+      blocked: [],
+    }));
+    render(Home);
+
+    expect(await screen.findByRole("button", { name: /^Friends\s*, requests received: 1$/ })).toBeTruthy();
+  });
+
+  it("is read again on each connection and reload", async () => {
+    render(Home);
+    await vi.waitFor(() => {
+      expect(callsTo("friends")).toHaveLength(1);
+    });
+    handleGatewayEvent({ type: "connected", newDevices: [], securityNotices: [] });
+    await vi.waitFor(() => {
+      expect(callsTo("friends")).toHaveLength(2);
+    });
+    onCommand("account", () => session.account);
+    handleGatewayEvent({ type: "reload" });
+    await vi.waitFor(() => {
+      expect(callsTo("friends")).toHaveLength(3);
+    });
+  });
 });
 
 describe("a reload", () => {
