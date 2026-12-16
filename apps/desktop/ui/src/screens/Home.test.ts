@@ -5,6 +5,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { SecurityNotice } from "../lib/api";
 import { setLocale } from "../lib/i18n";
+import { nav } from "../lib/nav.svelte";
 import { handleGatewayEvent, session } from "../lib/session.svelte";
 import { callsTo, onCommand, resetCommands } from "../test/tauri";
 import Home from "./Home.svelte";
@@ -39,6 +40,41 @@ beforeEach(() => {
   onCommand("devices", () => []);
   onCommand("session_ended", () => undefined);
   onCommand("friends", () => ({ friends: [], received: [], sent: [], blocked: [] }));
+});
+
+describe("the top of the window", () => {
+  it("has no band when there is no banner", () => {
+    const { container } = render(Home);
+    expect(container.querySelector(".banners")).toBeNull();
+    expect(container.querySelector(".window")?.firstElementChild?.className).toContain("columns");
+  });
+
+  it("shows the banners above the columns", () => {
+    session.offline = true;
+    const { container } = render(Home);
+    expect(container.querySelector(".window")?.firstElementChild?.className).toContain("banners");
+  });
+});
+
+describe("the new devices", () => {
+  it("open the devices tab of the settings", async () => {
+    nav.view = "conversations";
+    nav.settingsTab = "appearance";
+    session.newDevices = ["00000000-0000-7000-8000-0000000000d2"];
+    // jsdom has no scrolling; the three webviews have `scrollIntoView`.
+    const scrolled: string[] = [];
+    Element.prototype.scrollIntoView = function (this: Element) {
+      scrolled.push(this.id);
+    };
+    render(Home);
+    await fireEvent.click(screen.getByRole("button", { name: "Review my devices" }));
+
+    expect(nav.view).toBe("settings");
+    expect(screen.getByRole("tab", { name: "Devices" }).getAttribute("aria-selected")).toBe("true");
+    await vi.waitFor(() => {
+      expect(scrolled).toEqual(["devices-title"]);
+    });
+  });
 });
 
 describe("the friend list", () => {

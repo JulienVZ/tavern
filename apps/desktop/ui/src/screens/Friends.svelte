@@ -5,6 +5,7 @@
   import { friends, refreshFriends } from "../lib/friends.svelte";
   import { errorMessage, formatDate, isMessageKey, t, type MessageKey } from "../lib/i18n";
   import { guarded, session } from "../lib/session.svelte";
+  import Tabs from "../lib/Tabs.svelte";
 
   type Tab = keyof FriendLists;
   type Action = "accept" | "decline" | "cancel" | "block" | "unblock" | "remove";
@@ -23,8 +24,6 @@
   let actionError = $state<CommandError | null>(null);
   /** An action that asks first: removing a friend, blocking. */
   let asking = $state<{ action: "block" | "remove"; user: Friend } | null>(null);
-
-  const tabButtons: Record<string, HTMLButtonElement> = {};
 
   /** The first letter of a name, for an avatar. */
   function initial(name: string): string {
@@ -93,26 +92,6 @@
     // Read again either way: a refusal often means the list moved on.
     await refreshFriends();
     working = false;
-  }
-
-  /** Arrow keys move between the tabs (the tab list's own keyboard pattern). */
-  function onTabKey(event: KeyboardEvent): void {
-    const at = TABS.indexOf(tab);
-    let next: number;
-    if (event.key === "ArrowRight") {
-      next = (at + 1) % TABS.length;
-    } else if (event.key === "ArrowLeft") {
-      next = (at + TABS.length - 1) % TABS.length;
-    } else if (event.key === "Home") {
-      next = 0;
-    } else if (event.key === "End") {
-      next = TABS.length - 1;
-    } else {
-      return;
-    }
-    event.preventDefault();
-    tab = TABS[next] ?? "friends";
-    tabButtons[tab]?.focus();
   }
 
   function actionsOf(current: Tab): { action: Action; style: string }[] {
@@ -189,45 +168,30 @@
     </form>
   </section>
 
-  <div class="tabs" role="tablist" aria-label={t("friends.tabs")}>
-    {#each TABS as each (each)}
-      <button
-        bind:this={tabButtons[each]}
-        id="tab-{each}"
-        class="tab"
-        type="button"
-        role="tab"
-        aria-selected={tab === each}
-        aria-controls="panel-{each}"
-        tabindex={tab === each ? 0 : -1}
-        onclick={() => (tab = each)}
-        onkeydown={onTabKey}
-      >
-        {t(`friends.tab.${each}`)}
-        <span
-          class="count"
-          class:accent={each === "received" && friends.lists.received.length > 0}
-        >
-          {friends.lists[each].length}
-        </span>
-      </button>
-    {/each}
-  </div>
+  <Tabs
+    label={t("friends.tabs")}
+    prefix="friends"
+    tabs={TABS.map((id) => ({
+      id,
+      label: t(`friends.tab.${id}`),
+      count: friends.lists[id].length,
+      accent: id === "received" && friends.lists.received.length > 0,
+    }))}
+    bind:selected={tab}
+  >
+    <div role="status">
+      {#if done !== null}
+        <p class="alert">{done}</p>
+      {/if}
+    </div>
+    <div role="alert">
+      {#if actionError !== null}
+        <p class="alert error">{errorMessage(actionError)}</p>
+      {:else if friends.error !== null}
+        <p class="alert error">{errorMessage(friends.error)}</p>
+      {/if}
+    </div>
 
-  <div role="status">
-    {#if done !== null}
-      <p class="alert">{done}</p>
-    {/if}
-  </div>
-  <div role="alert">
-    {#if actionError !== null}
-      <p class="alert error">{errorMessage(actionError)}</p>
-    {:else if friends.error !== null}
-      <p class="alert error">{errorMessage(friends.error)}</p>
-    {/if}
-  </div>
-
-  <div id="panel-{tab}" role="tabpanel" aria-labelledby="tab-{tab}">
     {#if friends.loading}
       <p class="muted" role="status">{t("common.loading")}</p>
     {:else if friends.lists[tab].length === 0}
@@ -263,7 +227,7 @@
         {/each}
       </ul>
     {/if}
-  </div>
+  </Tabs>
 </div>
 
 {#if asking !== null}
@@ -303,47 +267,6 @@
 
   .add input {
     flex: 1;
-  }
-
-  .tabs {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 0.5rem;
-    border-bottom: 1px solid var(--border);
-  }
-
-  .tab {
-    display: flex;
-    align-items: center;
-    gap: 0.5rem;
-    padding: 0.625rem 1rem;
-    font-weight: 500;
-    color: var(--text-2);
-    background: none;
-    border: none;
-    border-bottom: 2px solid transparent;
-    border-radius: 0;
-  }
-
-  .tab[aria-selected="true"] {
-    font-weight: 600;
-    color: var(--text);
-    border-bottom-color: var(--accent);
-  }
-
-  .count {
-    min-width: 1.5rem;
-    padding: 0 0.375rem;
-    font-size: 0.875rem;
-    color: var(--text);
-    text-align: center;
-    background: var(--chip);
-    border-radius: 999px;
-  }
-
-  .count.accent {
-    color: var(--on-accent);
-    background: var(--accent);
   }
 
   .rows {

@@ -4,19 +4,33 @@
 
 export type View = "conversations" | "friends" | "settings";
 
+/** The tabs of the settings. */
+export type SettingsTab = "account" | "devices" | "appearance" | "admin";
+
 export const nav = $state({
   view: "conversations" as View,
+  settingsTab: "account" as SettingsTab,
 });
 
-/** Shows `view`, then brings the element `id` into sight once drawn. */
-export function show(view: View, id?: string): void {
-  nav.view = view;
-  if (id !== undefined) {
-    // After the view is drawn.
-    queueMicrotask(() => {
-      requestAnimationFrame(() => {
-        document.getElementById(id)?.scrollIntoView({ block: "start" });
-      });
+/** Brings the element `id` into sight once drawn. */
+function reveal(id: string): void {
+  queueMicrotask(() => {
+    requestAnimationFrame(() => {
+      document.getElementById(id)?.scrollIntoView({ block: "start" });
     });
+  });
+}
+
+/** Shows `view`. */
+export function show(view: View): void {
+  nav.view = view;
+}
+
+/** Shows the settings at `tab`, then the element `id` in it, if given. */
+export function openSettings(tab: SettingsTab, id?: string): void {
+  nav.view = "settings";
+  nav.settingsTab = tab;
+  if (id !== undefined) {
+    reveal(id);
   }
 }

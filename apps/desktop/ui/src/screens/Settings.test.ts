@@ -5,6 +5,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Device } from "../lib/api";
 import { setLocale } from "../lib/i18n";
+import { nav } from "../lib/nav.svelte";
 import { handleGatewayEvent, session } from "../lib/session.svelte";
 import { appearance, resetThemeForTests } from "../lib/theme.svelte";
 import { callsTo, onCommand, resetCommands } from "../test/tauri";
@@ -44,7 +45,59 @@ beforeEach(() => {
   onCommand("devices", () => [here, other]);
 });
 
+describe("the tabs", () => {
+  it("are account, devices and appearance, administration for an administrator only", async () => {
+    nav.settingsTab = "account";
+    const { unmount } = render(Settings);
+    expect(screen.getAllByRole("tab").map((tab) => tab.textContent?.trim())).toEqual([
+      "Account",
+      "Devices",
+      "Appearance",
+    ]);
+    unmount();
+    session.account = { ...session.account!, isAdmin: true };
+    onCommand("admin_invites", () => []);
+    onCommand("admin_users", () => []);
+    render(Settings);
+    expect(screen.getAllByRole("tab").map((tab) => tab.textContent?.trim())).toEqual([
+      "Account",
+      "Devices",
+      "Appearance",
+      "Administration",
+    ]);
+  });
+
+  it("move with the arrow keys, each showing its sections", async () => {
+    nav.settingsTab = "account";
+    render(Settings);
+    expect(screen.getByRole("tabpanel").textContent).toContain("Two-factor authentication");
+    const account = screen.getByRole("tab", { name: "Account" });
+    account.focus();
+    await fireEvent.keyDown(account, { key: "ArrowRight" });
+
+    const devices = screen.getByRole("tab", { name: "Devices" });
+    expect(devices.getAttribute("aria-selected")).toBe("true");
+    expect(document.activeElement).toBe(devices);
+    expect(screen.getByRole("button", { name: "Sign out and erase this device" })).toBeTruthy();
+    await fireEvent.keyDown(devices, { key: "End" });
+    expect(screen.getByRole("radio", { name: "Dark" })).toBeTruthy();
+    await fireEvent.keyDown(screen.getByRole("tab", { name: "Appearance" }), { key: "Home" });
+    expect(nav.settingsTab).toBe("account");
+  });
+
+  it("fall back to the account when the tab is another account's administration", () => {
+    nav.settingsTab = "admin";
+    render(Settings);
+    expect(nav.settingsTab).toBe("account");
+    expect(screen.getByRole("tab", { name: "Account" }).getAttribute("aria-selected")).toBe("true");
+  });
+});
+
 describe("the theme", () => {
+  beforeEach(() => {
+    nav.settingsTab = "appearance";
+  });
+
   it("is kept by the profile, then shown", async () => {
     onCommand("set_appearance", () => undefined);
     render(Settings);
@@ -72,6 +125,10 @@ describe("the theme", () => {
 });
 
 describe("the account", () => {
+  beforeEach(() => {
+    nav.settingsTab = "account";
+  });
+
   it("shows the handle, the instance and the second factor", () => {
     render(Settings);
     expect(screen.getByText("@ann")).toBeTruthy();
@@ -81,6 +138,10 @@ describe("the account", () => {
 });
 
 describe("signing out", () => {
+  beforeEach(() => {
+    nav.settingsTab = "devices";
+  });
+
   it("says so when the instance could not be told", async () => {
     onCommand("logout", () => {
       throw { code: "unreachable" };
@@ -96,6 +157,10 @@ describe("signing out", () => {
 });
 
 describe("erasing this device", () => {
+  beforeEach(() => {
+    nav.settingsTab = "devices";
+  });
+
   async function askToErase(): Promise<HTMLElement> {
     render(Settings);
     await fireEvent.click(

@@ -3,8 +3,9 @@
   import { api, toCommandError, type CommandError, type Theme } from "../lib/api";
   import ConfirmDialog from "../lib/ConfirmDialog.svelte";
   import { errorMessage, t } from "../lib/i18n";
-  import { show } from "../lib/nav.svelte";
+  import { nav, openSettings, type SettingsTab } from "../lib/nav.svelte";
   import { erased, guarded, session, signedOut } from "../lib/session.svelte";
+  import Tabs from "../lib/Tabs.svelte";
   import { appearance, chooseTheme } from "../lib/theme.svelte";
   import Admin from "./Admin.svelte";
   import Credentials from "./Credentials.svelte";
@@ -12,6 +13,20 @@
   import Security from "./Security.svelte";
 
   const THEMES: Theme[] = ["light", "dark", "system"];
+
+  /** The tabs: administration for an administrator only. */
+  const tabs = $derived(
+    (["account", "devices", "appearance", "admin"] as SettingsTab[])
+      .filter((id) => id !== "admin" || session.account?.isAdmin === true)
+      .map((id) => ({ id, label: t(`settings.tab.${id}`) })),
+  );
+
+  // A tab this account does not have (another account's administration).
+  $effect(() => {
+    if (!tabs.some((tab) => tab.id === nav.settingsTab)) {
+      nav.settingsTab = "account";
+    }
+  });
 
   let themeError = $state<CommandError | null>(null);
   let deviceError = $state<CommandError | null>(null);
@@ -65,97 +80,101 @@
   <div class="settings stack">
     <h1>{t("settings.title")}</h1>
 
-    <section class="card-block stack" aria-labelledby="appearance-title">
-      <h2 id="appearance-title">{t("settings.appearance")}</h2>
-      <fieldset>
-        <legend class="muted">{t("settings.theme")}</legend>
-        <div class="themes">
-          {#each THEMES as theme (theme)}
-            <label class="theme" class:chosen={appearance.theme === theme}>
-              <span class="preview {theme}" aria-hidden="true">
-                <span class="side"></span>
-                <span class="pane">
-                  <span class="bubble"></span>
-                  <span class="sent"></span>
-                </span>
-              </span>
-              <span class="choice">
-                <input
-                  type="radio"
-                  name="theme"
-                  value={theme}
-                  checked={appearance.theme === theme}
-                  onchange={() => pick(theme)}
-                />
-                {t(`settings.theme.${theme}`)}
-              </span>
-            </label>
-          {/each}
-        </div>
-      </fieldset>
-      <p class="muted small">{t("settings.theme.hint")}</p>
-      <div role="alert">
-        {#if themeError !== null}
-          <p class="alert error">{errorMessage(themeError)}</p>
+    <Tabs label={t("settings.tabs")} prefix="settings" {tabs} bind:selected={nav.settingsTab}>
+      <div class="stack">
+        {#if nav.settingsTab === "account"}
+          <section class="card-block" aria-labelledby="account-title">
+            <h2 id="account-title">{t("settings.account")}</h2>
+            <dl class="rows">
+              <div class="line">
+                <dt>{t("settings.handle")}</dt>
+                <dd><bdi>@{session.account.handle}</bdi></dd>
+              </div>
+              <div class="line">
+                <dt>{t("settings.instance")}</dt>
+                <dd><bdi>{host}</bdi></dd>
+              </div>
+              <div class="line">
+                <dt>{t("settings.password")}</dt>
+                <dd>
+                  <button type="button" onclick={() => openSettings("account", "credentials-title")}>
+                    {t("settings.password.change")}
+                  </button>
+                </dd>
+              </div>
+              <div class="line">
+                <dt>{t("settings.totp")}</dt>
+                <dd>
+                  <button
+                    class="link strong"
+                    type="button"
+                    onclick={() => openSettings("account", "security-title")}
+                  >
+                    {session.account.totpEnabled ? t("settings.totp.on") : t("settings.totp.off")}
+                  </button>
+                </dd>
+              </div>
+            </dl>
+          </section>
+          <div class="card-block"><Security /></div>
+          <div class="card-block"><Credentials /></div>
+        {:else if nav.settingsTab === "devices"}
+          <section class="card-block stack" aria-labelledby="device-title">
+            <h2 id="device-title">{t("settings.device")}</h2>
+            <div class="row">
+              <button type="button" disabled={working} onclick={logout}>{t("home.logout")}</button>
+              <button class="danger" type="button" disabled={working} onclick={() => (erasing = true)}>
+                {t("devices.erase")}
+              </button>
+            </div>
+            <div role="alert">
+              {#if deviceError !== null}
+                <p class="alert error">{errorMessage(deviceError)}</p>
+              {/if}
+            </div>
+          </section>
+          <div class="card-block"><Devices /></div>
+        {:else if nav.settingsTab === "appearance"}
+          <section class="card-block stack" aria-labelledby="appearance-title">
+            <h2 id="appearance-title">{t("settings.appearance")}</h2>
+            <fieldset>
+              <legend class="muted">{t("settings.theme")}</legend>
+              <div class="themes">
+                {#each THEMES as theme (theme)}
+                  <label class="theme" class:chosen={appearance.theme === theme}>
+                    <span class="preview {theme}" aria-hidden="true">
+                      <span class="side"></span>
+                      <span class="pane">
+                        <span class="bubble"></span>
+                        <span class="sent"></span>
+                      </span>
+                    </span>
+                    <span class="choice">
+                      <input
+                        type="radio"
+                        name="theme"
+                        value={theme}
+                        checked={appearance.theme === theme}
+                        onchange={() => pick(theme)}
+                      />
+                      {t(`settings.theme.${theme}`)}
+                    </span>
+                  </label>
+                {/each}
+              </div>
+            </fieldset>
+            <p class="muted small">{t("settings.theme.hint")}</p>
+            <div role="alert">
+              {#if themeError !== null}
+                <p class="alert error">{errorMessage(themeError)}</p>
+              {/if}
+            </div>
+          </section>
+        {:else if session.account.isAdmin}
+          <div class="card-block"><Admin /></div>
         {/if}
       </div>
-    </section>
-
-    <section class="card-block" aria-labelledby="account-title">
-      <h2 id="account-title">{t("settings.account")}</h2>
-      <dl class="rows">
-        <div class="line">
-          <dt>{t("settings.handle")}</dt>
-          <dd><bdi>@{session.account.handle}</bdi></dd>
-        </div>
-        <div class="line">
-          <dt>{t("settings.instance")}</dt>
-          <dd><bdi>{host}</bdi></dd>
-        </div>
-        <div class="line">
-          <dt>{t("settings.password")}</dt>
-          <dd>
-            <button type="button" onclick={() => show("settings", "credentials-title")}>
-              {t("settings.password.change")}
-            </button>
-          </dd>
-        </div>
-        <div class="line">
-          <dt>{t("settings.totp")}</dt>
-          <dd>
-            <button
-              class="link strong"
-              type="button"
-              onclick={() => show("settings", "security-title")}
-            >
-              {session.account.totpEnabled ? t("settings.totp.on") : t("settings.totp.off")}
-            </button>
-          </dd>
-        </div>
-      </dl>
-    </section>
-
-    <section class="card-block stack" aria-labelledby="device-title">
-      <h2 id="device-title">{t("settings.device")}</h2>
-      <div class="row">
-        <button type="button" disabled={working} onclick={logout}>{t("home.logout")}</button>
-        <button class="danger" type="button" disabled={working} onclick={() => (erasing = true)}>
-          {t("devices.erase")}
-        </button>
-      </div>
-      <div role="alert">
-        {#if deviceError !== null}
-          <p class="alert error">{errorMessage(deviceError)}</p>
-        {/if}
-      </div>
-    </section>
-
-    <div class="card-block"><Devices /></div>
-    <div class="card-block"><Security /></div>
-    <div class="card-block"><Credentials /></div>
-    {#if session.account.isAdmin}
-      <div class="card-block"><Admin /></div>
-    {/if}
+    </Tabs>
   </div>
 {/if}
 

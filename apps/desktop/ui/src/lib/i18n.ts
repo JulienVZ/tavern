@@ -68,6 +68,11 @@ const en = {
   "friends.done.unblock": "You no longer block {name}.",
 
   "settings.title": "Settings",
+  "settings.tabs": "Settings sections",
+  "settings.tab.account": "Account",
+  "settings.tab.devices": "Devices",
+  "settings.tab.appearance": "Appearance",
+  "settings.tab.admin": "Administration",
   "settings.appearance": "Appearance",
   "settings.theme": "Theme",
   "settings.theme.light": "Light",
@@ -434,6 +439,11 @@ const fr: Catalogue = {
   "friends.done.unblock": "Vous ne bloquez plus {name}.",
 
   "settings.title": "Paramètres",
+  "settings.tabs": "Sections des paramètres",
+  "settings.tab.account": "Compte",
+  "settings.tab.devices": "Appareils",
+  "settings.tab.appearance": "Apparence",
+  "settings.tab.admin": "Administration",
   "settings.appearance": "Apparence",
   "settings.theme": "Thème",
   "settings.theme.light": "Clair",

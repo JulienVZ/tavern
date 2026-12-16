@@ -3,7 +3,7 @@
   import { api, type CommandError, type SecurityNotice } from "../lib/api";
   import { forgetFriends, friends, refreshFriends } from "../lib/friends.svelte";
   import { errorMessage, formatDate, t } from "../lib/i18n";
-  import { nav, show, type View } from "../lib/nav.svelte";
+  import { nav, openSettings, show, type View } from "../lib/nav.svelte";
   import { guarded, session } from "../lib/session.svelte";
   import Friends from "./Friends.svelte";
   import Settings from "./Settings.svelte";
@@ -64,76 +64,93 @@
   $effect(() => forgetFriends);
 
   const received = $derived(friends.lists.received.length);
+
+  /**
+   * Whether a banner is shown: their container is drawn only then, never
+   * an empty band at the top of the window.
+   */
+  const banners = $derived(
+    session.serverOutdated ||
+      session.instanceWentBack ||
+      session.offline ||
+      session.newDevices.length > 0 ||
+      session.securityNotices.length > 0 ||
+      error !== null ||
+      session.showStoreResetNotice ||
+      session.showHistoryNotice,
+  );
 </script>
 
 {#if session.account !== null}
   <div class="window">
-    <div class="banners stack" aria-live="polite">
-      {#if session.serverOutdated}
-        <p class="alert warn" role="status">{t("instance.outdated")}</p>
-      {/if}
-      {#if session.instanceWentBack}
-        <p class="alert error" role="alert">{t("home.instance_went_back")}</p>
-      {:else if session.offline}
-        <p class="alert warn" role="status">{t("home.connection.offline")}</p>
-      {/if}
+    {#if banners}
+      <div class="banners stack">
+        {#if session.serverOutdated}
+          <p class="alert warn" role="status">{t("instance.outdated")}</p>
+        {/if}
+        {#if session.instanceWentBack}
+          <p class="alert error" role="alert">{t("home.instance_went_back")}</p>
+        {:else if session.offline}
+          <p class="alert warn" role="status">{t("home.connection.offline")}</p>
+        {/if}
 
-      {#if session.newDevices.length > 0}
-        <section class="alert warn stack" role="alert" aria-labelledby="newdevice-title">
-          <h2 id="newdevice-title">{t("newdevice.title")}</h2>
-          <p>
-            {session.newDevices.length === 1
-              ? t("newdevice.body.one")
-              : t("newdevice.body.many", { count: session.newDevices.length })}
-          </p>
-          <div class="row">
-            <button class="primary" type="button" onclick={() => show("settings", "devices-title")}>
-              {t("newdevice.review")}
-            </button>
-            <button type="button" onclick={acknowledgeDevices}>{t("newdevice.ack")}</button>
-          </div>
-        </section>
-      {/if}
+        {#if session.newDevices.length > 0}
+          <section class="alert warn stack" role="alert" aria-labelledby="newdevice-title">
+            <h2 id="newdevice-title">{t("newdevice.title")}</h2>
+            <p>
+              {session.newDevices.length === 1
+                ? t("newdevice.body.one")
+                : t("newdevice.body.many", { count: session.newDevices.length })}
+            </p>
+            <div class="row">
+              <button class="primary" type="button" onclick={() => openSettings("devices", "devices-title")}>
+                {t("newdevice.review")}
+              </button>
+              <button type="button" onclick={acknowledgeDevices}>{t("newdevice.ack")}</button>
+            </div>
+          </section>
+        {/if}
 
-      {#each session.securityNotices as notice (notice.noticeId)}
-        <section class="alert warn stack" role="alert">
-          <p>{noticeText(notice)}</p>
-          <div>
-            <button type="button" onclick={() => acknowledgeNotice(notice)}>
-              {t("notice.ack")}
-            </button>
-          </div>
-        </section>
-      {/each}
+        {#each session.securityNotices as notice (notice.noticeId)}
+          <section class="alert warn stack" role="alert">
+            <p>{noticeText(notice)}</p>
+            <div>
+              <button type="button" onclick={() => acknowledgeNotice(notice)}>
+                {t("notice.ack")}
+              </button>
+            </div>
+          </section>
+        {/each}
 
-      {#if error !== null}
-        <p class="alert error" role="alert">{errorMessage(error)}</p>
-      {/if}
+        {#if error !== null}
+          <p class="alert error" role="alert">{errorMessage(error)}</p>
+        {/if}
 
-      {#if session.showStoreResetNotice}
-        <section class="alert warn stack" role="alert" aria-labelledby="storereset-title">
-          <h2 id="storereset-title">{t("storereset.title")}</h2>
-          <p>{t("storereset.body")}</p>
-          <div>
-            <button type="button" onclick={() => (session.showStoreResetNotice = false)}>
-              {t("history.dismiss")}
-            </button>
-          </div>
-        </section>
-      {/if}
+        {#if session.showStoreResetNotice}
+          <section class="alert warn stack" role="alert" aria-labelledby="storereset-title">
+            <h2 id="storereset-title">{t("storereset.title")}</h2>
+            <p>{t("storereset.body")}</p>
+            <div>
+              <button type="button" onclick={() => (session.showStoreResetNotice = false)}>
+                {t("history.dismiss")}
+              </button>
+            </div>
+          </section>
+        {/if}
 
-      {#if session.showHistoryNotice}
-        <section class="alert stack" aria-labelledby="history-title">
-          <h2 id="history-title">{t("history.title")}</h2>
-          <p>{t("history.body")}</p>
-          <div>
-            <button type="button" onclick={() => (session.showHistoryNotice = false)}>
-              {t("history.dismiss")}
-            </button>
-          </div>
-        </section>
-      {/if}
-    </div>
+        {#if session.showHistoryNotice}
+          <section class="alert stack" aria-labelledby="history-title">
+            <h2 id="history-title">{t("history.title")}</h2>
+            <p>{t("history.body")}</p>
+            <div>
+              <button type="button" onclick={() => (session.showHistoryNotice = false)}>
+                {t("history.dismiss")}
+              </button>
+            </div>
+          </section>
+        {/if}
+      </div>
+    {/if}
 
     <div class="columns">
       <nav class="servers" aria-label={t("nav.servers")}>
@@ -230,10 +247,6 @@
     display: flex;
     flex-direction: column;
     height: 100%;
-  }
-
-  .banners:empty {
-    display: none;
   }
 
   .banners {
