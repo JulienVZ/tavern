@@ -2,7 +2,8 @@
 <script lang="ts">
   import { onMount } from "svelte";
 
-  import { onFriendsChanged, onGatewayEvent } from "./lib/api";
+  import { onConversationChanged, onFriendsChanged, onGatewayEvent } from "./lib/api";
+  import { conversationChanged } from "./lib/conversations.svelte";
   import { refreshFriends } from "./lib/friends.svelte";
   import { errorMessage } from "./lib/i18n";
   import { handleGatewayEvent, session, startUp } from "./lib/session.svelte";
@@ -24,9 +25,16 @@
         void refreshFriends();
       }
     });
+    // A conversation changed: its view and the list read it again.
+    const changes = onConversationChanged((id) => {
+      if (session.account !== null) {
+        conversationChanged(id);
+      }
+    });
     return () => {
       void subscription.then((unlisten) => unlisten());
       void friendships.then((unlisten) => unlisten());
+      void changes.then((unlisten) => unlisten());
     };
   });
 </script>

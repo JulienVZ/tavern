@@ -1,10 +1,17 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
 <script lang="ts">
   import { api, type CommandError, type SecurityNotice } from "../lib/api";
+  import {
+    forgetConversations,
+    refreshConversations,
+    totalUnread,
+  } from "../lib/conversations.svelte";
   import { forgetFriends, friends, refreshFriends } from "../lib/friends.svelte";
   import { errorMessage, formatDate, t } from "../lib/i18n";
   import { nav, openSettings, show, type View } from "../lib/nav.svelte";
   import { guarded, session } from "../lib/session.svelte";
+  import Conversation from "./Conversation.svelte";
+  import ConversationList from "./ConversationList.svelte";
   import Friends from "./Friends.svelte";
   import Settings from "./Settings.svelte";
 
@@ -60,8 +67,15 @@
   $effect(() => {
     void session.reloads;
     void refreshFriends();
+    void refreshConversations();
   });
-  $effect(() => forgetFriends);
+  $effect(() => () => {
+    forgetFriends();
+    forgetConversations();
+    nav.conversation = null;
+  });
+
+  const unread = $derived(totalUnread());
 
   const received = $derived(friends.lists.received.length);
 
@@ -184,6 +198,10 @@
           >
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5h14v10H9l-4 4z" /></svg>
             {t("nav.conversations")}
+            {#if unread > 0}
+              <span class="badge count" aria-hidden="true">{unread}</span>
+              <span class="visually-hidden">{t("nav.unread", { count: unread })}</span>
+            {/if}
           </button>
           <button
             class="entry"
@@ -203,7 +221,7 @@
             {/if}
           </button>
         </nav>
-        <div class="list"></div>
+        <div class="list"><ConversationList /></div>
         <footer class="me">
           <span class="avatar" aria-hidden="true">{initial(session.account.displayName)}</span>
           <span class="who">
@@ -234,8 +252,12 @@
           <Settings />
         {:else if nav.view === "friends"}
           <Friends />
+        {:else if nav.conversation !== null}
+          {#key nav.conversation}
+            <Conversation id={nav.conversation} />
+          {/key}
         {:else}
-          <p class="muted empty">{t("home.empty")}</p>
+          <p class="muted empty">{t("conversation.none")}</p>
         {/if}
       </main>
     </div>

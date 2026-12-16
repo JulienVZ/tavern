@@ -6,6 +6,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Friend, FriendLists } from "../lib/api";
 import { forgetFriends, refreshFriends } from "../lib/friends.svelte";
 import { setLocale } from "../lib/i18n";
+import { nav } from "../lib/nav.svelte";
 import { session } from "../lib/session.svelte";
 import { callsTo, onCommand, resetCommands } from "../test/tauri";
 import Friends from "./Friends.svelte";
@@ -234,6 +235,30 @@ describe("the actions", () => {
 
     expect(await screen.findByText("Not found.")).toBeTruthy();
     expect(callsTo("friends").length).toBe(before + 1);
+  });
+});
+
+describe("writing to a friend", () => {
+  it("opens the DM", async () => {
+    onCommand("conversations", () => []);
+    onCommand("create_dm", () => "00000000-0000-7000-8000-00000000c009");
+    await shown();
+    await fireEvent.click(screen.getByRole("button", { name: "Message: Bob" }));
+
+    await vi.waitFor(() => {
+      expect(nav.conversation).toBe("00000000-0000-7000-8000-00000000c009");
+    });
+    expect(nav.view).toBe("conversations");
+    expect(callsTo("create_dm")).toEqual([{ userId: bob.userId }]);
+  });
+
+  it("shows why it cannot", async () => {
+    onCommand("create_dm", () => {
+      throw { code: "unreachable" };
+    });
+    await shown();
+    await fireEvent.click(screen.getByRole("button", { name: "Message: Bob" }));
+    expect(await screen.findByText(/The instance cannot be reached/)).toBeTruthy();
   });
 });
 

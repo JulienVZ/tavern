@@ -24,6 +24,66 @@ const en = {
   "nav.unread": ", unread: {count}",
   "nav.received": ", requests received: {count}",
 
+  "time.today": "Today",
+  "time.yesterday": "Yesterday",
+
+  "list.title": "Conversations",
+  "list.empty": "No conversation yet. Open one from your friends.",
+  "list.you": "You: {text}",
+  "list.unreadable": "Unreadable message",
+  "list.gap": "Messages missed",
+  "list.generation": "Conversation recreated",
+  "list.unread": ", unread: {count}",
+
+  "conversation.none": "Choose a conversation, or open one from your friends.",
+  "conversation.unknown": "Conversation",
+  "conversation.devices.one": "1 device",
+  "conversation.devices.many": "{count} devices",
+  "conversation.continuation": "Continues the previous conversation.",
+  "conversation.continuation.open": "Open the previous conversation",
+  "conversation.messages": "Messages with {name}",
+  "conversation.older": "Earlier messages",
+  "conversation.newer": "Later messages",
+  "conversation.new_messages": "New messages",
+  "conversation.start": "The beginning of this conversation on this device.",
+  "conversation.sent": "{time} · sent",
+  "conversation.sending": "sending…",
+  "conversation.waiting": "waiting (conversation blocked)",
+  "conversation.not_sent": "Not sent",
+  "conversation.expired":
+    "Never sent: older than the time the instance keeps messages.",
+  "conversation.failure.refused_permanently": "The instance refused this message.",
+  "conversation.failure.failed_transient": "Three attempts to send it failed.",
+  "conversation.retry": "Retry",
+  "conversation.delete": "Delete",
+  "conversation.copy": "Copy the text",
+  "conversation.copied": "Text copied.",
+  "conversation.deleted": "Message deleted from this device.",
+  "conversation.delete.title": "Delete this message?",
+  "conversation.delete.confirm":
+    "It is deleted from this device. It may have been received all the same: an attempt can reach the instance without its answer coming back.",
+  "conversation.unreadable": "Unreadable message: this device could not decrypt it.",
+  "conversation.gap.title": "Messages missed.",
+  "conversation.gap.body": "This device could not read part of the conversation here.",
+  "conversation.generation.title": "Conversation recreated",
+  "conversation.generation.title_cause": "Conversation recreated · {cause}",
+  "conversation.generation.cause.restore": "instance restored",
+  "conversation.generation.cause.dead_group": "no member could move it forward",
+  "conversation.generation.cause.user_request": "at your request",
+  "conversation.generation.restore":
+    "Backup of {date}. Messages sent after that date may be missing.",
+  "conversation.generation.restore_undated":
+    "Undated backup. Recent messages may be missing.",
+  "conversation.generation.dead_group":
+    "No device could move the encrypted group forward any more: it was recreated. Messages sent just before may be missing.",
+  "conversation.generation.user_request":
+    "Recreated at your request after too many desynchronisations. Messages sent just before may be missing.",
+  "composer.label": "Message to {name}",
+  "composer.placeholder": "Write to {name}…",
+  "composer.send": "Send",
+  "composer.bytes": "{used} / {max} bytes",
+  "composer.blocked": "Nothing can be sent in this conversation.",
+
   "friends.title": "Friends",
   "friends.add.title": "Add a friend",
   "friends.add.placeholder": "handle",
@@ -53,6 +113,7 @@ const en = {
   "friends.block": "Block",
   "friends.unblock": "Unblock",
   "friends.remove": "Remove",
+  "friends.message": "Message",
   "friends.action_for": "{action}: {name}",
   "friends.block.title": "Block {name}?",
   "friends.block.confirm":
@@ -146,8 +207,6 @@ const en = {
 
   "home.signed_in_as": "Signed in as {name} (@{handle})",
   "home.admin_badge": "Administrator",
-  "home.empty":
-    "Your account is ready. Friends, messages and calls arrive with the next versions.",
   "home.logout": "Sign out",
   "home.connection.offline": "Connection lost. Reconnecting…",
   "home.instance_went_back":
@@ -395,6 +454,66 @@ const fr: Catalogue = {
   "nav.unread": ", non lus : {count}",
   "nav.received": ", demandes reçues : {count}",
 
+  "time.today": "Aujourd'hui",
+  "time.yesterday": "Hier",
+
+  "list.title": "Conversations",
+  "list.empty": "Aucune conversation pour l'instant. Ouvrez-en une depuis vos amis.",
+  "list.you": "Vous : {text}",
+  "list.unreadable": "Message illisible",
+  "list.gap": "Messages manqués",
+  "list.generation": "Conversation recréée",
+  "list.unread": ", non lus : {count}",
+
+  "conversation.none": "Choisissez une conversation, ou ouvrez-en une depuis vos amis.",
+  "conversation.unknown": "Conversation",
+  "conversation.devices.one": "1 appareil",
+  "conversation.devices.many": "{count} appareils",
+  "conversation.continuation": "Suite de la conversation précédente.",
+  "conversation.continuation.open": "Ouvrir la conversation précédente",
+  "conversation.messages": "Messages avec {name}",
+  "conversation.older": "Messages plus anciens",
+  "conversation.newer": "Messages plus récents",
+  "conversation.new_messages": "Nouveaux messages",
+  "conversation.start": "Début de cette conversation sur cet appareil.",
+  "conversation.sent": "{time} · envoyé",
+  "conversation.sending": "envoi…",
+  "conversation.waiting": "en attente (conversation bloquée)",
+  "conversation.not_sent": "Non envoyé",
+  "conversation.expired":
+    "Jamais envoyé : plus ancien que la durée de conservation de l'instance.",
+  "conversation.failure.refused_permanently": "L'instance a refusé ce message.",
+  "conversation.failure.failed_transient": "Trois tentatives d'envoi ont échoué.",
+  "conversation.retry": "Réessayer",
+  "conversation.delete": "Supprimer",
+  "conversation.copy": "Copier le texte",
+  "conversation.copied": "Texte copié.",
+  "conversation.deleted": "Message supprimé de cet appareil.",
+  "conversation.delete.title": "Supprimer ce message ?",
+  "conversation.delete.confirm":
+    "Il est supprimé de cet appareil. Il a peut-être été reçu quand même : un envoi peut atteindre l'instance sans que sa réponse revienne.",
+  "conversation.unreadable": "Message illisible : cet appareil n'a pas pu le déchiffrer.",
+  "conversation.gap.title": "Messages manqués.",
+  "conversation.gap.body": "Cet appareil n'a pas pu lire une partie de la conversation ici.",
+  "conversation.generation.title": "Conversation recréée",
+  "conversation.generation.title_cause": "Conversation recréée · {cause}",
+  "conversation.generation.cause.restore": "restauration de l'instance",
+  "conversation.generation.cause.dead_group": "plus aucun membre ne pouvait la faire avancer",
+  "conversation.generation.cause.user_request": "à votre demande",
+  "conversation.generation.restore":
+    "Sauvegarde du {date}. Des messages envoyés après cette date peuvent manquer.",
+  "conversation.generation.restore_undated":
+    "Sauvegarde non datée. Des messages récents peuvent manquer.",
+  "conversation.generation.dead_group":
+    "Plus aucun appareil ne pouvait faire avancer le groupe chiffré : il a été recréé. Des messages envoyés juste avant peuvent manquer.",
+  "conversation.generation.user_request":
+    "Recréée à votre demande après trop de désynchronisations. Des messages envoyés juste avant peuvent manquer.",
+  "composer.label": "Message à {name}",
+  "composer.placeholder": "Écrire à {name}…",
+  "composer.send": "Envoyer",
+  "composer.bytes": "{used} / {max} octets",
+  "composer.blocked": "Rien ne peut être envoyé dans cette conversation.",
+
   "friends.title": "Amis",
   "friends.add.title": "Ajouter un ami",
   "friends.add.placeholder": "identifiant",
@@ -424,6 +543,7 @@ const fr: Catalogue = {
   "friends.block": "Bloquer",
   "friends.unblock": "Débloquer",
   "friends.remove": "Retirer",
+  "friends.message": "Message",
   "friends.action_for": "{action} : {name}",
   "friends.block.title": "Bloquer {name} ?",
   "friends.block.confirm":
@@ -519,8 +639,6 @@ const fr: Catalogue = {
 
   "home.signed_in_as": "Connecté en tant que {name} (@{handle})",
   "home.admin_badge": "Administrateur",
-  "home.empty":
-    "Votre compte est prêt. Les amis, les messages et les appels arrivent avec les prochaines versions.",
   "home.logout": "Se déconnecter",
   "home.connection.offline": "Connexion perdue. Reconnexion…",
   "home.instance_went_back":

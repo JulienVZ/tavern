@@ -158,7 +158,8 @@ label {
 }
 
 input[type="text"],
-input[type="password"] {
+input[type="password"],
+textarea {
   width: 100%;
   padding: 0.625rem 0.75rem;
   font: inherit;
@@ -173,7 +174,8 @@ input[type="password"] {
   opacity: 1;
 }
 
-input[aria-invalid="true"] {
+input[aria-invalid="true"],
+textarea[aria-invalid="true"] {
   border-color: var(--alarm-button);
 }
 

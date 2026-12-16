@@ -1,0 +1,775 @@
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
+<!--
+  A DM (task 12): its header, a window of its rows read with its state in
+  one transaction, the messages of this device not yet numbered, and the
+  composer. Everything shown is text: no markup is ever parsed, no link
+  made, names isolated by <bdi>.
+-->
+<script lang="ts">
+  import { tick } from "svelte";
+
+  import {
+    api,
+    type CommandError,
+    type ConversationInfo,
+    type MessageRow,
+    type Outgoing,
+  } from "../lib/api";
+  import ConfirmDialog from "../lib/ConfirmDialog.svelte";
+  import {
+    MAX_TEXT_BYTES,
+    SHOW_BYTES_FROM,
+    canSend,
+    initial,
+    peerDevices,
+    peerName,
+    utf8Bytes,
+  } from "../lib/conversation";
+  import { conversations } from "../lib/conversations.svelte";
+  import { errorMessage, formatDate, t } from "../lib/i18n";
+  import { openConversation } from "../lib/nav.svelte";
+  import {
+    EMPTY_WINDOW,
+    PAGE,
+    WINDOW_MAX,
+    lastRead,
+    latest,
+    pending,
+    reread,
+    rereadFrom,
+    withNewer,
+    withOlder,
+    type RowWindow,
+  } from "../lib/rows";
+  import { guarded, session } from "../lib/session.svelte";
+  import { clock, dayLabel, sameDay } from "../lib/time";
+
+  interface Props {
+    id: string;
+  }
+
+  let { id }: Props = $props();
+
+  let info = $state<ConversationInfo | null>(null);
+  let win = $state<RowWindow>(EMPTY_WINDOW);
+  let loading = $state(true);
+  let error = $state<CommandError | null>(null);
+
+  let text = $state("");
+  let sending = $state(false);
+  let sendError = $state<CommandError | null>(null);
+  /** The outcome of an action on a message. */
+  let done = $state<string | null>(null);
+  let actionError = $state<CommandError | null>(null);
+  /** A message whose deletion awaits confirmation. */
+  let deleting = $state<Outgoing | null>(null);
+
+  let scroller = $state<HTMLElement | null>(null);
+  /** The view sits at the bottom: it follows what arrives. */
+  let stuck = true;
+  /** Rows arrived below while the view was scrolled up. */
+  let newBelow = $state(false);
+  /** The last number this view marked as read. */
+  let marked = -1;
+
+  const name = $derived(info === null ? t("conversation.unknown") : peerName(info));
+  const devices = $derived(info === null ? null : peerDevices(info));
+  const waiting = $derived(info === null || !win.atEnd ? [] : pending(info.outgoing, win.rows));
+  const bytes = $derived(utf8Bytes(text));
+  const sendable = $derived(info !== null && canSend(info));
+
+  function own(row: MessageRow): boolean {
+    return row.localId !== null || row.senderUserId === session.account?.userId;
+  }
+
+  // --- Reading ---------------------------------------------------------------
+
+  let reading = false;
+  let readAgain = false;
+
+  /** The view's height and scroll, before a change of its rows. */
+  function measure(): { height: number; top: number } {
+    return { height: scroller?.scrollHeight ?? 0, top: scroller?.scrollTop ?? 0 };
+  }
+
+  /** After a change: at the bottom when stuck, else where the eye was. */
+  async function settle(before: { height: number; top: number }, keepTop: boolean): Promise<void> {
+    await tick();
+    if (scroller === null) {
+      return;
+    }
+    if (stuck) {
+      scroller.scrollTop = scroller.scrollHeight;
+    } else if (keepTop) {
+      scroller.scrollTop = before.top + (scroller.scrollHeight - before.height);
+    }
+  }
+
+  /** Reads the window again: the latest rows when stuck, else from its first row. */
+  async function read(): Promise<void> {
+    if (reading) {
+      readAgain = true;
+      return;
+    }
+    reading = true;
+    do {
+      readAgain = false;
+      const from = stuck ? null : rereadFrom(win);
+      const limit =
+        from === null ? Math.min(WINDOW_MAX, Math.max(PAGE, win.rows.length)) : WINDOW_MAX;
+      const page = from === null ? { before: null } : { after: from };
+      const result = await guarded(() => api.conversationWindow(id, page, limit));
+      loading = false;
+      if (!result.ok) {
+        error = result.error;
+        continue;
+      }
+      error = null;
+      if (result.value === null) {
+        info = null;
+        win = EMPTY_WINDOW;
+        continue;
+      }
+      const lastBefore = win.rows[win.rows.length - 1]?.seq ?? -1;
+      const before = measure();
+      info = result.value.conversation;
+      win =
+        from === null
+          ? latest(result.value.messages, limit)
+          : reread(win, result.value.messages, limit);
+      const lastNow = win.rows[win.rows.length - 1]?.seq ?? -1;
+      if (!stuck && lastNow > lastBefore) {
+        newBelow = true;
+      }
+      await settle(before, false);
+      markRead();
+    } while (readAgain);
+    reading = false;
+  }
+
+  let paging = false;
+
+  async function older(): Promise<void> {
+    const first = win.rows[0];
+    if (paging || win.atStart || first === undefined) {
+      return;
+    }
+    paging = true;
+    stuck = false;
+    const result = await guarded(() => api.messages(id, { before: first.seq }, PAGE));
+    if (result.ok) {
+      const before = measure();
+      win = withOlder(win, result.value, PAGE);
+      await settle(before, true);
+    } else {
+      error = result.error;
+    }
+    paging = false;
+  }
+
+  async function newer(): Promise<void> {
+    const last = win.rows[win.rows.length - 1];
+    if (paging || win.atEnd || last === undefined) {
+      return;
+    }
+    paging = true;
+    const result = await guarded(() => api.messages(id, { after: last.seq }, PAGE));
+    if (result.ok) {
+      const before = measure();
+      win = withNewer(win, result.value, PAGE);
+      await settle(before, false);
+      markRead();
+    } else {
+      error = result.error;
+    }
+    paging = false;
+  }
+
+  /** The rows seen at the bottom are read: the cursor moves (never back). */
+  function markRead(): void {
+    const seq = lastRead(win);
+    if (!stuck || seq === null || seq <= marked || info === null || info.unread === 0) {
+      return;
+    }
+    marked = seq;
+    // Not an action of the user: a failure leaves the messages unread.
+    void guarded(() => api.markRead(id, seq));
+  }
+
+  function onscroll(): void {
+    if (scroller === null) {
+      return;
+    }
+    const fromBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
+    stuck = fromBottom < 48;
+    if (stuck) {
+      newBelow = false;
+      if (!win.atEnd) {
+        void newer();
+      } else {
+        markRead();
+      }
+    }
+    if (scroller.scrollTop < 96) {
+      void older();
+    }
+  }
+
+  function toBottom(): void {
+    stuck = true;
+    newBelow = false;
+    if (win.atEnd) {
+      if (scroller !== null) {
+        scroller.scrollTop = scroller.scrollHeight;
+      }
+      markRead();
+    } else {
+      void read();
+    }
+  }
+
+  // Read on arrival, on each event of this conversation, each connection
+  // and each `reload`.
+  $effect(() => {
+    void conversations.changes[id];
+    void session.reloads;
+    void read();
+  });
+
+  // --- Sending ----------------------------------------------------------------
+
+  async function send(): Promise<void> {
+    const body = text;
+    if (body.trim() === "" || sending || !sendable || bytes > MAX_TEXT_BYTES) {
+      return;
+    }
+    sending = true;
+    sendError = null;
+    const result = await guarded(() => api.sendText(id, body));
+    sending = false;
+    if (result.ok) {
+      text = "";
+      stuck = true;
+      await read();
+    } else {
+      sendError = result.error;
+    }
+  }
+
+  function onkeydown(event: KeyboardEvent): void {
+    // Enter sends, Shift+Enter makes a new line; never while an input
+    // method composes (Safari reports it by keyCode 229 only).
+    if (
+      event.key === "Enter" &&
+      !event.shiftKey &&
+      !event.isComposing &&
+      event.keyCode !== 229
+    ) {
+      event.preventDefault();
+      void send();
+    }
+  }
+
+  function onsubmit(event: SubmitEvent): void {
+    event.preventDefault();
+    void send();
+  }
+
+  // --- Messages not sent ------------------------------------------------------
+
+  async function act(action: () => Promise<void>, message: string): Promise<void> {
+    done = null;
+    actionError = null;
+    const result = await guarded(action);
+    if (result.ok) {
+      done = message;
+    } else {
+      actionError = result.error;
+    }
+    await read();
+  }
+
+  function retry(entry: Outgoing): void {
+    stuck = true;
+    void act(() => api.retryMessage(id, entry.localId), "");
+  }
+
+  function remove(): void {
+    const entry = deleting;
+    deleting = null;
+    if (entry !== null) {
+      void act(() => api.discardMessage(id, entry.localId), t("conversation.deleted"));
+    }
+  }
+
+  function copy(entry: Outgoing): void {
+    void act(() => api.copyText(entry.text), t("conversation.copied"));
+  }
+
+  // --- Rows -------------------------------------------------------------------
+
+  type Item = { kind: "day"; key: string; label: string } | { kind: "row"; key: string; row: MessageRow };
+
+  const items = $derived.by(() => {
+    const now = Date.now();
+    const out: Item[] = [];
+    let previous: number | null = null;
+    for (const row of win.rows) {
+      if (previous === null || !sameDay(previous, row.sentAtMs)) {
+        out.push({ kind: "day", key: `day-${row.seq}`, label: dayLabel(row.sentAtMs, now) });
+      }
+      previous = row.sentAtMs;
+      out.push({ kind: "row", key: `row-${row.seq}`, row });
+    }
+    return out;
+  });
+
+  function generationTitle(cause: string | null): string {
+    return cause === null
+      ? t("conversation.generation.title")
+      : t("conversation.generation.title_cause", {
+          cause: t(`conversation.generation.cause.${cause as "restore" | "dead_group" | "user_request"}`),
+        });
+  }
+
+  function generationBody(
+    cause: "restore" | "dead_group" | "user_request" | null,
+    backup: number | null,
+  ): string | null {
+    switch (cause) {
+      case "restore":
+        return backup === null
+          ? t("conversation.generation.restore_undated")
+          : t("conversation.generation.restore", { date: formatDate(backup) });
+      case "dead_group":
+        return t("conversation.generation.dead_group");
+      case "user_request":
+        return t("conversation.generation.user_request");
+      case null:
+        return null;
+    }
+  }
+</script>
+
+<div class="conversation">
+  <header class="head">
+    <span class="avatar" aria-hidden="true">{initial(name)}</span>
+    <div class="who">
+      <h1><bdi>{name}</bdi></h1>
+      {#if info !== null && info.peerHandle !== null}
+        <p class="muted small">
+          <bdi>@{info.peerHandle}</bdi>{#if devices !== null}{` · ${
+              devices === 1
+                ? t("conversation.devices.one")
+                : t("conversation.devices.many", { count: devices })
+            }`}{/if}
+        </p>
+      {/if}
+    </div>
+  </header>
+
+  <div role="alert" class="notices">
+    {#if error !== null}
+      <p class="alert error">{errorMessage(error)}</p>
+    {/if}
+  </div>
+
+  {#if info !== null && info.continuationOf !== null}
+    <p class="continuation small">
+      {t("conversation.continuation")}
+      <button
+        class="link"
+        type="button"
+        onclick={() => openConversation(info?.continuationOf ?? id)}
+      >
+        {t("conversation.continuation.open")}
+      </button>
+    </p>
+  {/if}
+
+  <div class="scroller" bind:this={scroller} {onscroll}>
+    {#if loading}
+      <p class="muted center" role="status">{t("common.loading")}</p>
+    {:else}
+      {#if !win.atStart}
+        <div class="center">
+          <button type="button" onclick={older}>{t("conversation.older")}</button>
+        </div>
+      {:else}
+        <p class="muted small center">{t("conversation.start")}</p>
+      {/if}
+
+      <ol class="rows" role="log" aria-label={t("conversation.messages", { name })}>
+        {#each items as item (item.key)}
+          {#if item.kind === "day"}
+            <li class="day"><span>{item.label}</span></li>
+          {:else if item.row.kind === "text"}
+            <li class="message" class:own={own(item.row)}>
+              <p class="bubble">{item.row.text}</p>
+              <span class="time">
+                {own(item.row)
+                  ? t("conversation.sent", { time: clock(item.row.sentAtMs) })
+                  : clock(item.row.sentAtMs)}
+              </span>
+            </li>
+          {:else if item.row.kind === "unreadable"}
+            <li class="message" class:own={own(item.row)}>
+              <p class="bubble unreadable">{t("conversation.unreadable")}</p>
+              <span class="time">{clock(item.row.sentAtMs)}</span>
+            </li>
+          {:else if item.row.kind === "gap"}
+            <li class="gap">
+              <span class="gap-box">
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="M12 3 2 21h20zM12 10v5M12 18v.01" />
+                </svg>
+                <span><strong>{t("conversation.gap.title")}</strong> {t("conversation.gap.body")}</span>
+              </span>
+            </li>
+          {:else}
+            {@const body = generationBody(item.row.cause, item.row.backupTakenAtMs)}
+            <li class="generation">
+              <strong>{generationTitle(item.row.cause)}</strong>
+              {#if body !== null}
+                <span class="muted small">{body}</span>
+              {/if}
+            </li>
+          {/if}
+        {/each}
+
+        {#each waiting as entry (entry.localId)}
+          {#if entry.status === "sending" || entry.status === "waiting"}
+            <li class="message own">
+              <p class="bubble">{entry.text}</p>
+              <span class="time">
+                {entry.status === "sending" ? t("conversation.sending") : t("conversation.waiting")}
+              </span>
+            </li>
+          {:else}
+            <li class="message own">
+              <p class="bubble failed" aria-describedby="why-{entry.localId}">{entry.text}</p>
+              <span class="failed-line small">
+                <span id="why-{entry.localId}">
+                  <strong class="alarm">{t("conversation.not_sent")}</strong>
+                  ·
+                  {#if entry.status === "expired"}
+                    {t("conversation.expired")}
+                  {:else if entry.failure !== null}
+                    {t(`conversation.failure.${entry.failure}`)}
+                  {/if}
+                </span>
+                {#if entry.status === "failed" && entry.failure !== "refused_permanently"}
+                  <button class="link" type="button" onclick={() => retry(entry)}>
+                    {t("conversation.retry")}
+                  </button>
+                {:else}
+                  <button class="link" type="button" onclick={() => copy(entry)}>
+                    {t("conversation.copy")}
+                  </button>
+                {/if}
+                <button class="link quiet" type="button" onclick={() => (deleting = entry)}>
+                  {t("conversation.delete")}
+                </button>
+              </span>
+            </li>
+          {/if}
+        {/each}
+      </ol>
+
+      {#if !win.atEnd}
+        <div class="center">
+          <button type="button" onclick={newer}>{t("conversation.newer")}</button>
+        </div>
+      {/if}
+    {/if}
+  </div>
+
+  {#if newBelow}
+    <div class="center below">
+      <button class="primary" type="button" onclick={toBottom}>
+        {t("conversation.new_messages")}
+      </button>
+    </div>
+  {/if}
+
+  <div role="status" class="notices">
+    {#if done !== null && done !== ""}
+      <p class="alert">{done}</p>
+    {/if}
+  </div>
+  <div role="alert" class="notices">
+    {#if actionError !== null}
+      <p class="alert error">{errorMessage(actionError)}</p>
+    {/if}
+  </div>
+
+  <form class="composer" {onsubmit}>
+    <label class="visually-hidden" for="composer-{id}">{t("composer.label", { name })}</label>
+    <textarea
+      id="composer-{id}"
+      rows="2"
+      placeholder={t("composer.placeholder", { name })}
+      disabled={!sendable}
+      aria-describedby="composer-help-{id}"
+      aria-invalid={bytes > MAX_TEXT_BYTES}
+      bind:value={text}
+      {onkeydown}
+    ></textarea>
+    <button
+      class="primary"
+      type="submit"
+      disabled={!sendable || sending || text.trim() === "" || bytes > MAX_TEXT_BYTES}
+    >
+      {t("composer.send")}
+    </button>
+  </form>
+  <div id="composer-help-{id}" class="composer-help small">
+    {#if info !== null && !sendable}
+      <p class="muted">{t("composer.blocked")}</p>
+    {/if}
+    {#if bytes >= SHOW_BYTES_FROM}
+      <p class:alarm={bytes > MAX_TEXT_BYTES}>
+        {t("composer.bytes", { used: bytes, max: MAX_TEXT_BYTES })}
+      </p>
+    {/if}
+    <div role="alert">
+      {#if sendError !== null}
+        <p class="alert error">{errorMessage(sendError)}</p>
+      {/if}
+    </div>
+  </div>
+</div>
+
+{#if deleting !== null}
+  <ConfirmDialog
+    title={t("conversation.delete.title")}
+    message={t("conversation.delete.confirm")}
+    confirmLabel={t("conversation.delete")}
+    onconfirm={remove}
+    oncancel={() => (deleting = null)}
+  />
+{/if}
+
+<style>
+  .conversation {
+    display: flex;
+    flex-direction: column;
+    height: 100%;
+    min-height: 0;
+  }
+
+  .head {
+    display: flex;
+    align-items: center;
+    gap: 0.875rem;
+    padding: 0.875rem 1.5rem;
+    background: var(--surface);
+    border-bottom: 1px solid var(--border);
+  }
+
+  .head h1 {
+    margin: 0;
+    font-size: 1.125rem;
+  }
+
+  .head p {
+    margin: 0;
+  }
+
+  .avatar {
+    display: grid;
+    place-items: center;
+    flex: none;
+    width: 2.5rem;
+    height: 2.5rem;
+    font-weight: 700;
+    color: var(--accent-text);
+    background: var(--accent-tint);
+    border-radius: 999px;
+  }
+
+  .who {
+    min-width: 0;
+  }
+
+  .notices:empty {
+    display: none;
+  }
+
+  .notices {
+    padding: 0 1.5rem;
+  }
+
+  .notices p {
+    margin: 0.5rem 0 0;
+  }
+
+  .continuation {
+    margin: 0;
+    padding: 0.5rem 1.5rem;
+    color: var(--text-2);
+    border-bottom: 1px solid var(--border);
+  }
+
+  .scroller {
+    flex: 1;
+    min-height: 0;
+    padding: 1rem 1.5rem;
+    overflow-y: auto;
+  }
+
+  .center {
+    text-align: center;
+  }
+
+  .rows {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    display: flex;
+    flex-direction: column;
+    gap: 0.5rem;
+  }
+
+  .day {
+    align-self: center;
+    margin: 0.5rem 0;
+  }
+
+  .day span {
+    padding: 0.125rem 0.75rem;
+    font-size: 0.8125rem;
+    color: var(--text-2);
+    background: var(--chip);
+    border-radius: 999px;
+  }
+
+  .message {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    max-width: min(75%, 40rem);
+  }
+
+  .message.own {
+    align-self: flex-end;
+    align-items: flex-end;
+  }
+
+  .bubble {
+    margin: 0;
+    padding: 0.5rem 0.875rem;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    color: var(--text);
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 1rem;
+  }
+
+  .own .bubble {
+    color: var(--on-accent);
+    background: var(--accent);
+    border-color: var(--accent);
+  }
+
+  .bubble.unreadable,
+  .own .bubble.unreadable {
+    font-style: italic;
+    color: var(--text-2);
+    background: var(--raised);
+    border: 1px dashed var(--text-3);
+  }
+
+  .own .bubble.failed {
+    color: var(--text);
+    background: var(--surface);
+    border: 1px solid var(--alarm-button);
+  }
+
+  .time {
+    margin-top: 0.125rem;
+    font-size: 0.8125rem;
+    color: var(--text-2);
+  }
+
+  .failed-line {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: 0.25rem 0.75rem;
+    margin-top: 0.25rem;
+    color: var(--text-2);
+  }
+
+  .alarm {
+    color: var(--alarm-text);
+  }
+
+  .quiet {
+    color: var(--text-2);
+  }
+
+  .gap {
+    align-self: center;
+  }
+
+  .gap-box {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    padding: 0.5rem 0.875rem;
+    color: var(--warn-text);
+    background: var(--warn-tint);
+    border: 1px dashed var(--warn-dot);
+    border-radius: 0.625rem;
+  }
+
+  .gap svg {
+    flex: none;
+    width: 1.125rem;
+    height: 1.125rem;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 2;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+  }
+
+  .generation {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 0.125rem;
+    margin: 0.75rem 0;
+    padding: 0.5rem 0;
+    text-align: center;
+    border-top: 1px solid var(--border);
+    border-bottom: 1px solid var(--border);
+  }
+
+  .below {
+    padding: 0.5rem;
+  }
+
+  .composer {
+    display: flex;
+    align-items: flex-end;
+    gap: 0.75rem;
+    padding: 0.75rem 1.5rem 0.25rem;
+  }
+
+  .composer textarea {
+    flex: 1;
+    resize: none;
+    font: inherit;
+  }
+
+  .composer-help {
+    padding: 0 1.5rem 0.75rem;
+  }
+
+  .composer-help p {
+    margin: 0.25rem 0 0;
+  }
+</style>

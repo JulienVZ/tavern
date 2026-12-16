@@ -10,6 +10,8 @@ export type SettingsTab = "account" | "devices" | "appearance" | "admin";
 export const nav = $state({
   view: "conversations" as View,
   settingsTab: "account" as SettingsTab,
+  /** The conversation shown in the "conversations" view, if any. */
+  conversation: null as string | null,
 });
 
 /** Brings the element `id` into sight once drawn. */
@@ -24,6 +26,12 @@ function reveal(id: string): void {
 /** Shows `view`. */
 export function show(view: View): void {
   nav.view = view;
+}
+
+/** Shows the conversation `id`. */
+export function openConversation(id: string): void {
+  nav.view = "conversations";
+  nav.conversation = id;
 }
 
 /** Shows the settings at `tab`, then the element `id` in it, if given. */

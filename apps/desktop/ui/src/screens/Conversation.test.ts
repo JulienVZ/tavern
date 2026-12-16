@@ -1,0 +1,282 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// @vitest-environment jsdom
+import { fireEvent, render, screen, within } from "@testing-library/svelte";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+import type { ConversationInfo, MessageRow } from "../lib/api";
+import { conversationChanged, forgetConversations } from "../lib/conversations.svelte";
+import { setLocale } from "../lib/i18n";
+import { nav } from "../lib/nav.svelte";
+import { session } from "../lib/session.svelte";
+import { DM, ME, info, text } from "../test/conversations";
+import { callsTo, onCommand, resetCommands } from "../test/tauri";
+import Conversation from "./Conversation.svelte";
+
+vi.mock("@tauri-apps/api/core", async () => ({ invoke: (await import("../test/tauri")).invoke }));
+
+const today = new Date();
+today.setHours(10, 0, 0, 0);
+const at = today.getTime();
+const yesterday = at - 86_400_000;
+
+let shown: ConversationInfo;
+let rows: MessageRow[];
+
+beforeEach(() => {
+  resetCommands();
+  forgetConversations();
+  setLocale("en");
+  session.screen = "home";
+  session.account = {
+    userId: ME,
+    deviceId: "00000000-0000-7000-8000-0000000000d1",
+    handle: "ann",
+    displayName: "Ann",
+    isAdmin: false,
+    totpEnabled: false,
+  };
+  shown = info();
+  rows = [text(1, "hello", yesterday), text(2, "mine", at, ME)];
+  onCommand("conversation_window", () => ({ conversation: shown, messages: rows }));
+  onCommand("conversations", () => []);
+  onCommand("mark_read", () => undefined);
+});
+
+async function open(): Promise<void> {
+  render(Conversation, { id: DM });
+  await screen.findByText("hello");
+}
+
+describe("a DM", () => {
+  it("shows the other user, their handle and their devices in the group", async () => {
+    await open();
+    expect(screen.getByRole("heading", { name: "Bob" })).toBeTruthy();
+    expect(screen.getByText(/@bob/).closest("p")?.textContent).toContain("@bob · 2 devices");
+    expect(callsTo("conversation_window")[0]).toEqual({
+      conversationId: DM,
+      before: null,
+      limit: 100,
+    });
+  });
+
+  it("shows the rows by day, its own messages sent, with their time", async () => {
+    await open();
+    const log = screen.getByRole("log", { name: "Messages with Bob" });
+    expect(within(log).getByText("Yesterday")).toBeTruthy();
+    expect(within(log).getByText("Today")).toBeTruthy();
+    const mine = within(log).getByText("mine").closest("li");
+    expect(mine?.className).toContain("own");
+    expect(mine?.textContent).toContain("· sent");
+    expect(within(log).getByText("hello").closest("li")?.className).not.toContain("own");
+  });
+
+  it("shows gaps, recreations and unreadable messages as such", async () => {
+    rows = [
+      text(1, "hello", at),
+      { ...text(2, "", at), kind: "unreadable" },
+      { ...text(3, "", at), kind: "gap", until: 9 },
+      {
+        ...text(10, "", at),
+        kind: "generation",
+        generation: 1,
+        cause: "restore",
+        backupTakenAtMs: Date.UTC(2026, 10, 2, 12),
+      },
+      {
+        ...text(11, "", at),
+        kind: "generation",
+        generation: 2,
+        cause: "dead_group",
+        backupTakenAtMs: null,
+      },
+    ];
+    await open();
+    expect(screen.getByText("Unreadable message: this device could not decrypt it.")).toBeTruthy();
+    expect(screen.getByText("Messages missed.")).toBeTruthy();
+    expect(screen.getByText("Conversation recreated · instance restored")).toBeTruthy();
+    expect(screen.getByText(/Backup of .*2026\. Messages sent after that date may be missing\./)).toBeTruthy();
+    expect(screen.getByText("Conversation recreated · no member could move it forward")).toBeTruthy();
+  });
+
+  it("never reads a text as markup", async () => {
+    rows = [text(1, "<b>bold</b> <img src=x>", at)];
+    render(Conversation, { id: DM });
+    expect(await screen.findByText("<b>bold</b> <img src=x>")).toBeTruthy();
+    expect(document.querySelector("img")).toBeNull();
+  });
+
+  it("marks the rows read up to the last when some are unread", async () => {
+    shown = info({ unread: 1 });
+    await open();
+    await vi.waitFor(() => {
+      expect(callsTo("mark_read")).toEqual([{ conversationId: DM, seq: 2 }]);
+    });
+  });
+
+  it("marks nothing read when nothing is unread", async () => {
+    await open();
+    expect(callsTo("mark_read")).toEqual([]);
+  });
+
+  it("reads itself again when the conversation changes", async () => {
+    await open();
+    rows = [...rows, text(3, "new one", at)];
+    conversationChanged(DM);
+    expect(await screen.findByText("new one")).toBeTruthy();
+  });
+
+  it("opens the DM it continues", async () => {
+    shown = info({ continuationOf: "00000000-0000-7000-8000-00000000c000" });
+    await open();
+    await fireEvent.click(screen.getByRole("button", { name: "Open the previous conversation" }));
+    expect(nav.conversation).toBe("00000000-0000-7000-8000-00000000c000");
+  });
+});
+
+describe("the composer", () => {
+  beforeEach(() => {
+    onCommand("send_text", () => 7);
+  });
+
+  it("sends on Enter, the text cleared", async () => {
+    await open();
+    const box = screen.getByLabelText("Message to Bob");
+    await fireEvent.input(box, { target: { value: "hi there" } });
+    await fireEvent.keyDown(box, { key: "Enter" });
+
+    await vi.waitFor(() => {
+      expect(callsTo("send_text")).toEqual([{ conversationId: DM, text: "hi there" }]);
+    });
+    await vi.waitFor(() => {
+      expect((box as HTMLTextAreaElement).value).toBe("");
+    });
+  });
+
+  it("never sends on Shift+Enter nor while an input method composes", async () => {
+    await open();
+    const box = screen.getByLabelText("Message to Bob");
+    await fireEvent.input(box, { target: { value: "かな" } });
+    await fireEvent.keyDown(box, { key: "Enter", shiftKey: true });
+    await fireEvent.keyDown(box, { key: "Enter", isComposing: true });
+    await fireEvent.keyDown(box, { key: "Enter", keyCode: 229 });
+    expect(callsTo("send_text")).toEqual([]);
+  });
+
+  it("counts the bytes near the limit and refuses a text too long", async () => {
+    await open();
+    const box = screen.getByLabelText("Message to Bob");
+    await fireEvent.input(box, { target: { value: "é".repeat(30_000) } });
+    expect(screen.getByText("60000 / 65532 bytes")).toBeTruthy();
+    await fireEvent.input(box, { target: { value: "é".repeat(33_000) } });
+    expect(box.getAttribute("aria-invalid")).toBe("true");
+    expect(screen.getByRole("button", { name: "Send" }).hasAttribute("disabled")).toBe(true);
+  });
+
+  it("shows a refusal of the send", async () => {
+    onCommand("send_text", () => {
+      throw { code: "message_refused", detail: "too_long" };
+    });
+    await open();
+    const box = screen.getByLabelText("Message to Bob");
+    await fireEvent.input(box, { target: { value: "hi" } });
+    await fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    expect(await screen.findByText("The message is too long.")).toBeTruthy();
+    expect((box as HTMLTextAreaElement).value).toBe("hi");
+  });
+
+  it("is closed where nothing can be sent", async () => {
+    shown = info({ readOnly: true });
+    await open();
+    expect(screen.getByLabelText("Message to Bob").hasAttribute("disabled")).toBe(true);
+    expect(screen.getByText("Nothing can be sent in this conversation.")).toBeTruthy();
+  });
+});
+
+describe("a message of this device", () => {
+  it("shows sending, then its row once delivered, never both", async () => {
+    shown = info({
+      outgoing: [{ localId: 9, text: "on its way", status: "sending", createdAtMs: at, failure: null }],
+    });
+    await open();
+    expect(screen.getByText("on its way").closest("li")?.textContent).toContain("sending…");
+    rows = [...rows, { ...text(3, "on its way", at, ME), localId: 9 }];
+    conversationChanged(DM);
+    await vi.waitFor(() => {
+      expect(screen.getByText("on its way").closest("li")?.textContent).toContain("· sent");
+    });
+    expect(screen.getAllByText("on its way")).toHaveLength(1);
+  });
+
+  it("failed: says why, retries", async () => {
+    onCommand("retry_message", () => undefined);
+    shown = info({
+      outgoing: [
+        { localId: 9, text: "lost", status: "failed", createdAtMs: at, failure: "failed_transient" },
+      ],
+    });
+    await open();
+    const line = screen.getByText("lost").closest("li");
+    expect(line?.textContent).toContain("Not sent");
+    expect(line?.textContent).toContain("Three attempts to send it failed.");
+    await fireEvent.click(within(line as HTMLElement).getByRole("button", { name: "Retry" }));
+    expect(callsTo("retry_message")).toEqual([{ conversationId: DM, localId: 9 }]);
+  });
+
+  it("refused for good: no retry, its text can be copied", async () => {
+    onCommand("copy_text", () => undefined);
+    shown = info({
+      outgoing: [
+        { localId: 9, text: "refused", status: "failed", createdAtMs: at, failure: "refused_permanently" },
+      ],
+    });
+    await open();
+    const line = screen.getByText("refused").closest("li") as HTMLElement;
+    expect(within(line).queryByRole("button", { name: "Retry" })).toBeNull();
+    await fireEvent.click(within(line).getByRole("button", { name: "Copy the text" }));
+    expect(callsTo("copy_text")).toEqual([{ text: "refused" }]);
+    expect(await screen.findByText("Text copied.")).toBeTruthy();
+  });
+
+  it("past the retention: says so, can be copied", async () => {
+    shown = info({
+      outgoing: [{ localId: 9, text: "old", status: "expired", createdAtMs: at, failure: null }],
+    });
+    await open();
+    const line = screen.getByText("old").closest("li") as HTMLElement;
+    expect(line.textContent).toContain("older than the time the instance keeps messages");
+    expect(within(line).getByRole("button", { name: "Copy the text" })).toBeTruthy();
+  });
+
+  it("is deleted after a confirmation that says it may have been received", async () => {
+    onCommand("discard_message", () => undefined);
+    shown = info({
+      outgoing: [
+        { localId: 9, text: "lost", status: "failed", createdAtMs: at, failure: "failed_transient" },
+      ],
+    });
+    await open();
+    await fireEvent.click(screen.getByRole("button", { name: "Delete" }));
+    const dialog = screen.getByRole("alertdialog");
+    expect(dialog.textContent).toContain("deleted from this device");
+    expect(dialog.textContent).toContain("may have been received");
+    expect(callsTo("discard_message")).toEqual([]);
+    await fireEvent.click(within(dialog).getByRole("button", { name: "Delete" }));
+
+    expect(callsTo("discard_message")).toEqual([{ conversationId: DM, localId: 9 }]);
+    expect(await screen.findByText("Message deleted from this device.")).toBeTruthy();
+  });
+
+  it("shows a refused action", async () => {
+    onCommand("retry_message", () => {
+      throw { code: "message_refused", detail: "expired" };
+    });
+    shown = info({
+      outgoing: [
+        { localId: 9, text: "lost", status: "failed", createdAtMs: at, failure: "failed_transient" },
+      ],
+    });
+    await open();
+    await fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText(/can no longer be sent/)).toBeTruthy();
+  });
+});

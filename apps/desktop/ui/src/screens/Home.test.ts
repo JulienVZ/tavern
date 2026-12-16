@@ -6,6 +6,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { SecurityNotice } from "../lib/api";
 import { setLocale } from "../lib/i18n";
 import { nav } from "../lib/nav.svelte";
+import { info } from "../test/conversations";
 import { handleGatewayEvent, session } from "../lib/session.svelte";
 import { callsTo, onCommand, resetCommands } from "../test/tauri";
 import Home from "./Home.svelte";
@@ -74,6 +75,20 @@ describe("the new devices", () => {
     await vi.waitFor(() => {
       expect(scrolled).toEqual(["devices-title"]);
     });
+  });
+});
+
+describe("the conversations", () => {
+  it("count their unread messages on the Conversations entry", async () => {
+    onCommand("conversations", () => [
+      { conversation: info(), last: null, unread: 2 },
+      { conversation: info({ conversationId: "c2" }), last: null, unread: 3 },
+    ]);
+    render(Home);
+
+    expect(
+      await screen.findByRole("button", { name: /^Conversations\s*, unread: 5$/ }),
+    ).toBeTruthy();
   });
 });
 

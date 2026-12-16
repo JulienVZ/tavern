@@ -2,13 +2,16 @@
 <script lang="ts">
   import { api, type CommandError, type Friend, type FriendLists } from "../lib/api";
   import ConfirmDialog from "../lib/ConfirmDialog.svelte";
+  import { openDm } from "../lib/conversations.svelte";
   import { friends, refreshFriends } from "../lib/friends.svelte";
   import { errorMessage, formatDate, isMessageKey, t, type MessageKey } from "../lib/i18n";
   import { guarded, session } from "../lib/session.svelte";
   import Tabs from "../lib/Tabs.svelte";
 
   type Tab = keyof FriendLists;
-  type Action = "accept" | "decline" | "cancel" | "block" | "unblock" | "remove";
+  /** What changes the lists, as opposed to opening a DM. */
+  type Change = "accept" | "decline" | "cancel" | "block" | "unblock" | "remove";
+  type Action = Change | "message";
 
   const TABS: Tab[] = ["friends", "received", "sent", "blocked"];
 
@@ -62,7 +65,7 @@
     }
   }
 
-  function call(action: Action, userId: string): Promise<void> {
+  function call(action: Change, userId: string): Promise<void> {
     switch (action) {
       case "accept":
         return api.acceptFriendRequest(userId);
@@ -78,7 +81,7 @@
     }
   }
 
-  async function act(action: Action, user: Friend): Promise<void> {
+  async function act(action: Change, user: Friend): Promise<void> {
     asking = null;
     working = true;
     done = null;
@@ -98,6 +101,7 @@
     switch (current) {
       case "friends":
         return [
+          { action: "message", style: "primary" },
           { action: "remove", style: "" },
           { action: "block", style: "text-alarm" },
         ];
@@ -114,8 +118,19 @@
     }
   }
 
+  /** Opens the DM with a friend: the one that exists, or a new one. */
+  async function message(user: Friend): Promise<void> {
+    working = true;
+    done = null;
+    actionError = null;
+    actionError = await openDm(user.userId);
+    working = false;
+  }
+
   function press(action: Action, user: Friend): void {
-    if (action === "block" || action === "remove") {
+    if (action === "message") {
+      void message(user);
+    } else if (action === "block" || action === "remove") {
       asking = { action, user };
     } else {
       void act(action, user);
