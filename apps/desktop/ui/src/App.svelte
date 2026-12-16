@@ -5,6 +5,7 @@
   import { onGatewayEvent } from "./lib/api";
   import { errorMessage } from "./lib/i18n";
   import { handleGatewayEvent, session, startUp } from "./lib/session.svelte";
+  import { loadAppearance } from "./lib/theme.svelte";
   import Auth from "./screens/Auth.svelte";
   import Home from "./screens/Home.svelte";
   import Instance from "./screens/Instance.svelte";
@@ -12,6 +13,8 @@
   import Totp from "./screens/Totp.svelte";
 
   onMount(() => {
+    // The profile's theme, before any sign-in.
+    void loadAppearance();
     void startUp();
     const subscription = onGatewayEvent(handleGatewayEvent);
     return () => {

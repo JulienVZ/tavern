@@ -1,47 +1,71 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 
-/* Dark theme by default, light theme when the system asks for it.
+/* Colour tokens of the two themes (task 12, measured on the mockups and
+   corrected for contrast; every pair is checked by `contrast.test.ts`).
+   The theme is chosen in the settings and set by `data-theme` on <html>:
+   dark until it is known. No colour is mixed at run time: every value is computed here.
    System fonts only: no font is fetched from the network. */
+:root,
+:root[data-theme="dark"] {
+  color-scheme: dark;
+
+  --bg: #0f1115;
+  --surface: #171a21;
+  --raised: #1e222b;
+  --chip: #262b36;
+  --border: #262b36;
+  --text: #f3f4f6;
+  --text-2: #a9afbb;
+  --text-3: #8f96a3;
+  --accent: #2563eb;
+  --on-accent: #ffffff;
+  --accent-text: #60a5fa;
+  --accent-tint: #1b2d56;
+  --alarm-tint: #3a1517;
+  --alarm-text: #fecaca;
+  --alarm-button: #dc2626;
+  --warn-tint: #33270c;
+  --warn-text: #fde68a;
+  --warn-button: #b45309;
+  --warn-dot: #f59e0b;
+  --info-tint: #102341;
+  --info-text: #bfdbfe;
+  --info-button: #2563eb;
+  --neutral-dot: #8f96a3;
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+
+  --bg: #f3f4f6;
+  --surface: #ffffff;
+  --raised: #f9fafb;
+  --chip: #e5e7eb;
+  --border: #e5e7eb;
+  --text: #111827;
+  --text-2: #4b5563;
+  --text-3: #6b7280;
+  --accent: #2563eb;
+  --on-accent: #ffffff;
+  --accent-text: #1e51c1;
+  --accent-tint: #e5ecfd;
+  --alarm-tint: #fef3f2;
+  --alarm-text: #7a271a;
+  --alarm-button: #b42318;
+  --warn-tint: #fffbeb;
+  --warn-text: #78350f;
+  --warn-button: #92400e;
+  --warn-dot: #92400e;
+  --info-tint: #eff6ff;
+  --info-text: #1e3a8a;
+  --info-button: #1e40af;
+  --neutral-dot: #6b7280;
+}
+
 :root {
-  color-scheme: dark light;
-
-  --bg: #16181d;
-  --surface: #1f232b;
-  --surface-2: #272c36;
-  --border: #363c48;
-  --text: #eceef2;
-  --text-muted: #a9b0bd;
-  --accent: #5cc8b0;
-  --accent-text: #0c1f1b;
-  --ok: #6fd08c;
-  --warn: #f2c14e;
-  --warn-bg: #3a3118;
-  --error: #ff8f8f;
-  --error-bg: #3a1f1f;
-  --focus: #9be3d2;
-
   font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans", sans-serif;
   font-size: 16px;
   line-height: 1.5;
-}
-
-@media (prefers-color-scheme: light) {
-  :root {
-    --bg: #f5f6f8;
-    --surface: #ffffff;
-    --surface-2: #eef0f4;
-    --border: #c9ced8;
-    --text: #1b1e24;
-    --text-muted: #555d6b;
-    --accent: #0f7662;
-    --accent-text: #ffffff;
-    --ok: #17703a;
-    --warn: #7a5600;
-    --warn-bg: #fff4d6;
-    --error: #b3261e;
-    --error-bg: #fde8e6;
-    --focus: #0f7662;
-  }
 }
 
 *,
@@ -62,8 +86,8 @@ body {
   color: var(--text);
 }
 
-:focus-visible {
-  outline: 2px solid var(--focus);
+:focus {
+  outline: 2px solid var(--accent-text);
   outline-offset: 2px;
 }
 
@@ -88,7 +112,7 @@ p {
 }
 
 .muted {
-  color: var(--text-muted);
+  color: var(--text-2);
 }
 
 .small {
@@ -139,13 +163,18 @@ input[type="password"] {
   padding: 0.625rem 0.75rem;
   font: inherit;
   color: var(--text);
-  background: var(--bg);
+  background: var(--raised);
   border: 1px solid var(--border);
   border-radius: 0.5rem;
 }
 
+::placeholder {
+  color: var(--text-3);
+  opacity: 1;
+}
+
 input[aria-invalid="true"] {
-  border-color: var(--error);
+  border-color: var(--alarm-button);
 }
 
 .field + .field {
@@ -155,7 +184,7 @@ input[aria-invalid="true"] {
 .hint {
   margin: 0.375rem 0 0;
   font-size: 0.875rem;
-  color: var(--text-muted);
+  color: var(--text-2);
 }
 
 button {
@@ -163,20 +192,22 @@ button {
   font: inherit;
   font-weight: 600;
   color: var(--text);
-  background: var(--surface-2);
+  background: var(--raised);
   border: 1px solid var(--border);
   border-radius: 0.5rem;
   cursor: pointer;
 }
 
 button.primary {
-  color: var(--accent-text);
+  color: var(--on-accent);
   background: var(--accent);
   border-color: transparent;
 }
 
 button.danger {
-  color: var(--error);
+  color: var(--alarm-text);
+  background: var(--alarm-tint);
+  border-color: var(--alarm-button);
 }
 
 button.wide {
@@ -187,7 +218,7 @@ button.wide {
 button.link {
   padding: 0;
   font-weight: 400;
-  color: var(--accent);
+  color: var(--accent-text);
   background: none;
   border: none;
   text-decoration: underline;
@@ -207,15 +238,15 @@ button:disabled {
 }
 
 .alert.error {
-  color: var(--error);
-  background: var(--error-bg);
-  border-color: var(--error);
+  color: var(--alarm-text);
+  background: var(--alarm-tint);
+  border-color: var(--alarm-button);
 }
 
 .alert.warn {
-  color: var(--text);
-  background: var(--warn-bg);
-  border-color: var(--warn);
+  color: var(--warn-text);
+  background: var(--warn-tint);
+  border-color: var(--warn-dot);
 }
 
 .badge {
@@ -223,14 +254,14 @@ button:disabled {
   padding: 0.0625rem 0.5rem;
   font-size: 0.75rem;
   font-weight: 600;
-  color: var(--accent-text);
+  color: var(--on-accent);
   background: var(--accent);
   border-radius: 999px;
 }
 
 .badge.neutral {
   color: var(--text);
-  background: var(--surface-2);
+  background: var(--chip);
   border: 1px solid var(--border);
 }
 

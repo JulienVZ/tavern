@@ -2,23 +2,19 @@
 <script lang="ts">
   import { api, type CommandError, type SecurityNotice } from "../lib/api";
   import { errorMessage, formatDate, t } from "../lib/i18n";
-  import { guarded, session, signedOut } from "../lib/session.svelte";
-  import Admin from "./Admin.svelte";
-  import Credentials from "./Credentials.svelte";
-  import Devices from "./Devices.svelte";
-  import Security from "./Security.svelte";
+  import { nav, show, type View } from "../lib/nav.svelte";
+  import { guarded, session } from "../lib/session.svelte";
+  import Settings from "./Settings.svelte";
 
-  let signingOut = $state(false);
   /** An acknowledgement that the instance did not receive. */
   let error = $state<CommandError | null>(null);
 
-  async function logout(): Promise<void> {
-    signingOut = true;
-    const result = await guarded(() => api.logout());
-    signingOut = false;
-    // The local session is forgotten either way. If the instance was not
-    // told, say so: the session stays valid there until it expires.
-    signedOut(result.ok ? null : "ended.logout_unconfirmed");
+  /** The instance's address without its scheme, as the user reads it. */
+  const host = $derived(session.instanceUrl.replace(/^https?:\/\//, "").replace(/\/$/, ""));
+
+  /** The first letter of a name, for an avatar. */
+  function initial(name: string): string {
+    return [...name.trim()][0]?.toLocaleUpperCase() ?? "?";
   }
 
   /** A notice's text; a restore's gives the date of the backup, if known. */
@@ -53,30 +49,14 @@
     }
   }
 
-  function reviewDevices(): void {
-    document.getElementById("devices-title")?.scrollIntoView({ block: "start" });
+  function go(view: View): void {
+    show(view);
   }
 </script>
 
 {#if session.account !== null}
-  <main class="page stack">
-    <header class="row spread">
-      <div>
-        <h1>{t("app.name")}</h1>
-        <p class="muted">
-          {t("home.signed_in_as", {
-            name: session.account.displayName,
-            handle: session.account.handle,
-          })}
-          {#if session.account.isAdmin}
-            <span class="badge">{t("home.admin_badge")}</span>
-          {/if}
-        </p>
-      </div>
-      <button type="button" disabled={signingOut} onclick={logout}>{t("home.logout")}</button>
-    </header>
-
-    <div class="stack" aria-live="polite">
+  <div class="window">
+    <div class="banners stack" aria-live="polite">
       {#if session.serverOutdated}
         <p class="alert warn" role="status">{t("instance.outdated")}</p>
       {/if}
@@ -95,7 +75,7 @@
               : t("newdevice.body.many", { count: session.newDevices.length })}
           </p>
           <div class="row">
-            <button class="primary" type="button" onclick={reviewDevices}>
+            <button class="primary" type="button" onclick={() => show("settings", "devices-title")}>
               {t("newdevice.review")}
             </button>
             <button type="button" onclick={acknowledgeDevices}>{t("newdevice.ack")}</button>
@@ -143,28 +123,264 @@
       {/if}
     </div>
 
-    <p class="muted">{t("home.empty")}</p>
+    <div class="columns">
+      <nav class="servers" aria-label={t("nav.servers")}>
+        <button
+          class="server"
+          type="button"
+          aria-current="page"
+          title={t("nav.direct_messages")}
+          aria-label={t("nav.direct_messages")}
+          onclick={() => go("conversations")}
+        >
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M5 5h14v10H9l-4 4z" />
+          </svg>
+        </button>
+        <hr />
+      </nav>
 
-    <div class="panel"><Devices /></div>
-    <div class="panel"><Security /></div>
-    <div class="panel"><Credentials /></div>
-    {#if session.account.isAdmin}
-      <div class="panel"><Admin /></div>
-    {/if}
-  </main>
+      <aside class="panel">
+        <header class="panel-head">
+          <h2>{t("nav.direct_messages")}</h2>
+          <p class="muted small"><bdi>{host}</bdi></p>
+        </header>
+        <nav class="sections" aria-label={t("nav.sections")}>
+          <button
+            class="entry"
+            class:active={nav.view === "conversations"}
+            type="button"
+            aria-current={nav.view === "conversations" ? "page" : undefined}
+            onclick={() => go("conversations")}
+          >
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5h14v10H9l-4 4z" /></svg>
+            {t("nav.conversations")}
+          </button>
+          <button
+            class="entry"
+            class:active={nav.view === "friends"}
+            type="button"
+            aria-current={nav.view === "friends" ? "page" : undefined}
+            onclick={() => go("friends")}
+          >
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <circle cx="12" cy="8" r="4" />
+              <path d="M4 20c1-4 4.5-6 8-6s7 2 8 6" />
+            </svg>
+            {t("nav.friends")}
+          </button>
+        </nav>
+        <div class="list"></div>
+        <footer class="me">
+          <span class="avatar" aria-hidden="true">{initial(session.account.displayName)}</span>
+          <span class="who">
+            <bdi class="name">{session.account.displayName}</bdi>
+            <bdi class="muted small">@{session.account.handle}</bdi>
+          </span>
+          <button
+            class="gear"
+            class:active={nav.view === "settings"}
+            type="button"
+            aria-label={t("nav.settings")}
+            title={t("nav.settings")}
+            aria-current={nav.view === "settings" ? "page" : undefined}
+            onclick={() => go("settings")}
+          >
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <circle cx="12" cy="12" r="3" />
+              <path
+                d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M4.9 19.1 7 17M17 7l2.1-2.1"
+              />
+            </svg>
+          </button>
+        </footer>
+      </aside>
+
+      <main class="view">
+        {#if nav.view === "settings"}
+          <Settings />
+        {:else}
+          <p class="muted empty">{t("home.empty")}</p>
+        {/if}
+      </main>
+    </div>
+  </div>
 {/if}
 
 <style>
-  .page {
-    width: min(100%, 44rem);
-    margin: 0 auto;
-    padding: 1.5rem;
+  .window {
+    display: flex;
+    flex-direction: column;
+    height: 100%;
+  }
+
+  .banners:empty {
+    display: none;
+  }
+
+  .banners {
+    padding: 0.75rem 1rem;
+  }
+
+  .columns {
+    display: flex;
+    flex: 1;
+    min-height: 0;
+  }
+
+  .servers {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 0.75rem;
+    width: 4.5rem;
+    padding: 0.75rem 0;
+    background: var(--bg);
+  }
+
+  .servers hr {
+    width: 2rem;
+    margin: 0;
+    border: none;
+    border-top: 2px solid var(--border);
+  }
+
+  .server {
+    display: grid;
+    place-items: center;
+    width: 3rem;
+    height: 3rem;
+    padding: 0;
+    color: var(--on-accent);
+    background: var(--accent);
+    border: none;
+    border-radius: 0.875rem;
+  }
+
+  svg {
+    width: 1.375rem;
+    height: 1.375rem;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.75;
+    stroke-linecap: round;
+    stroke-linejoin: round;
   }
 
   .panel {
-    padding: 1.25rem;
+    display: flex;
+    flex-direction: column;
+    width: 18rem;
+    min-width: 15rem;
     background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: 0.75rem;
+    border-right: 1px solid var(--border);
+  }
+
+  .panel-head {
+    padding: 1.25rem 1.25rem 0.5rem;
+  }
+
+  .panel-head h2 {
+    margin: 0;
+    font-size: 1.25rem;
+  }
+
+  .panel-head p {
+    margin: 0;
+  }
+
+  .sections {
+    display: flex;
+    flex-direction: column;
+    gap: 0.25rem;
+    padding: 0.5rem 0.75rem 0.75rem;
+    border-bottom: 1px solid var(--border);
+  }
+
+  .entry {
+    display: flex;
+    align-items: center;
+    gap: 0.75rem;
+    width: 100%;
+    padding: 0.5rem 0.625rem;
+    font-weight: 500;
+    color: var(--text-2);
+    text-align: left;
+    background: none;
+    border: none;
+  }
+
+  .entry.active {
+    color: var(--accent-text);
+    background: var(--accent-tint);
+  }
+
+  .list {
+    flex: 1;
+    overflow-y: auto;
+  }
+
+  .me {
+    display: flex;
+    align-items: center;
+    gap: 0.75rem;
+    padding: 0.75rem 1rem;
+    background: var(--raised);
+    border-top: 1px solid var(--border);
+  }
+
+  .avatar {
+    display: grid;
+    place-items: center;
+    flex: none;
+    width: 2.5rem;
+    height: 2.5rem;
+    font-weight: 700;
+    color: var(--on-accent);
+    background: var(--accent);
+    border-radius: 999px;
+  }
+
+  .who {
+    display: flex;
+    flex: 1;
+    flex-direction: column;
+    min-width: 0;
+    line-height: 1.25;
+  }
+
+  .who bdi {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .name {
+    font-weight: 600;
+  }
+
+  .gear {
+    display: grid;
+    place-items: center;
+    padding: 0.5rem;
+    color: var(--text-2);
+    background: none;
+    border: none;
+  }
+
+  .gear.active {
+    color: var(--accent-text);
+    background: var(--accent-tint);
+  }
+
+  .view {
+    flex: 1;
+    min-width: 0;
+    overflow-y: auto;
+    background: var(--bg);
+  }
+
+  .empty {
+    padding: 2rem;
   }
 </style>

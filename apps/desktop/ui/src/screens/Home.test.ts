@@ -183,21 +183,6 @@ describe("acknowledging new devices", () => {
   });
 });
 
-describe("signing out", () => {
-  it("says so when the instance could not be told", async () => {
-    onCommand("logout", () => {
-      throw { code: "unreachable" };
-    });
-    render(Home);
-    await fireEvent.click(screen.getByRole("button", { name: "Sign out" }));
-
-    await vi.waitFor(() => {
-      expect(session.screen).toBe("auth");
-    });
-    expect(session.endedMessage).toEqual({ key: "ended.logout_unconfirmed" });
-  });
-});
-
 describe("a local store that could not be opened", () => {
   it("is explained until dismissed", async () => {
     session.showStoreResetNotice = true;

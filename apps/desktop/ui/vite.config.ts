@@ -22,5 +22,8 @@ export default defineConfig({
   test: {
     // Component tests ask for jsdom with a `@vitest-environment` comment.
     environment: "node",
+    // Vitest empties the CSS it does not process, `?raw` imports included:
+    // the tests read the styles' text (contrast, excluded features).
+    css: true,
   },
 });

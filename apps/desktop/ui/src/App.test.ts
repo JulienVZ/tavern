@@ -40,4 +40,17 @@ describe("the start of the window", () => {
 
     expect(await screen.findByText("Connect to an instance")).toBeTruthy();
   });
+
+  it("shows the profile's theme before any sign-in", async () => {
+    onCommand("appearance", () => ({ theme: "light" }));
+    onCommand("startup_check", () => {
+      throw { code: "profile_in_use" };
+    });
+    render(App);
+
+    await vi.waitFor(() => {
+      expect(document.documentElement.dataset.theme).toBe("light");
+    });
+    expect(callsTo("appearance")).toHaveLength(1);
+  });
 });

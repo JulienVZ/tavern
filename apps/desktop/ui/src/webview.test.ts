@@ -32,3 +32,40 @@ describe("browser dialogs", () => {
     expect(offenders).toEqual([]);
   });
 });
+
+// Features not available in all three webviews (or not in the versions the
+// client supports): WebKitGTK and older WKWebView lack some of them.
+// `:focus` with an outline of the accent replaces `:focus-visible`;
+// dialogs trap the focus in JavaScript instead of `inert`. And no
+// `{@html}`: text is never parsed as markup.
+const EXCLUDED: [string, RegExp][] = [
+  ["inert", /\binert\b/],
+  [":has()", /:has\(/],
+  [":focus-visible", /:focus-visible/],
+  ["color-mix()", /color-mix\(/],
+  ["{@html}", /\{@html/],
+];
+
+const styles = Object.entries(
+  import.meta.glob<string>("./**/*.css", { query: "?raw", import: "default", eager: true }),
+);
+
+describe("excluded features", () => {
+  it("are recognised by the check", () => {
+    const hits = (text: string) => EXCLUDED.filter(([, pattern]) => pattern.test(text)).length;
+    expect(hits("button:focus-visible { outline: none }")).toBe(1);
+    expect(hits('<div inert>')).toBe(1);
+    expect(hits(".row:has(> input) {}")).toBe(1);
+    expect(hits("color: color-mix(in srgb, red, blue);")).toBe(1);
+    expect(hits("{@html text}")).toBe(1);
+    expect(hits("button:focus { outline: 2px solid }")).toBe(0);
+  });
+
+  it("are not used anywhere in the interface", () => {
+    expect(styles.length).toBeGreaterThan(0);
+    const offenders = [...sources, ...styles].flatMap(([path, text]) =>
+      EXCLUDED.filter(([, pattern]) => pattern.test(text)).map(([name]) => `${path}: ${name}`),
+    );
+    expect(offenders).toEqual([]);
+  });
+});

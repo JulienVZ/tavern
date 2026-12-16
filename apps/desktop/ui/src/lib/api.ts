@@ -162,9 +162,22 @@ export type ConversationState =
 export interface Outgoing {
   localId: number;
   text: string;
-  status: "sending" | "failed" | "expired";
+  /** `waiting` while the conversation sends nothing (not joined, read only). */
+  status: "sending" | "waiting" | "failed" | "expired";
   createdAtMs: number;
+  /** Why it failed, when known. */
+  failure: "refused_permanently" | "failed_transient" | null;
 }
+
+/** The kind of an alarm. */
+export type AlarmKind =
+  | "leaf"
+  | "policy"
+  | "unknown_proposal"
+  | "invalid_commit"
+  | "device_changed"
+  | "identity_changed"
+  | "own_identity_changed";
 
 /** A conversation, as this device keeps it. */
 export interface ConversationInfo {
@@ -182,12 +195,88 @@ export interface ConversationInfo {
   continuationOf: string | null;
   /** The DM that continues this one: read only, sending goes there. */
   continuedBy: string | null;
+  /** A device of a later client is in the conversation: since when. */
+  clientOutdatedSinceMs: number | null;
+  /** From when what this client cannot read yet is lost if it is not updated. */
+  messagesLostFromMs: number | null;
+  /** The retry of a conversation broken by its resyncs: `none` offers it, `failed` the recreation. */
+  resyncRetry: "none" | "trying" | "failed";
+  /** The user kept the pinned keys: the group is recreated with them. */
+  recreatePinned: boolean;
+  /** The kinds of its open alarms, those only keeping the pinned key lifts first. */
+  openAlarms: AlarmKind[];
+  unread: number;
+  /** For a DM, the other user and their names as the friend list last showed them. */
+  peerId: string | null;
+  peerHandle: string | null;
+  peerDisplayName: string | null;
+  /** In `joined`: each participant's devices in the group. */
+  memberDevices: { userId: string; devices: number }[] | null;
+}
+
+/** A conversation of the list. */
+export interface ConversationSummary {
+  conversation: ConversationInfo;
+  /** Its last row (that of the DM it continues while it has none). */
+  last: MessageRow | null;
+  /** Its unread messages and those of the DMs it continues. */
+  unread: number;
+}
+
+/** A user of the friend list. */
+export interface Friend {
+  userId: string;
+  handle: string;
+  displayName: string;
+  /** When the friendship was accepted, the request sent, or the block made. */
+  sinceMs: number;
+}
+
+export interface FriendLists {
+  friends: Friend[];
+  received: Friend[];
+  sent: Friend[];
+  blocked: Friend[];
+}
+
+export interface FriendRequestResult {
+  userId: string;
+  outcome: "request_sent" | "friends";
+}
+
+/** A device of a user, as pinned on this device. */
+export interface PinnedDevice {
+  deviceId: string;
+  pinnedAtMs: number;
+  changesSeenAtMs: number[];
+}
+
+export interface TrustEvent {
+  atMs: number;
+  kind:
+    | "identity_pinned"
+    | "verified"
+    | "identity_change_seen"
+    | "identity_change_kept"
+    | "device_change_seen"
+    | "device_change_kept"
+    | "device_pinned";
+  deviceId: string | null;
+}
+
+export type Theme = "light" | "dark" | "system";
+
+/** What the profile keeps of the interface's appearance. */
+export interface Appearance {
+  theme: Theme;
 }
 
 /** A row of a conversation, in the order of its sequence. */
 export type MessageRow = {
   seq: number;
   senderDeviceId: string | null;
+  /** The user who sent it, from the credential the engine verified. */
+  senderUserId: string | null;
   sentAtMs: number;
   localId: number | null;
 } & (
@@ -230,6 +319,24 @@ export function toCommandError(value: unknown): CommandError {
 
 const GATEWAY_EVENT = "tavern://gateway";
 const CONVERSATION_EVENT = "tavern://conversation";
+const FRIENDS_EVENT = "tavern://friends";
+const CLOCK_SKEW_EVENT = "tavern://clock_skew";
+const ACCOUNT_EVENT = "tavern://account";
+
+/** The friend list changed. */
+export function onFriendsChanged(handler: () => void): Promise<UnlistenFn> {
+  return listen(FRIENDS_EVENT, () => handler());
+}
+
+/** This device's clock is off by more than an hour from the instance's. */
+export function onClockSkew(handler: (offsetMs: number) => void): Promise<UnlistenFn> {
+  return listen<{ offsetMs: number }>(CLOCK_SKEW_EVENT, (event) => handler(event.payload.offsetMs));
+}
+
+/** The alarm of the account changed: read the account's alarms again. */
+export function onAccountChanged(handler: () => void): Promise<UnlistenFn> {
+  return listen(ACCOUNT_EVENT, () => handler());
+}
 
 export function onGatewayEvent(handler: (event: GatewayEvent) => void): Promise<UnlistenFn> {
   return listen<GatewayEvent>(GATEWAY_EVENT, (event) => handler(event.payload));
@@ -284,8 +391,53 @@ export const api = {
   /** Returns the message's local id, its place until the instance numbers it. */
   sendText: (conversationId: string, text: string) =>
     invoke<number>("send_text", { conversationId, text }),
-  messages: (conversationId: string, before: number | null, limit: number) =>
-    invoke<MessageRow[]>("messages", { conversationId, before, limit }),
+  /** Rows before `before` (the latest `limit`) or after `after` (the first `limit`); not both. */
+  messages: (
+    conversationId: string,
+    page: { before: number | null } | { after: number },
+    limit: number,
+  ) => invoke<MessageRow[]>("messages", { conversationId, ...page, limit }),
+  conversationWindow: (
+    conversationId: string,
+    page: { before: number | null } | { after: number },
+    limit: number,
+  ) =>
+    invoke<{ conversation: ConversationInfo; messages: MessageRow[] } | null>(
+      "conversation_window",
+      { conversationId, ...page, limit },
+    ),
+  conversations: () => invoke<ConversationSummary[]>("conversations"),
+  markRead: (conversationId: string, seq: number) =>
+    invoke<void>("mark_read", { conversationId, seq }),
+  retryMessage: (conversationId: string, localId: number) =>
+    invoke<void>("retry_message", { conversationId, localId }),
+  discardMessage: (conversationId: string, localId: number) =>
+    invoke<void>("discard_message", { conversationId, localId }),
+  retryConversation: (conversationId: string) =>
+    invoke<void>("retry_conversation", { conversationId }),
+  recreateConversation: (conversationId: string) =>
+    invoke<void>("recreate_conversation", { conversationId }),
+  /** Opens the DM with a friend (one per pair); returns its id. */
+  createDm: (userId: string) => invoke<string>("create_dm", { userId }),
+  friends: () => invoke<FriendLists>("friends"),
+  sendFriendRequest: (handle: string) =>
+    invoke<FriendRequestResult>("send_friend_request", { handle }),
+  acceptFriendRequest: (userId: string) => invoke<void>("accept_friend_request", { userId }),
+  /** Declines a request received, or cancels one sent. */
+  removeFriendRequest: (userId: string) => invoke<void>("remove_friend_request", { userId }),
+  removeFriend: (userId: string) => invoke<void>("remove_friend", { userId }),
+  block: (userId: string) => invoke<void>("block", { userId }),
+  unblock: (userId: string) => invoke<void>("unblock", { userId }),
+  trustQr: (userId: string) => invoke<QrMatrix>("trust_qr", { userId }),
+  userDevices: (userId: string) => invoke<PinnedDevice[]>("user_devices", { userId }),
+  trustHistory: (userId: string) => invoke<TrustEvent[]>("trust_history", { userId }),
+  /** When this device's store was reset, if not acknowledged yet. */
+  storeReset: () => invoke<number | null>("store_reset"),
+  acknowledgeStoreReset: (resetAtMs: number) =>
+    invoke<void>("acknowledge_store_reset", { resetAtMs }),
+  appearance: () => invoke<Appearance>("appearance"),
+  setAppearance: (appearance: Appearance) => invoke<void>("set_appearance", { appearance }),
+  copyText: (text: string) => invoke<void>("copy_text", { text }),
   conversation: (conversationId: string) =>
     invoke<ConversationInfo | null>("conversation", { conversationId }),
   stalled: (conversationId: string) => invoke<boolean>("stalled", { conversationId }),

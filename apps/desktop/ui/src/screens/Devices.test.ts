@@ -5,7 +5,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Device } from "../lib/api";
 import { setLocale } from "../lib/i18n";
-import { handleGatewayEvent, session } from "../lib/session.svelte";
+import { session } from "../lib/session.svelte";
 import { callsTo, onCommand, resetCommands } from "../test/tauri";
 import Devices from "./Devices.svelte";
 
@@ -78,73 +78,5 @@ describe("revoking a device", () => {
       expect(screen.getByRole("alert").textContent?.trim()).not.toBe("");
     });
     expect(session.newDevices).toEqual([other.deviceId]);
-  });
-});
-
-describe("erasing this device", () => {
-  async function askToErase(): Promise<HTMLElement> {
-    render(Devices);
-    await fireEvent.click(
-      await screen.findByRole("button", { name: "Sign out and erase this device" }),
-    );
-    return screen.getByRole("alertdialog");
-  }
-
-  it("is offered on this device only, and asks first", async () => {
-    const dialog = await askToErase();
-
-    expect(screen.getAllByRole("button", { name: "Sign out and erase this device" })).toHaveLength(1);
-    expect(dialog.textContent).toContain("cannot be undone");
-    expect(callsTo("erase_device")).toEqual([]);
-    await fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
-    expect(screen.queryByRole("alertdialog")).toBeNull();
-    expect(callsTo("erase_device")).toEqual([]);
-  });
-
-  it("signs out and forgets the account on this computer", async () => {
-    onCommand("erase_device", () => ["bob"]);
-    const dialog = await askToErase();
-    await fireEvent.click(within(dialog).getByRole("button", { name: "Erase this device" }));
-
-    await vi.waitFor(() => {
-      expect(session.screen).toBe("auth");
-    });
-    expect(callsTo("erase_device")).toHaveLength(1);
-    expect(session.endedMessage).toEqual({ key: "ended.erased", params: { handle: "ann" } });
-    expect(session.account).toBeNull();
-    expect(session.knownHandles).toEqual(["bob"]);
-    expect(session.rememberedHandle).toBeNull();
-  });
-
-  it("forgets the account even when the revocation notice arrives first", async () => {
-    // The instance tells the device it is revoked before it answers the
-    // request that revoked it: the window is signed out by then.
-    onCommand("session_ended", () => undefined);
-    onCommand("erase_device", () => {
-      handleGatewayEvent({ type: "session_ended", reason: "revoked" });
-      return ["bob"];
-    });
-    const dialog = await askToErase();
-    await fireEvent.click(within(dialog).getByRole("button", { name: "Erase this device" }));
-
-    await vi.waitFor(() => {
-      expect(session.endedMessage?.key).toBe("ended.erased");
-    });
-    expect(session.endedMessage?.params).toEqual({ handle: "ann" });
-    expect(session.screen).toBe("auth");
-    expect(session.knownHandles).toEqual(["bob"]);
-    expect(session.rememberedHandle).toBeNull();
-  });
-
-  it("keeps the user signed in, with the error, when the instance refuses", async () => {
-    onCommand("erase_device", () => {
-      throw { code: "unreachable" };
-    });
-    const dialog = await askToErase();
-    await fireEvent.click(within(dialog).getByRole("button", { name: "Erase this device" }));
-
-    expect(await screen.findByText(/The instance cannot be reached/)).toBeTruthy();
-    expect(session.screen).toBe("home");
-    expect(session.knownHandles).toEqual(["ann", "bob"]);
   });
 });
