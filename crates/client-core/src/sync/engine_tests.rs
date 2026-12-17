@@ -1479,3 +1479,47 @@ async fn a_try_while_another_waits_hands_over_flush() {
     assert_eq!(waiting(Retry::Commit), None);
     stop(running.engine).await;
 }
+
+/// Manual check of task 12: a DM becomes read only as soon as the
+/// friendship ends, on the side that ends it as on the other, before
+/// anything is sent there: the engine reads the list again on every change
+/// of the friendship, not only on a new one.
+#[tokio::test(start_paused = true)]
+async fn a_friendship_ended_makes_the_dm_read_only_at_once() {
+    for relation in [
+        crate::gateway::Relation::None,
+        crate::gateway::Relation::Blocked,
+    ] {
+        let dm = Dm::new().await;
+        joined(&dm).await;
+        let instance = FakeInstance::of(&dm);
+        *instance.conversations.lock().unwrap() = vec![dm.listed().await];
+        let running = start(&dm, &instance);
+        running.gateway.send(connected(9)).await.unwrap();
+        until("the pass", || async { heartbeats(&instance) >= 1 }).await;
+        assert!(!kept_conversation(&dm).await.unwrap().read_only);
+
+        // The instance lists the DM read only once the friendship ended.
+        instance.conversations.lock().unwrap()[0].read_only = true;
+        running
+            .gateway
+            .send(GatewayEvent::FriendshipChanged {
+                user_id: dm.bob.user_id,
+                relation,
+            })
+            .await
+            .unwrap();
+        until("read only", || async {
+            kept_conversation(&dm).await.unwrap().read_only
+        })
+        .await;
+        // The window is told, to read the conversation again.
+        let mut running = running;
+        let mut told = false;
+        while let Ok(event) = running.events.try_recv() {
+            told |= event == SyncEvent::Conversation(CONVERSATION);
+        }
+        assert!(told, "the conversation's event after {relation:?}");
+        stop(running.engine).await;
+    }
+}

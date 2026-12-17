@@ -1411,3 +1411,41 @@ async fn a_dead_dm_between_former_friends_waits_for_the_friendship() {
     alice_sync.stop().await;
     bob_sync.stop().await;
 }
+
+/// Manual check of task 12: a friendship ended makes the DM read only at
+/// once on both sides, before anything is written there, and a device away
+/// at that moment sees it at its next connection; friends again, it is
+/// open again.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL"]
+async fn a_friendship_ended_makes_the_dm_read_only_on_both_sides() {
+    async fn read_only(running: &Running, conversation: Uuid, expected: bool) {
+        until("the read-only flag", Duration::from_secs(10), || async {
+            running
+                .sync
+                .conversation(conversation)
+                .await
+                .unwrap()
+                .is_some_and(|view| view.read_only == expected)
+        })
+        .await;
+    }
+    let server = Server::spawn().await;
+    let (alice, bob, alice_sync, bob_sync, conversation) = joined_dm(&server).await;
+    alice.client.remove_friend(bob.user_id()).await.unwrap();
+    read_only(&alice_sync, conversation, true).await;
+    read_only(&bob_sync, conversation, true).await;
+
+    befriend(&alice, &bob).await;
+    read_only(&alice_sync, conversation, false).await;
+    read_only(&bob_sync, conversation, false).await;
+
+    // Bob away when the friendship ends: read only at his next connection.
+    bob_sync.stop().await;
+    alice.client.remove_friend(bob.user_id()).await.unwrap();
+    read_only(&alice_sync, conversation, true).await;
+    let bob_sync = start(&bob).await;
+    read_only(&bob_sync, conversation, true).await;
+    alice_sync.stop().await;
+    bob_sync.stop().await;
+}

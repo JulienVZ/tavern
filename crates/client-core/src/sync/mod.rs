@@ -2034,6 +2034,16 @@ async fn handle_events<I: Instance>(
                 }
                 shared.tell(SyncEvent::Gateway(event));
             }
+            // A friendship ended, or a block: the list says which DM is read
+            // only now, on both sides, before anything is written there
+            // (manual check of task 12).
+            GatewayEvent::FriendshipChanged { .. } => {
+                let again = Arc::clone(shared);
+                spawn(shared, async move {
+                    list(&again).await;
+                });
+                shared.tell(SyncEvent::Gateway(event));
+            }
             // Nothing more of this instance is taken in (task 10c, M2).
             GatewayEvent::InstanceWentBack { .. } => {
                 shared.went_back.store(true, Ordering::Release);
