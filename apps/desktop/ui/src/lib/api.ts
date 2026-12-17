@@ -40,6 +40,14 @@ export interface InstanceProbe {
   deviceRevoked: boolean;
 }
 
+/** What the shell did once the instance ended the session. */
+export interface SessionEnded {
+  /** The device was revoked: its keys and local store are erased. */
+  deviceRevoked: boolean;
+  /** Accounts still known on this computer for this instance. */
+  knownHandles: string[];
+}
+
 export type PasswordIssue = "too_short" | "too_long" | "too_guessable";
 
 export interface PasswordStrength {
@@ -385,7 +393,7 @@ export const api = {
   logout: () => invoke<void>("logout"),
   /** Returns the accounts still known on this computer. */
   eraseDevice: () => invoke<string[]>("erase_device"),
-  sessionEnded: () => invoke<void>("session_ended"),
+  sessionEnded: () => invoke<SessionEnded>("session_ended"),
   account: () => invoke<Account>("account"),
   devices: () => invoke<Device[]>("devices"),
   revokeDevice: (deviceId: string) => invoke<void>("revoke_device", { deviceId }),

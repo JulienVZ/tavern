@@ -144,6 +144,23 @@ export function erased(handle: string, remaining: string[]): void {
 }
 
 /** Reacts to a notification from the gateway. */
+/**
+ * Once signed out after the instance ended the session: the shell asks why
+ * and, for a revoked device, erases it. The accounts of this computer are
+ * read again, and the message names the revocation once it is known.
+ */
+function forgetEndedSession(): void {
+  void api
+    .sessionEnded()
+    .then((ended) => {
+      session.knownHandles = ended.knownHandles;
+      if (ended.deviceRevoked && session.endedMessage?.key === "ended.invalid") {
+        session.endedMessage = { key: "ended.revoked" };
+      }
+    })
+    .catch(() => undefined);
+}
+
 export function handleGatewayEvent(event: GatewayEvent): void {
   switch (event.type) {
     case "connected":
@@ -176,8 +193,8 @@ export function handleGatewayEvent(event: GatewayEvent): void {
       session.instanceWentBack = true;
       break;
     case "session_ended":
-      void api.sessionEnded().catch(() => undefined);
       signedOut(`ended.${event.reason}`);
+      forgetEndedSession();
       break;
     case "reload":
       session.reloads += 1;
@@ -212,8 +229,8 @@ export async function guarded<T>(
       session.offline = true;
     }
     if (error.code === "session_ended" || error.code === "not_signed_in") {
-      void api.sessionEnded().catch(() => undefined);
       signedOut("ended.invalid");
+      forgetEndedSession();
     }
     return { ok: false, error };
   }

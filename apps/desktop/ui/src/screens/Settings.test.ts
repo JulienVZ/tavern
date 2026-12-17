@@ -200,7 +200,7 @@ describe("erasing this device", () => {
   it("forgets the account even when the revocation notice arrives first", async () => {
     // The instance tells the device it is revoked before it answers the
     // request that revoked it: the window is signed out by then.
-    onCommand("session_ended", () => undefined);
+    onCommand("session_ended", () => ({ deviceRevoked: true, knownHandles: ["bob"] }));
     onCommand("erase_device", () => {
       handleGatewayEvent({ type: "session_ended", reason: "revoked" });
       return ["bob"];

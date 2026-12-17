@@ -512,7 +512,8 @@ const en = {
     "This is your new recovery key. The previous one no longer works. It is shown only now.",
   "recoverykey.done": "I have saved it",
 
-  "ended.revoked": "This device was signed out.",
+  "ended.revoked":
+    "This device was revoked from another device. Its keys and local data were erased from this computer. Signing in again will add it as a new device, without history.",
   "ended.credentials_changed": "Your password was changed on another device. Sign in again.",
   "ended.account_disabled": "Your account was disabled by an administrator.",
   "ended.invalid": "Your session expired. Sign in again.",
@@ -561,7 +562,7 @@ const en = {
   "error.too_many_devices":
     "This account already has 10 devices. Revoke one from another device first.",
   "error.device_revoked":
-    "The instance no longer knows this device: it was revoked from another device, or the instance was restored from a backup older than this device. Sign in again to add it as a new device.",
+    "The instance no longer knows this device: it was revoked from another device, or the instance was restored from a backup older than this device. Its keys and local data were erased from this computer. Sign in again to add it as a new device.",
   "error.session_ended": "Your session ended. Sign in again.",
   "error.forbidden": "You are not allowed to do this.",
   "error.invalid_argument": "The instance refused this request.",
@@ -1120,7 +1121,8 @@ const fr: Catalogue = {
     "Voici votre nouvelle clé de récupération. La précédente ne fonctionne plus. Elle n'est affichée que maintenant.",
   "recoverykey.done": "Je l'ai conservée",
 
-  "ended.revoked": "Cet appareil a été déconnecté.",
+  "ended.revoked":
+    "Cet appareil a été révoqué depuis un autre appareil. Ses clés et ses données locales ont été effacées de cet ordinateur. Vous reconnecter l'ajoutera comme nouvel appareil, sans historique.",
   "ended.credentials_changed":
     "Votre mot de passe a été modifié sur un autre appareil. Reconnectez-vous.",
   "ended.account_disabled": "Votre compte a été désactivé par un administrateur.",
@@ -1171,7 +1173,7 @@ const fr: Catalogue = {
   "error.too_many_devices":
     "Ce compte a déjà 10 appareils. Révoquez-en un depuis un autre appareil.",
   "error.device_revoked":
-    "L'instance ne connaît plus cet appareil : il a été révoqué depuis un autre appareil, ou l'instance a été restaurée depuis une sauvegarde antérieure à cet appareil. Reconnectez-vous pour l'ajouter comme nouvel appareil.",
+    "L'instance ne connaît plus cet appareil : il a été révoqué depuis un autre appareil, ou l'instance a été restaurée depuis une sauvegarde antérieure à cet appareil. Ses clés et ses données locales ont été effacées de cet ordinateur. Reconnectez-vous pour l'ajouter comme nouvel appareil.",
   "error.session_ended": "Votre session est terminée. Reconnectez-vous.",
   "error.forbidden": "Vous n'êtes pas autorisé à faire cela.",
   "error.invalid_argument": "L'instance a refusé cette demande.",

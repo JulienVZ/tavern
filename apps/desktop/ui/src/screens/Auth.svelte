@@ -103,6 +103,12 @@
         password = "";
         session.ownKeyPinWrong = session.signingIn;
       } else {
+        if (failure.code === "device_revoked") {
+          // The core forgot this device, its keys and its local store: the
+          // account is no longer one of this computer's.
+          const forgotten = session.signingIn;
+          session.knownHandles = session.knownHandles.filter((known) => known !== forgotten);
+        }
         error = failure;
       }
     } finally {

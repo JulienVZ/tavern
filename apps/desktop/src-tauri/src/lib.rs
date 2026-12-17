@@ -671,15 +671,33 @@ async fn erase_device(app: AppHandle, shell: State<'_, Shell>) -> Result<Vec<Str
     }
 }
 
-/// Forgets the local session after the instance ended it.
+/// After the instance ended the session: asks why, and forgets the device
+/// with its keys and local store if it was revoked, or only the session.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionEndedView {
+    device_revoked: bool,
+    known_handles: Vec<String>,
+}
+
+/// Forgets the local session after the instance ended it, the device too
+/// if it was revoked (the REST API can answer before the gateway tells it).
 #[tauri::command]
-async fn session_ended(shell: State<'_, Shell>) -> Result<()> {
+async fn session_ended(shell: State<'_, Shell>) -> Result<SessionEndedView> {
     let mut session = shell.session.lock().await;
     session.stop_sync().await;
+    let mut device_revoked = false;
     if let Some(client) = session.client.take() {
-        client.forget_session()?;
+        device_revoked = client.session_ended().await? == Some(SessionEnd::Revoked);
     }
-    Ok(())
+    let known_handles = match session.instance.as_ref() {
+        Some(instance) => known_handles(instance)?,
+        None => Vec::new(),
+    };
+    Ok(SessionEndedView {
+        device_revoked,
+        known_handles,
+    })
 }
 
 // --- Account ------------------------------------------------------------------------

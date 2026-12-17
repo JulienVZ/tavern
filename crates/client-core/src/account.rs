@@ -1286,6 +1286,22 @@ impl Client {
         }
     }
 
+    /// After the instance ended this session (`ClientError::SessionEnded`
+    /// from the REST API, which never says why): asks the gateway why
+    /// (minor 10). A revoked device is forgotten with its keys and its local
+    /// store, as if the gateway had told it first; any other end only signs
+    /// it out, the device kept. The engine must be stopped first.
+    pub async fn session_ended(&self) -> Result<Option<SessionEnd>, ClientError> {
+        let url = self.instance.instance().gateway_url()?;
+        let reason = crate::gateway::ended_session_reason(&url, &self.session_token).await;
+        if reason == Some(SessionEnd::Revoked) {
+            self.forget_revoked_device().await?;
+        } else {
+            self.forget_session()?;
+        }
+        Ok(reason)
+    }
+
     /// Closes the local store, and removes the session token and the store
     /// key from the record, keeping the device key. Also used when the
     /// instance ended the session.

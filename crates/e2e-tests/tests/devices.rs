@@ -13,7 +13,9 @@
 use std::path::PathBuf;
 
 use tavern_client_core::local::{DATABASE_FILE, StoreInfo, UNREADABLE_FILE};
-use tavern_client_core::{Client, ClientError, InstanceClient, LoginStep, NewAccount, SignedIn};
+use tavern_client_core::{
+    Client, ClientError, InstanceClient, LoginStep, NewAccount, SessionEnd, SignedIn,
+};
 use tavern_e2e_tests::{PASSWORD, Server, random_handle};
 use uuid::Uuid;
 
@@ -378,4 +380,74 @@ async fn a_device_revoked_while_signed_out_is_forgotten_at_sign_in() {
     assert!(!laptop_store.exists());
     let next = sign_in(&laptop, &account.handle, PASSWORD).await;
     assert!(next.new_device && !next.store_reset);
+}
+
+/// Manual check of task 12: a device revoked while its application is
+/// closed, signed in (its session kept, its engine stopped as when the
+/// window closes), learns of it at the next start: its keys and local store
+/// are erased, the reason is known, and the next sign-in enrols this
+/// computer as a new device.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL"]
+async fn a_device_revoked_while_closed_is_erased_at_the_next_start() {
+    let server = Server::spawn().await;
+    let laptop = server.new_computer();
+    let account = register(&server, &laptop, "closed").await;
+    let on_laptop = sign_in(&laptop, &account.handle, PASSWORD).await.client;
+    let laptop_device = on_laptop.device_id();
+    let laptop_store = store_dir(&on_laptop);
+    // It ran, then its window closed: the engine stops, the session stays.
+    let (sync, mut events) = on_laptop.start_sync().await.unwrap();
+    assert!(matches!(
+        tavern_e2e_tests::next_event(&mut events).await,
+        tavern_client_core::GatewayEvent::Connected { .. }
+    ));
+    sync.stop().await;
+    drop(on_laptop);
+
+    let on_desktop = sign_in(&server.new_computer(), &account.handle, PASSWORD)
+        .await
+        .client;
+    on_desktop.revoke_device(laptop_device).await.unwrap();
+
+    // The next start.
+    let error = laptop.resume().await.unwrap_err();
+    assert!(matches!(error, ClientError::DeviceRevoked), "{error:?}");
+    assert!(laptop.known_accounts().unwrap().accounts.is_empty());
+    assert!(!laptop_store.exists(), "its local store is erased");
+    assert!(laptop.resume().await.unwrap().is_none());
+    let next = sign_in(&laptop, &account.handle, PASSWORD).await;
+    assert!(next.new_device && !next.store_reset);
+    assert_ne!(next.client.device_id(), laptop_device);
+}
+
+/// Manual check of task 12: a window that learns from the REST API that its
+/// session ended, before the gateway told why, asks why: a revoked device
+/// erases its keys and its local store instead of keeping them signed out.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL"]
+async fn a_session_ended_by_a_revocation_erases_the_device() {
+    let server = Server::spawn().await;
+    let laptop = server.new_computer();
+    let account = register(&server, &laptop, "ended").await;
+    let on_laptop = sign_in(&laptop, &account.handle, PASSWORD).await.client;
+    let laptop_device = on_laptop.device_id();
+    let laptop_store = store_dir(&on_laptop);
+    let on_desktop = sign_in(&server.new_computer(), &account.handle, PASSWORD)
+        .await
+        .client;
+    on_desktop.revoke_device(laptop_device).await.unwrap();
+    assert!(matches!(
+        on_laptop.devices().await,
+        Err(ClientError::SessionEnded)
+    ));
+
+    assert_eq!(
+        on_laptop.session_ended().await.unwrap(),
+        Some(SessionEnd::Revoked)
+    );
+    assert!(laptop.known_accounts().unwrap().accounts.is_empty());
+    assert!(!laptop_store.exists(), "its local store is erased");
+    let next = sign_in(&laptop, &account.handle, PASSWORD).await;
+    assert!(next.new_device);
 }

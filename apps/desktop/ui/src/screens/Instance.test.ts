@@ -77,7 +77,7 @@ describe("connecting to an instance", () => {
     await vi.waitFor(() => {
       expect(session.screen).toBe("auth");
     });
-    expect(session.endedMessage).toEqual({ key: "error.device_revoked" });
+    expect(session.endedMessage).toEqual({ key: "ended.revoked" });
   });
 
   it("shows why the local store cannot be opened", async () => {

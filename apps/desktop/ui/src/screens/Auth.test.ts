@@ -114,6 +114,48 @@ describe("a sign-in that the keys of the account stop", () => {
   });
 });
 
+describe("a device the instance no longer knows", () => {
+  it("is forgotten from the list, says why, and the next sign-in enrols a new device", async () => {
+    let refused = true;
+    onCommand("login", () => {
+      if (refused) {
+        refused = false;
+        throw { code: "device_revoked" };
+      }
+      return {
+        status: "signed_in",
+        account: { ...ACCOUNT, handle: "ann" },
+        newDevice: true,
+        storeReset: false,
+        deviceRevoked: false,
+      };
+    });
+    render(Auth);
+    await fireEvent.input(screen.getByLabelText("Password"), {
+      target: { value: "tournesol-vexant-42-brume" },
+    });
+    await fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("revoked from another device");
+    expect(alert.textContent).toContain("erased from this computer");
+    // The core forgot the device: the account is no longer offered as one.
+    expect(session.knownHandles).toEqual(["bob"]);
+    expect(screen.queryByRole("button", { name: "@ann" })).toBeNull();
+    expect(screen.queryByText(/already a device of this account/)).toBeNull();
+
+    await fireEvent.input(screen.getByLabelText("Password"), {
+      target: { value: "tournesol-vexant-42-brume" },
+    });
+    await fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+    await vi.waitFor(() => {
+      expect(session.screen).toBe("home");
+    });
+    expect(callsTo("login")).toHaveLength(2);
+    expect(session.knownHandles).toEqual(["bob", "ann"]);
+  });
+});
+
 describe("a device that pinned another key for its own account", () => {
   async function signInStranded(): Promise<HTMLElement> {
     onCommand("login", () => {
