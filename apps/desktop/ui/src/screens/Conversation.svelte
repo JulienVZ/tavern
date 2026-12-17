@@ -553,7 +553,11 @@
             <li class="message own">
               <p class="bubble">{entry.text}</p>
               <span class="time">
-                {entry.status === "sending" ? t("conversation.sending") : t("conversation.waiting")}
+                {entry.status === "waiting"
+                  ? t("conversation.waiting")
+                  : session.offline
+                    ? t("conversation.offline")
+                    : t("conversation.sending")}
               </span>
             </li>
           {:else}

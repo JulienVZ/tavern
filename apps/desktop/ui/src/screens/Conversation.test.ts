@@ -27,6 +27,7 @@ beforeEach(() => {
   forgetConversations();
   setLocale("en");
   session.screen = "home";
+  session.offline = false;
   session.account = {
     userId: ME,
     deviceId: "00000000-0000-7000-8000-0000000000d1",
@@ -247,6 +248,21 @@ describe("a message of this device", () => {
       expect(screen.getByText("on its way").closest("li")?.textContent).toContain("· sent");
     });
     expect(screen.getAllByText("on its way")).toHaveLength(1);
+  });
+
+  it("waits for the connection while the instance cannot be reached, then is sent", async () => {
+    session.offline = true;
+    shown = info({
+      outgoing: [{ localId: 9, text: "later", status: "sending", createdAtMs: at, failure: null }],
+    });
+    await open();
+    const line = screen.getByText("later").closest("li") as HTMLElement;
+    expect(line.textContent).toContain("waiting for the connection");
+    expect(line.textContent).not.toContain("sending…");
+    session.offline = false;
+    await vi.waitFor(() => {
+      expect(line.textContent).toContain("sending…");
+    });
   });
 
   it("failed: says why, retries", async () => {

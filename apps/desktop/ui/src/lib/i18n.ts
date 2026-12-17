@@ -48,6 +48,7 @@ const en = {
   "conversation.start": "The beginning of this conversation on this device.",
   "conversation.sent": "{time} · sent",
   "conversation.sending": "sending…",
+  "conversation.offline": "waiting for the connection",
   "conversation.waiting": "waiting (conversation blocked)",
   "conversation.not_sent": "Not sent",
   "conversation.expired":
@@ -643,6 +644,7 @@ const fr: Catalogue = {
   "conversation.start": "Début de cette conversation sur cet appareil.",
   "conversation.sent": "{time} · envoyé",
   "conversation.sending": "envoi…",
+  "conversation.offline": "en attente de la connexion",
   "conversation.waiting": "en attente (conversation bloquée)",
   "conversation.not_sent": "Non envoyé",
   "conversation.expired":
