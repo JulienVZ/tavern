@@ -46,7 +46,9 @@ jobs:
     runs-on: ubuntu-24.04
     services:
       postgres:
-        image: postgres:18-alpine
+        # Docker Hub's image through Google's public mirror: Docker Hub
+        # refuses the shared runners' anonymous pulls too often (429).
+        image: mirror.gcr.io/library/postgres:18-alpine
         env:
           POSTGRES_USER: tavern
           POSTGRES_PASSWORD: tavern
@@ -271,7 +273,24 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # The deployment's Docker Hub images (PostgreSQL, LiveKit, Caddy)
+      # through Google's public mirror, Docker Hub kept as the fallback.
+      # First: restarting the daemon would stop the builder below.
+      - name: Pull Docker Hub images through mirror.gcr.io
+        run: |
+          sudo sh -c 'f=/etc/docker/daemon.json; [ -s "$f" ] || echo "{}" > "$f"
+            jq ". + {\"registry-mirrors\": [\"https://mirror.gcr.io\"]}" "$f" > "$f.new"
+            mv "$f.new" "$f"'
+          sudo systemctl restart docker
+          docker info --format '{{json .RegistryConfig.Mirrors}}' | grep -q 'mirror.gcr.io'
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          # Docker Hub images through Google's public mirror: Docker Hub
+          # refuses the shared runners' anonymous pulls too often (429).
+          driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1
+          buildkitd-config-inline: |
+            [registry."docker.io"]
+              mirrors = ["mirror.gcr.io"]
       - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         env:
           # No build record artefact (.dockerbuild) in the run's artefacts.
