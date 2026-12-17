@@ -187,6 +187,7 @@
   }
 
   .card-block {
+    min-width: 20rem;
     padding: 1.5rem;
     background: var(--surface);
     border: 1px solid var(--border);
@@ -205,7 +206,7 @@
 
   .themes {
     display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(8.5rem, 1fr));
     gap: 0.75rem;
   }
 
@@ -331,12 +332,16 @@
   }
 
   dt {
+    flex: none;
     color: var(--text-2);
   }
 
+  /* A long handle or instance wraps instead of leaving the card. */
   dd {
+    min-width: 0;
     margin: 0;
     font-weight: 600;
+    overflow-wrap: anywhere;
   }
 
   .strong {

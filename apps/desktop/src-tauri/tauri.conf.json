@@ -15,8 +15,8 @@
         "title": "Tavern",
         "width": 1100,
         "height": 720,
-        "minWidth": 480,
-        "minHeight": 360
+        "minWidth": 940,
+        "minHeight": 600
       }
     ],
     "security": {

@@ -81,19 +81,22 @@
 </div>
 
 <style>
+  /* One line: scrolled sideways when the window is too narrow for it. */
   .tabs {
     display: flex;
-    flex-wrap: wrap;
-    gap: 0.5rem;
+    gap: 0.25rem;
+    overflow-x: auto;
     margin-bottom: 1rem;
     border-bottom: 1px solid var(--border);
   }
 
   .tab {
     display: flex;
+    flex: none;
     align-items: center;
     gap: 0.5rem;
-    padding: 0.625rem 1rem;
+    padding: 0.625rem 0.875rem;
+    white-space: nowrap;
     font-weight: 500;
     color: var(--text-2);
     background: none;

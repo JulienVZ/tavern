@@ -171,11 +171,17 @@
 
 <div class="trust">
   <header class="head">
-    <button id="trust-back-{id}" class="link back" type="button" onclick={() => closeTrust(id)}>
+    <button
+      id="trust-back-{id}"
+      class="link back"
+      type="button"
+      title={t("trust.back", { name })}
+      onclick={() => closeTrust(id)}
+    >
       <span aria-hidden="true">‹</span>
       {t("trust.back", { name })}
     </button>
-    <h1>{t("trust.title", { name })}</h1>
+    <h1 title={t("trust.title", { name })}>{t("trust.title", { name })}</h1>
   </header>
 
   <div class="body stack">
@@ -347,6 +353,15 @@
     border-bottom: 1px solid var(--border);
   }
 
+  /* A long name ends with an ellipsis, in full on hover. */
+  .head h1,
+  .back {
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
   .head h1 {
     margin: 0;
     font-size: 1.125rem;
@@ -410,12 +425,15 @@
   .number-text {
     flex: 1;
     min-width: 18rem;
+    overflow-wrap: anywhere;
   }
 
   .number {
     display: grid;
-    grid-template-columns: repeat(4, max-content);
-    gap: 0.5rem 2.5rem;
+    /* Four groups a line, fewer when narrow: never cut. */
+    grid-template-columns: repeat(auto-fit, minmax(4.5rem, max-content));
+    gap: 0.5rem 1.5rem;
+    max-width: 25.5rem;
     margin: 0;
     padding: 1rem 1.5rem;
     font-family: ui-monospace, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;

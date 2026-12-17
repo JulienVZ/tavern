@@ -217,8 +217,8 @@
           <li class="person">
             <span class="avatar" aria-hidden="true">{initial(user.displayName)}</span>
             <span class="who">
-              <bdi class="name">{user.displayName}</bdi>
-              <span class="muted small">
+              <bdi class="name" title={user.displayName}>{user.displayName}</bdi>
+              <span class="muted small" title="@{user.handle}">
                 <bdi>@{user.handle}</bdi> · {t(sinceKey[tab], { date: formatDate(user.sinceMs) })}
               </span>
             </span>
@@ -320,12 +320,20 @@
     line-height: 1.3;
   }
 
+  /* A long name or handle ends with an ellipsis, in full on hover. */
+  .who > * {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
   .name {
     font-weight: 600;
   }
 
   .actions {
     display: flex;
+    flex: none;
     flex-wrap: wrap;
     gap: 0.5rem;
   }

@@ -435,9 +435,9 @@
   <header class="head">
     <span class="avatar" aria-hidden="true">{initial(name)}</span>
     <div class="who">
-      <h1><bdi>{name}</bdi></h1>
+      <h1 title={name}><bdi>{name}</bdi></h1>
       {#if info !== null && info.peerHandle !== null}
-        <p class="muted small">
+        <p class="muted small" title="@{info.peerHandle}">
           <bdi>@{info.peerHandle}</bdi>{#if devices !== null}{` · ${
               devices === 1
                 ? t("conversation.devices.one")
@@ -740,6 +740,14 @@
     flex: none;
     align-items: center;
     gap: 0.375rem;
+  }
+
+  /* A long name or handle ends with an ellipsis, in full on hover. */
+  .head h1,
+  .head .who p {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .head h1 {
