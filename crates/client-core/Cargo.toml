@@ -56,5 +56,14 @@ tempfile.workspace = true
 tavern-crypto = { workspace = true, features = ["test-support"] }
 # A simulated clock for the tests of timers.
 tokio = { workspace = true, features = ["test-util"] }
+# The measurement tools (examples).
+anyhow.workspace = true
+
+# Fills a test profile's store for a measurement of memory (never a real
+# profile); needs the test-only feature.
+[[example]]
+name = "fill_store"
+required-features = ["test-faults"]
+
 [lints]
 workspace = true

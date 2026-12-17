@@ -250,6 +250,31 @@ impl InstanceClient {
         Ok((opened.store, opened.reset))
     }
 
+    /// Measurements only: the local store of the account last signed in on
+    /// this profile, opened with the key its record keeps, without the
+    /// instance; with its directory, the user and the device.
+    #[cfg(feature = "test-faults")]
+    pub(crate) async fn open_last_store_offline(
+        &self,
+    ) -> Result<(LocalStore, std::path::PathBuf, Uuid, Uuid), ClientError> {
+        let device = self
+            .records
+            .last_device()?
+            .ok_or_else(|| ClientError::Store("no account on this profile".to_owned()))?;
+        let store_key = device
+            .store_key
+            .as_ref()
+            .and_then(|key| Secret::<32>::from_slice(key.as_slice()))
+            .ok_or_else(|| {
+                ClientError::Store("signed out: sign in once in the window".to_owned())
+            })?;
+        let directory = self.account_directory(device.user_id).0;
+        let (local, _) = self
+            .open_local_store(&device, &Arc::new(store_key), false)
+            .await?;
+        Ok((local, directory, device.user_id, device.device_id))
+    }
+
     /// Deletes an account's local store from this computer, after its device
     /// was revoked: nothing can open it any more. A failure is only logged:
     /// the files are unreadable, and the next new store replaces them.

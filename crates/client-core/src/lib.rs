@@ -44,4 +44,6 @@ pub use sync::{
     UserNameView, UserTrustView,
 };
 #[cfg(feature = "test-faults")]
+pub mod measure;
+#[cfg(feature = "test-faults")]
 pub use sync::{CommitSent, CrashPoint, FaultCommit, MessageSent};
