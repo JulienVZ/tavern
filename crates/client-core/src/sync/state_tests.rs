@@ -2246,3 +2246,38 @@ fn a_pass_tries_again_what_waits_for_an_update() {
         Step::stay(&joined)
     );
 }
+
+/// Manual check of task 12 (ADR 0006): a device that joins after the start
+/// of a conversation it never read holds it from its join, which its
+/// history says; a device that read it before, or joined at its creation,
+/// does not.
+#[test]
+fn a_device_added_later_holds_the_conversation_from_its_join() {
+    let welcome = |joined_seq| Trigger::WelcomeJoined {
+        joined_seq,
+        generation: 0,
+    };
+    let mut new_device = Conversation::new(Uuid::from_u128(1), State::AwaitingWelcome, NOW_MS);
+    assert_eq!(new_device.cursor, 0);
+    let joined = step(&new_device, None, context(), welcome(9));
+    assert_eq!(joined.conversation.history_from, 9);
+    let at_creation = step(&new_device, None, context(), welcome(1));
+    assert_eq!(at_creation.conversation.history_from, 0);
+    let member = in_state(State::Outside);
+    assert_eq!(
+        step(&member, None, context(), welcome(40))
+            .conversation
+            .history_from,
+        0
+    );
+
+    // By external commit: a new device, then one that was a member.
+    new_device.state = State::Joining;
+    let joined = step(&new_device, Some(CommitKind::Join), context(), accepted(12));
+    assert_eq!(joined.conversation.state, State::Joined);
+    assert_eq!(joined.conversation.history_from, 12);
+    let back = in_state(State::Joining);
+    let joined = step(&back, Some(CommitKind::Join), context(), accepted(12));
+    assert_eq!(joined.conversation.history_from, 0);
+    assert!(joined.actions.contains(&WriteGap));
+}

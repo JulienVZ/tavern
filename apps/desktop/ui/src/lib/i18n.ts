@@ -46,6 +46,8 @@ const en = {
   "conversation.newer": "Later messages",
   "conversation.new_messages": "New messages",
   "conversation.start": "The beginning of this conversation on this device.",
+  "conversation.history_unavailable":
+    "Messages from before this device was added are not available here.",
   "conversation.sent": "{time} · sent",
   "conversation.sending": "sending…",
   "conversation.offline": "waiting for the connection",
@@ -643,6 +645,8 @@ const fr: Catalogue = {
   "conversation.newer": "Messages plus récents",
   "conversation.new_messages": "Nouveaux messages",
   "conversation.start": "Début de cette conversation sur cet appareil.",
+  "conversation.history_unavailable":
+    "Les messages antérieurs à l'ajout de cet appareil ne sont pas disponibles ici.",
   "conversation.sent": "{time} · envoyé",
   "conversation.sending": "envoi…",
   "conversation.offline": "en attente de la connexion",

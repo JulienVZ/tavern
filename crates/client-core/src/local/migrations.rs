@@ -491,6 +491,15 @@ const V11_INTERFACE: &str = "
     ) STRICT, WITHOUT ROWID;
 ";
 
+const V12_HISTORY_FROM: &str = "
+    -- The number from which this device holds a conversation it joined
+    -- after its start without having read it before (a device added
+    -- later): the messages before it are not available here, which the
+    -- view says. 0 otherwise, and for every conversation joined before.
+    ALTER TABLE conversations ADD COLUMN history_from_seq INTEGER NOT NULL DEFAULT 0
+        CHECK (history_from_seq >= 0);
+";
+
 pub(super) const MIGRATIONS: &[&str] = &[
     V1_STORE_INFO,
     V2_MLS,
@@ -503,6 +512,7 @@ pub(super) const MIGRATIONS: &[&str] = &[
     V9_DM_PEERS,
     V10_TRUST,
     V11_INTERFACE,
+    V12_HISTORY_FROM,
 ];
 
 /// The schema version this client writes.

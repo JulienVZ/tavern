@@ -33,6 +33,7 @@ export function info(overrides: Partial<ConversationInfo> = {}): ConversationInf
       { userId: ME, devices: 1 },
       { userId: BOB, devices: 2 },
     ],
+    historyFromSeq: 0,
     ...overrides,
   };
 }

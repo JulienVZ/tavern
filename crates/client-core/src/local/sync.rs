@@ -232,6 +232,11 @@ pub(crate) struct Conversation {
     /// (task 11, C1): no generation up to it is joined again; a recreation
     /// with the pinned keys, or a later generation, follows.
     pub(crate) recreate_pinned: Option<u64>,
+    /// The number from which this device holds the conversation, when it
+    /// joined after its start without having read it before (a device
+    /// added later: what came before is not available here, ADR 0006); 0
+    /// otherwise.
+    pub(crate) history_from: u64,
 }
 
 /// Since when a conversation waits for an update of the client (issue #13).
@@ -269,6 +274,7 @@ impl Conversation {
             left: None,
             client_outdated: None,
             recreate_pinned: None,
+            history_from: 0,
         }
     }
 }
@@ -295,7 +301,8 @@ const CONVERSATION_COLUMNS: &str = "conversation_id, state, removal_seq, broken_
     created_at_ms, recreation_requested, creations_reset_at_ms, recreation_target, \
     recreation_cause, recreation_not_before_ms, recreation_old_read, resync_retry, \
     sent_since_update, continuation_of, left_generation, left_cause, \
-    client_outdated_since_ms, client_outdated_from_ms, recreate_pinned, alarm_generation";
+    client_outdated_since_ms, client_outdated_from_ms, recreate_pinned, alarm_generation, \
+    history_from_seq";
 
 fn conversation_row(row: &Row<'_>) -> rusqlite::Result<Conversation> {
     let id: Vec<u8> = row.get(0)?;
@@ -377,6 +384,7 @@ fn conversation_row(row: &Row<'_>) -> rusqlite::Result<Conversation> {
             (false, None) => None,
             _ => return Err(rusqlite::Error::InvalidQuery),
         },
+        history_from: unsigned(row.get(32)?)?,
     })
 }
 
@@ -436,7 +444,7 @@ pub(crate) fn put_conversation(
                 "INSERT INTO conversations ({CONVERSATION_COLUMNS}, updated_at_ms) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, \
                          ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, \
-                         ?30, ?31, ?32, ?33) \
+                         ?30, ?31, ?32, ?33, ?34) \
                  ON CONFLICT (conversation_id) DO UPDATE SET \
                      state = excluded.state, removal_seq = excluded.removal_seq, \
                      broken_cause = excluded.broken_cause, generation = excluded.generation, \
@@ -463,6 +471,7 @@ pub(crate) fn put_conversation(
                      client_outdated_from_ms = excluded.client_outdated_from_ms, \
                      recreate_pinned = excluded.recreate_pinned, \
                      alarm_generation = excluded.alarm_generation, \
+                     history_from_seq = excluded.history_from_seq, \
                      updated_at_ms = excluded.updated_at_ms"
             ),
             params![
@@ -521,6 +530,7 @@ pub(crate) fn put_conversation(
                     .map(int),
                 conversation.recreate_pinned.is_some(),
                 conversation.recreate_pinned.map(int),
+                int(conversation.history_from),
                 int(now_ms),
             ],
         )

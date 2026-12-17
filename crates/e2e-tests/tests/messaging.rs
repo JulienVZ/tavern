@@ -1449,3 +1449,55 @@ async fn a_friendship_ended_makes_the_dm_read_only_on_both_sides() {
     alice_sync.stop().await;
     bob_sync.stop().await;
 }
+
+/// Manual check of task 12 (ADR 0006): a device added after the start of a
+/// DM holds it from its join, which its view says; the devices there from
+/// the creation hold all of it.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL"]
+async fn a_device_added_later_says_where_its_history_starts() {
+    async fn history_from(running: &Running, conversation: Uuid) -> u64 {
+        running
+            .sync
+            .conversation(conversation)
+            .await
+            .unwrap()
+            .unwrap()
+            .history_from_seq
+    }
+    let server = Server::spawn().await;
+    let (_alice, bob, alice_sync, bob_sync, conversation) = joined_dm(&server).await;
+    let before = format!("before-{}", Uuid::new_v4());
+    alice_sync
+        .sync
+        .send_text(conversation, &before)
+        .await
+        .unwrap();
+    bob_sync.reads(conversation, &before).await;
+
+    let laptop = second_device(&server, &bob, conversation).await;
+    let after = format!("after-{}", Uuid::new_v4());
+    alice_sync
+        .sync
+        .send_text(conversation, &after)
+        .await
+        .unwrap();
+    laptop.reads(conversation, &after).await;
+    assert_eq!(laptop.texts(conversation).await, [after]);
+    let from = history_from(&laptop, conversation).await;
+    assert!(from > 1, "the laptop holds the DM from its join: {from}");
+    let first = laptop
+        .sync
+        .messages(conversation, None, 100)
+        .await
+        .unwrap()
+        .first()
+        .map(|row| row.seq)
+        .unwrap();
+    assert!(first > from, "its rows follow its join");
+    assert_eq!(history_from(&alice_sync, conversation).await, 0);
+    assert_eq!(history_from(&bob_sync, conversation).await, 0);
+    alice_sync.stop().await;
+    bob_sync.stop().await;
+    laptop.stop().await;
+}

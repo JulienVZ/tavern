@@ -353,6 +353,10 @@ pub struct ConversationView {
     pub peer_name: Option<UserNameView>,
     /// In `Joined`, how many devices each participant has in the group.
     pub member_devices: Option<Vec<(Uuid, u32)>>,
+    /// This device was added after the start of the conversation: the
+    /// messages before this number are not available here (ADR 0006); 0
+    /// otherwise.
+    pub history_from_seq: u64,
 }
 
 impl ConversationView {
@@ -1247,6 +1251,7 @@ pub(crate) fn conversation_view<I: Instance>(
             display_name: name.display_name,
         }),
         member_devices: kept.member_devices,
+        history_from_seq: kept.conversation.history_from,
         outgoing: kept
             .outbox
             .into_iter()

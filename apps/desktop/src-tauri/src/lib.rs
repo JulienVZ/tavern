@@ -823,6 +823,9 @@ struct ConversationItem {
     peer_display_name: Option<String>,
     /// In `joined`: each participant's devices in the group.
     member_devices: Option<Vec<MemberDevices>>,
+    /// This device was added after the start: the messages before this
+    /// number are not available here; 0 otherwise.
+    history_from_seq: u64,
 }
 
 /// How many devices a participant has in a conversation's group.
@@ -921,6 +924,7 @@ impl From<ConversationView> for ConversationItem {
                     .map(|(user_id, devices)| MemberDevices { user_id, devices })
                     .collect()
             }),
+            history_from_seq: view.history_from_seq,
             outgoing: view
                 .outgoing
                 .into_iter()
@@ -1895,6 +1899,7 @@ mod tests {
                 display_name: "Bob".to_owned(),
             }),
             member_devices: Some(vec![(id, 0)]),
+            history_from_seq: 9,
             outgoing: vec![
                 tavern_client_core::OutgoingView {
                     local_id: 1,
@@ -1915,7 +1920,7 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&item).unwrap(),
             format!(
-                r#"{{"conversationId":"{id}","state":"broken_by_alarm","readOnly":false,"instanceTooOld":true,"creationFailed":false,"stalled":true,"keysUnavailable":false,"outgoing":[{{"localId":1,"text":"later","status":"failed","createdAtMs":3,"failure":"refused_permanently"}},{{"localId":2,"text":"waits","status":"waiting","createdAtMs":4,"failure":null}}],"continuationOf":null,"continuedBy":"{id}","clientOutdatedSinceMs":5,"messagesLostFromMs":6,"resyncRetry":"failed","recreatePinned":true,"openAlarms":["device_changed","leaf"],"unread":4,"peerId":"{id}","peerHandle":"bob","peerDisplayName":"Bob","memberDevices":[{{"userId":"{id}","devices":0}}]}}"#
+                r#"{{"conversationId":"{id}","state":"broken_by_alarm","readOnly":false,"instanceTooOld":true,"creationFailed":false,"stalled":true,"keysUnavailable":false,"outgoing":[{{"localId":1,"text":"later","status":"failed","createdAtMs":3,"failure":"refused_permanently"}},{{"localId":2,"text":"waits","status":"waiting","createdAtMs":4,"failure":null}}],"continuationOf":null,"continuedBy":"{id}","clientOutdatedSinceMs":5,"messagesLostFromMs":6,"resyncRetry":"failed","recreatePinned":true,"openAlarms":["device_changed","leaf"],"unread":4,"peerId":"{id}","peerHandle":"bob","peerDisplayName":"Bob","memberDevices":[{{"userId":"{id}","devices":0}}],"historyFromSeq":9}}"#
             )
         );
     }

@@ -220,6 +220,11 @@ export interface ConversationInfo {
   peerDisplayName: string | null;
   /** In `joined`: each participant's devices in the group. */
   memberDevices: { userId: string; devices: number }[] | null;
+  /**
+   * This device was added after the start of the conversation: the messages
+   * before this number are not available here (0: it holds all of it).
+   */
+  historyFromSeq: number;
 }
 
 /** A conversation of the list. */

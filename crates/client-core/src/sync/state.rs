@@ -459,6 +459,13 @@ fn generation_line(conversation: &Conversation, seq: u64, generation: u64) -> Op
     })
 }
 
+/// Where the history of a device that never read the conversation starts,
+/// joined at `seq`: 0 (all of it) at the creation's commit, the first
+/// number of the sequence.
+fn history_from(seq: u64) -> u64 {
+    if seq > 1 { seq } else { 0 }
+}
+
 /// Joined by a Welcome, from any state that processes one.
 fn joined_by_welcome(
     conversation: &Conversation,
@@ -471,6 +478,11 @@ fn joined_by_welcome(
     next.generation = generation;
     next.recreation = None;
     next.left = None;
+    if conversation.cursor == 0 {
+        // A device that never read this conversation: added after its
+        // start, what came before is not available here (ADR 0006).
+        next.history_from = history_from(joined_seq);
+    }
     next.cursor = joined_seq;
     next.acked_seq = next.acked_seq.min(joined_seq);
     next.tries = None;
@@ -1627,7 +1639,9 @@ fn transition(
                 None if state == State::Resyncing || conversation.cursor > 0 => {
                     actions.push(WriteGap);
                 }
-                None => {}
+                // A new device after the start: its history says that what
+                // came before is not available here.
+                None => next.history_from = history_from(seq),
             }
             actions.extend([MergePendingCommit { seq }, Read]);
             Step::to(&next, State::Joined, &then_inbox(context, &actions))

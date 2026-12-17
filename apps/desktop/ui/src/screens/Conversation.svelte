@@ -506,6 +506,9 @@
         <div class="center">
           <button type="button" onclick={older}>{t("conversation.older")}</button>
         </div>
+      {:else if info !== null && info.historyFromSeq > 0}
+        <!-- A device added later (ADR 0006): neutral, not an error. -->
+        <p class="muted small center">{t("conversation.history_unavailable")}</p>
       {:else}
         <p class="muted small center">{t("conversation.start")}</p>
       {/if}

@@ -66,6 +66,22 @@ describe("a DM", () => {
     });
   });
 
+  it("says, at its start, that a device added later lacks what came before", async () => {
+    shown = info({ historyFromSeq: 7 });
+    rows = [text(8, "hello", yesterday)];
+    await open();
+    expect(
+      screen.getByText("Messages from before this device was added are not available here."),
+    ).toBeTruthy();
+    expect(screen.queryByText("The beginning of this conversation on this device.")).toBeNull();
+  });
+
+  it("says nothing of the kind on a device there from the start", async () => {
+    await open();
+    expect(screen.queryByText(/before this device was added/)).toBeNull();
+    expect(screen.getByText("The beginning of this conversation on this device.")).toBeTruthy();
+  });
+
   it("shows the rows by day, its own messages sent, with their time", async () => {
     await open();
     const log = screen.getByRole("log", { name: "Messages with Bob" });
