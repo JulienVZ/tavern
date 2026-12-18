@@ -49,8 +49,13 @@ export const session = $state({
   /** The local store of this device could not be opened and starts empty. */
   /** Devices added to the account that the user has not acknowledged. */
   newDevices: [] as string[],
-  /** The real-time connection is down. */
+  /** The instance cannot be reached: the banner says so. */
   offline: false,
+  /**
+   * The real-time connection is up, as its events tell. A request that
+   * fails while it is up never turns the banner on: it is not lost.
+   */
+  connected: false,
   /**
    * The instance went back to an earlier backup than this device saw: its
    * sync stopped, until the device is reset and enrolled again.
@@ -97,6 +102,7 @@ export function applyLogin(result: LoginResult): void {
   session.newDevices = [];
   session.securityNotices = [];
   session.offline = false;
+  session.connected = false;
   session.instanceWentBack = false;
   session.screen = "home";
 }
@@ -115,6 +121,7 @@ export function signedOut(reason: MessageKey | null, params?: Record<string, str
   session.storeResetAtMs = null;
   session.securityNotices = [];
   session.offline = false;
+  session.connected = false;
   session.endedMessage =
     reason === null ? null : params === undefined ? { key: reason } : { key: reason, params };
   session.screen = session.instanceUrl === "" ? "instance" : "auth";
@@ -164,6 +171,7 @@ function forgetEndedSession(): void {
 export function handleGatewayEvent(event: GatewayEvent): void {
   switch (event.type) {
     case "connected":
+      session.connected = true;
       session.offline = false;
       // Told again by the next `ClockSkew` if it still holds.
       session.clockSkew = false;
@@ -187,6 +195,7 @@ export function handleGatewayEvent(event: GatewayEvent): void {
       }
       break;
     case "disconnected":
+      session.connected = false;
       session.offline = true;
       break;
     case "instance_went_back":
@@ -224,8 +233,9 @@ export async function guarded<T>(
     return { ok: true, value: await action() };
   } catch (thrown: unknown) {
     const error = toCommandError(thrown);
-    if (error.code === "unreachable" && session.account !== null) {
-      // Until the next connection says otherwise.
+    if (error.code === "unreachable" && session.account !== null && !session.connected) {
+      // Before any connection (the gateway only tells a connection lost):
+      // until the next connection says otherwise.
       session.offline = true;
     }
     if (error.code === "session_ended" || error.code === "not_signed_in") {

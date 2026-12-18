@@ -57,3 +57,38 @@ describe("a session the instance ended", () => {
     });
   });
 });
+
+describe("the offline banner", () => {
+  const connected = {
+    type: "connected" as const,
+    newDevices: [],
+    securityNotices: [],
+  };
+
+  beforeEach(() => {
+    session.offline = false;
+    handleGatewayEvent({ type: "disconnected" });
+    session.offline = false;
+  });
+
+  it("stays off when a request fails while the real-time connection is up", async () => {
+    handleGatewayEvent(connected);
+    await guarded(() => Promise.reject({ code: "unreachable" }));
+    expect(session.offline).toBe(false);
+  });
+
+  it("turns on when the instance cannot be reached before any connection, off with one", async () => {
+    await guarded(() => Promise.reject({ code: "unreachable" }));
+    expect(session.offline).toBe(true);
+    handleGatewayEvent(connected);
+    expect(session.offline).toBe(false);
+  });
+
+  it("follows the connection: on when it drops, off when it is back", () => {
+    handleGatewayEvent(connected);
+    handleGatewayEvent({ type: "disconnected" });
+    expect(session.offline).toBe(true);
+    handleGatewayEvent(connected);
+    expect(session.offline).toBe(false);
+  });
+});

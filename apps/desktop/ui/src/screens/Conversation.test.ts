@@ -28,6 +28,7 @@ beforeEach(() => {
   setLocale("en");
   session.screen = "home";
   session.offline = false;
+  session.connected = false;
   session.account = {
     userId: ME,
     deviceId: "00000000-0000-7000-8000-0000000000d1",

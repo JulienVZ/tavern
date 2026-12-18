@@ -39,6 +39,7 @@ beforeEach(() => {
   nav.trust = null;
   session.instanceWentBack = false;
   session.offline = false;
+  session.connected = false;
   session.clockSkew = false;
   session.accountAlarm = false;
   session.storeResetAtMs = null;
