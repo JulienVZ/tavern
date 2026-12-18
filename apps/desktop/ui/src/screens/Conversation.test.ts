@@ -444,7 +444,7 @@ describe("the banner", () => {
     await open();
     const banner = screen.getByText("Security alarm").closest("section") as HTMLElement;
     expect(banner.getAttribute("role")).toBe("alert");
-    expect(banner.textContent).toContain("\u2068Bob\u2069's key changed.");
+    expect(banner.textContent?.replace(/[\u2068\u2069]/g, "")).toContain("Bob (@bob)'s key changed.");
   });
 
   it("gives the date from which messages are lost, when known", async () => {

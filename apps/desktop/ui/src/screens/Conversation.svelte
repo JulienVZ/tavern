@@ -25,6 +25,7 @@
     canSend,
     initial,
     peerDevices,
+    peerLabel,
     peerName,
     utf8Bytes,
   } from "../lib/conversation";
@@ -78,6 +79,8 @@
   let marked = -1;
 
   const name = $derived(info === null ? t("conversation.unknown") : peerName(info));
+  /** The banners, alarms included, name the user with their handle. */
+  const label = $derived(info === null ? t("conversation.unknown") : peerLabel(info));
   const devices = $derived(info === null ? null : peerDevices(info));
   const waiting = $derived(info === null || !win.atEnd ? [] : pending(info.outgoing, win.rows));
   const bytes = $derived(utf8Bytes(text));
@@ -426,7 +429,7 @@
         ? t("banner.client_outdated.body_undated")
         : t("banner.client_outdated.body", { date: formatDate(info.messagesLostFromMs) });
     }
-    return t(`banner.${shown.row}.body`, { name });
+    return t(`banner.${shown.row}.body`, { name: label });
   }
 
   // --- Rows -------------------------------------------------------------------
@@ -525,7 +528,7 @@
     <div class="banner">
       <BannerView
         level={shown.level}
-        title={t(`banner.${shown.row}.title`, { name })}
+        title={t(`banner.${shown.row}.title`, { name: label })}
         body={bannerBody(shown, info)}
         note={info.stalled ? t("banner.stalled") : undefined}
         actions={offered === null ? undefined : bannerAction}

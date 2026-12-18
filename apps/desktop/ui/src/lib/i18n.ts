@@ -37,6 +37,7 @@ const en = {
 
   "conversation.none": "Choose a conversation, or open one from your friends.",
   "conversation.unknown": "Conversation",
+  "conversation.peer_label": "{name} (@{handle})",
   "conversation.devices.one": "1 device",
   "conversation.devices.many": "{count} devices",
   "conversation.continuation": "Continues the previous conversation.",
@@ -636,6 +637,7 @@ const fr: Catalogue = {
 
   "conversation.none": "Choisissez une conversation, ou ouvrez-en une depuis vos amis.",
   "conversation.unknown": "Conversation",
+  "conversation.peer_label": "{name} (@{handle})",
   "conversation.devices.one": "1 appareil",
   "conversation.devices.many": "{count} appareils",
   "conversation.continuation": "Suite de la conversation précédente.",

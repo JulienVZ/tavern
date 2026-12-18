@@ -40,6 +40,9 @@
             <span class="text">
               <span class="line">
                 <bdi class="name">{name}</bdi>
+                {#if item.conversation.peerHandle !== null && item.conversation.peerDisplayName !== null}
+                  <bdi class="handle">@{item.conversation.peerHandle}</bdi>
+                {/if}
                 {#if item.last !== null}
                   <span class="time">{listTime(item.last.sentAtMs, now)}</span>
                 {/if}
@@ -127,16 +130,28 @@
     min-width: 0;
   }
 
-  .name {
-    flex: 1;
+  /* The name and the handle share the line, each cut by an ellipsis. */
+  .name,
+  .handle {
+    flex: 0 1 auto;
+    min-width: 0;
     overflow: hidden;
-    font-weight: 600;
     text-overflow: ellipsis;
     white-space: nowrap;
   }
 
+  .name {
+    font-weight: 600;
+  }
+
+  .handle {
+    color: var(--text-2);
+    font-size: 0.8125rem;
+  }
+
   .time {
     flex: none;
+    margin-left: auto;
     font-size: 0.8125rem;
     color: var(--text-2);
   }

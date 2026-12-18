@@ -18,7 +18,7 @@
     type UserTrust,
   } from "../lib/api";
   import ConfirmDialog from "../lib/ConfirmDialog.svelte";
-  import { peerName } from "../lib/conversation";
+  import { peerLabel, peerName } from "../lib/conversation";
   import { conversations } from "../lib/conversations.svelte";
   import { errorMessage, formatDate, formatDateTime, t } from "../lib/i18n";
   import { closeTrust } from "../lib/nav.svelte";
@@ -44,6 +44,8 @@
   let verifying = $state(false);
 
   const name = $derived(info === null ? t("conversation.unknown") : peerName(info));
+  /** Wherever trust is spoken of: the name with the handle, never cut. */
+  const label = $derived(info === null ? t("conversation.unknown") : peerLabel(info));
   const open = $derived(alarms.filter((alarm) => !alarm.lifted));
   /** The alarm the card is about: a changed key first, then the oldest. */
   const alarm = $derived(
@@ -165,7 +167,7 @@
 
   function historyText(event: TrustEvent): string {
     const device = event.deviceId === null ? "" : short(event.deviceId);
-    return t(`trust.history.${event.kind}`, { name, id: device });
+    return t(`trust.history.${event.kind}`, { name: label, id: device });
   }
 </script>
 
@@ -181,7 +183,7 @@
       <span aria-hidden="true">‹</span>
       {t("trust.back", { name })}
     </button>
-    <h1 title={t("trust.title", { name })}>{t("trust.title", { name })}</h1>
+    <h1>{t("trust.title", { name: label })}</h1>
   </header>
 
   <div class="body stack">
@@ -205,15 +207,15 @@
           <h2 id="trust-alarm-title">
             <span aria-hidden="true">⚠</span>
             {alarm.kind === "identity_changed"
-              ? t("trust.alarm.identity.title", { name })
-              : t("trust.alarm.device.title", { name })}
+              ? t("trust.alarm.identity.title", { name: label })
+              : t("trust.alarm.device.title", { name: label })}
           </h2>
           <p>
             {alarm.kind === "identity_changed"
               ? t("trust.alarm.identity.body", { date: formatDateTime(alarm.atMs) })
               : t("trust.alarm.device.body", { date: formatDateTime(alarm.atMs) })}
           </p>
-          <p>{t("trust.alarm.keep_help", { name })}</p>
+          <p>{t("trust.alarm.keep_help", { name: label })}</p>
           <div class="row">
             <button class="danger" type="button" disabled={working} onclick={keep}>
               {t("trust.alarm.keep")}
@@ -246,8 +248,8 @@
       <section class="card-block number-card" aria-labelledby="trust-number-title">
         <div class="number-text stack">
           <h2 id="trust-number-title">{t("trust.number.title")}</h2>
-          <p class="muted">{t("trust.number.help", { name })}</p>
-          <ul class="number" aria-label={t("trust.number.label", { name })}>
+          <p class="muted">{t("trust.number.help", { name: label })}</p>
+          <ul class="number" aria-label={t("trust.number.label", { name: label })}>
             {#each groups as group, index (index)}
               <li>{group}</li>
             {/each}
@@ -280,7 +282,7 @@
         </div>
         {#if qr !== null}
           <figure class="qr">
-            <QrCode matrix={qr} label={t("trust.qr.label", { name })} />
+            <QrCode matrix={qr} label={t("trust.qr.label", { name: label })} />
             <figcaption class="muted small">{t("trust.qr.caption")}</figcaption>
           </figure>
         {/if}
@@ -289,9 +291,9 @@
 
     {#if info !== null && info.peerId !== null}
       <section class="card-block stack" aria-labelledby="trust-devices-title">
-        <h2 id="trust-devices-title">{t("trust.devices.title", { name })}</h2>
+        <h2 id="trust-devices-title">{t("trust.devices.title", { name: label })}</h2>
         {#if devices.length === 0}
-          <p class="muted">{t("trust.devices.none", { name })}</p>
+          <p class="muted">{t("trust.devices.none", { name: label })}</p>
         {:else}
           <ul class="devices" aria-labelledby="trust-devices-title">
             {#each devices as device (device.deviceId)}
@@ -327,8 +329,8 @@
 
 {#if verifying}
   <ConfirmDialog
-    title={t("trust.verify.title", { name })}
-    message={t("trust.verify.confirm", { name })}
+    title={t("trust.verify.title", { name: label })}
+    message={t("trust.verify.confirm", { name: label })}
     confirmLabel={t("trust.verify")}
     onconfirm={verify}
     oncancel={() => (verifying = false)}
@@ -353,8 +355,7 @@
     border-bottom: 1px solid var(--border);
   }
 
-  /* A long name ends with an ellipsis, in full on hover. */
-  .head h1,
+  /* The way back may end with an ellipsis, in full on hover. */
   .back {
     max-width: 100%;
     overflow: hidden;
@@ -362,9 +363,13 @@
     white-space: nowrap;
   }
 
+  /* The title names the user with their handle: never cut, it wraps. */
   .head h1 {
+    min-width: 0;
+    max-width: 100%;
     margin: 0;
     font-size: 1.125rem;
+    overflow-wrap: anywhere;
   }
 
   .back {
@@ -372,6 +377,7 @@
   }
 
   .body {
+    overflow-wrap: anywhere;
     flex: 1;
     overflow-y: auto;
     padding: 1.5rem;

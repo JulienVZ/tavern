@@ -88,6 +88,7 @@
   }
 
   .dialog {
+    overflow-wrap: anywhere;
     width: min(100%, 28rem);
     padding: 1.25rem;
     background: var(--surface);

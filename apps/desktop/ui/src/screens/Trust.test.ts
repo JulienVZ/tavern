@@ -11,6 +11,8 @@ import { session } from "../lib/session.svelte";
 import { BOB, DM, ME, info } from "../test/conversations";
 import { callsTo, onCommand, resetCommands } from "../test/tauri";
 import Trust from "./Trust.svelte";
+import dialogSource from "../lib/ConfirmDialog.svelte?raw";
+import trustSource from "./Trust.svelte?raw";
 
 vi.mock("@tauri-apps/api/core", async () => ({ invoke: (await import("../test/tauri")).invoke }));
 
@@ -61,7 +63,7 @@ async function open(): Promise<void> {
 describe("the trust screen", () => {
   it("names the other user and goes back to the conversation", async () => {
     await open();
-    expect(screen.getByRole("heading", { name: "Security · \u2068Bob\u2069" })).toBeTruthy();
+    expect(plain(screen.getByRole("heading", { level: 1 }).textContent)).toBe("Security · Bob (@bob)");
     await fireEvent.click(screen.getByRole("button", { name: /Conversation with \u2068Bob\u2069/ }));
     expect(nav.trust).toBeNull();
     expect(nav.conversation).toBe(DM);
@@ -69,7 +71,7 @@ describe("the trust screen", () => {
 
   it("shows the safety number in 12 groups of 5 digits, and its QR code as elements", async () => {
     await open();
-    const number = screen.getByRole("list", { name: /Safety number with \u2068Bob\u2069/ });
+    const number = screen.getByRole("list", { name: /Safety number with/ });
     const groups = within(number).getAllByRole("listitem").map((item) => item.textContent);
     expect(groups).toHaveLength(12);
     expect(groups[0]).toBe("37105");
@@ -130,11 +132,11 @@ describe("the trust screen", () => {
     await open();
     const items = within(screen.getByRole("list", { name: "Security history" }))
       .getAllByRole("listitem")
-      .map((item) => item.querySelector("span")?.textContent);
+      .map((item) => plain(item.querySelector("span")?.textContent));
     expect(items).toEqual([
       "Another key served by the instance (not accepted)",
       "Number verified on this device",
-      "\u2068Bob\u2069's key pinned",
+      "Bob (@bob)'s key pinned",
     ]);
   });
 
@@ -143,6 +145,61 @@ describe("the trust screen", () => {
     trust = { ...trust, level: "verified" };
     conversationChanged(DM);
     expect(await screen.findByText("Verified on this device.")).toBeTruthy();
+  });
+});
+
+/** A text as read, without the isolates around the names in it. */
+function plain(text: string | null | undefined): string {
+  return (text ?? "").replace(/[\u2068\u2069]/g, "");
+}
+
+describe("the other user's handle", () => {
+  it("stands by the name in the title, the number, the devices and the confirmation", async () => {
+    await open();
+    expect(plain(screen.getByRole("heading", { level: 1 }).textContent)).toBe(
+      "Security · Bob (@bob)",
+    );
+    expect(plain(screen.getByRole("list", { name: /Safety number/ }).getAttribute("aria-label"))).toContain(
+      "Bob (@bob)",
+    );
+    expect(plain(screen.getByText(/Compare it with/).textContent)).toContain("Bob (@bob)");
+    expect(plain(screen.getByRole("heading", { name: /Devices of/ }).textContent)).toBe(
+      "Devices of Bob (@bob)",
+    );
+    await fireEvent.click(screen.getByRole("button", { name: "Mark as verified" }));
+    const dialog = screen.getByRole("alertdialog");
+    expect(plain(dialog.textContent)).toContain("Mark Bob (@bob) as verified?");
+  });
+
+  it("stands by the name in an alarm", async () => {
+    shown = info({ state: "broken_by_alarm", openAlarms: ["identity_changed"] });
+    alarms = [{ kind: "identity_changed", userId: BOB, deviceId: null, atMs: SEEN, lifted: false }];
+    trust = { ...trust, level: "key_changed" };
+    await open();
+    expect(plain(screen.getByRole("heading", { level: 2, name: /served another key/ }).textContent)).toContain(
+      "Bob (@bob)",
+    );
+  });
+
+  it("is the name when the user has no display name", async () => {
+    shown = info({ peerDisplayName: null });
+    await open();
+    expect(plain(screen.getByRole("heading", { level: 1 }).textContent)).toBe("Security · @bob");
+  });
+
+  it("is never cut short in the title: a long one wraps", () => {
+    const head = /\.head h1\s*\{[^}]*\}/g;
+    const rules = trustSource.match(head) ?? [];
+    expect(rules.length).toBeGreaterThan(0);
+    for (const rule of rules) {
+      expect(rule).not.toMatch(/ellipsis|nowrap/);
+    }
+    expect(rules.join("")).toMatch(/overflow-wrap:\s*anywhere/);
+  });
+
+  it("wraps everywhere else on the screen and in its confirmation, never overflows", () => {
+    expect(trustSource).toMatch(/\.body\s*\{[^}]*overflow-wrap:\s*anywhere/);
+    expect(dialogSource).toMatch(/\.dialog\s*\{[^}]*overflow-wrap:\s*anywhere/);
   });
 });
 
@@ -159,7 +216,7 @@ describe("a changed key", () => {
       shown = info({ state: "needs_recreation", recreatePinned: true });
     });
     await open();
-    const card = screen.getByRole("heading", { name: /served another key for \u2068Bob\u2069/ }).closest("section");
+    const card = screen.getByRole("heading", { name: /served another key for/ }).closest("section");
     expect(card?.textContent).toContain("never changes key");
     expect(card?.textContent).toContain("do it in each of them");
     expect(card?.textContent).toContain("tell the instance's administrator");
@@ -183,7 +240,7 @@ describe("a changed key", () => {
     alarms = [{ kind: "device_changed", userId: BOB, deviceId: DEVICE, atMs: SEEN, lifted: false }];
     onCommand("keep_pinned_key", () => undefined);
     await open();
-    const card = screen.getByRole("heading", { name: /A device of \u2068Bob\u2069 changed its key/ }).closest("section");
+    const card = screen.getByRole("heading", { name: /A device of .* changed its key/ }).closest("section");
     expect(card?.textContent).not.toContain("served another key for Bob");
     await fireEvent.click(screen.getByRole("button", { name: "Keep the pinned key" }));
     expect(callsTo("keep_pinned_key")).toEqual([

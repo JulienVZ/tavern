@@ -21,6 +21,18 @@ export function peerName(conversation: ConversationInfo): string {
   return conversation.peerDisplayName ?? conversation.peerHandle ?? t("conversation.unknown");
 }
 
+/**
+ * The other user as trust speaks of them: the display name, chosen by them
+ * and shared by anyone, with the handle, which is unique on the instance.
+ */
+export function peerLabel(conversation: ConversationInfo): string {
+  const { peerDisplayName: name, peerHandle: handle } = conversation;
+  if (handle === null) {
+    return name ?? t("conversation.unknown");
+  }
+  return name === null ? `@${handle}` : t("conversation.peer_label", { name, handle });
+}
+
 /** The first letter of a name, for an avatar. */
 export function initial(name: string): string {
   return [...name.trim()][0]?.toLocaleUpperCase() ?? "?";
