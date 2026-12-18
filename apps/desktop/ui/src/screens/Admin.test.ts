@@ -50,14 +50,14 @@ describe("disabling a user's two-factor authentication", () => {
 
     // Nothing is sent before the administrator confirms, and Enter would cancel.
     expect(callsTo("admin_disable_user_totp")).toEqual([]);
-    expect(dialog.textContent).toContain("@uma");
+    expect(dialog.textContent).toContain("@\u2068uma\u2069");
     expect(document.activeElement).toBe(within(dialog).getByRole("button", { name: "Cancel" }));
 
     await fireEvent.click(within(dialog).getByRole("button", { name: "Disable 2FA" }));
 
     expect(callsTo("admin_disable_user_totp")).toEqual([{ userId: uma.user_id }]);
     expect((await screen.findByRole("status")).textContent).toContain(
-      "Two-factor authentication is disabled for @uma",
+      "Two-factor authentication is disabled for @\u2068uma\u2069",
     );
     expect(screen.queryByRole("alertdialog")).toBeNull();
   });
@@ -97,7 +97,7 @@ describe("the other administration actions", () => {
     await fireEvent.click(await screen.findByRole("button", { name: "Disable" }));
 
     expect(callsTo("admin_set_user_disabled")).toEqual([{ userId: uma.user_id, disabled: true }]);
-    expect((await screen.findByRole("status")).textContent).toContain("@uma is disabled");
+    expect((await screen.findByRole("status")).textContent).toContain("@\u2068uma\u2069 is disabled");
   });
 
   it("show the error when disabling an account fails", async () => {

@@ -1245,14 +1245,28 @@ export function isMessageKey(key: string): key is MessageKey {
 }
 
 /** Returns the message for `key` in the current locale, with placeholders filled. */
+/** U+2068 FIRST STRONG ISOLATE and U+2069 POP DIRECTIONAL ISOLATE. */
+const ISOLATE = "\u2068";
+const POP = "\u2069";
+
+/**
+ * The message of `key`, its placeholders filled in one pass (a `{name}`
+ * written in a value stays as it is). Each text filled in is isolated:
+ * a name written right to left, or holding a direction override such as
+ * U+202E, never turns the sentence around it.
+ */
 export function t(key: MessageKey, params?: Record<string, string | number>): string {
-  let message: string = catalogues[locale][key];
-  if (params !== undefined) {
-    for (const [name, value] of Object.entries(params)) {
-      message = message.replaceAll(`{${name}}`, String(value));
-    }
+  const message: string = catalogues[locale][key];
+  if (params === undefined) {
+    return message;
   }
-  return message;
+  return message.replace(/\{(\w+)\}/g, (placeholder, name: string) => {
+    if (!Object.prototype.hasOwnProperty.call(params, name)) {
+      return placeholder;
+    }
+    const value = params[name];
+    return typeof value === "number" ? String(value) : `${ISOLATE}${value}${POP}`;
+  });
 }
 
 /** Message for a command error: the most specific one that exists. */

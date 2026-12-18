@@ -58,11 +58,27 @@ describe("t", () => {
     expect(t("auth.login.submit")).toBe("Sign in");
   });
 
-  it("fills placeholders", () => {
+  it("fills placeholders, each text isolated from the sentence around it", () => {
     setLocale("en");
     expect(t("admin.invites.uses", { uses: 1, max: 3 })).toBe("1 of 3 used");
     expect(t("home.signed_in_as", { name: "Alice", handle: "alice" })).toBe(
-      "Signed in as Alice (@alice)",
+      "Signed in as \u2068Alice\u2069 (@\u2068alice\u2069)",
+    );
+  });
+
+  it("keeps a right-to-left override of a name inside the name", () => {
+    setLocale("en");
+    const name = "\u202Eevil";
+    const sentence = t("banner.alarm_identity.body", { name });
+    expect(sentence).toContain(`\u2068${name}\u2069`);
+    // The override never reaches past the isolate that closes it.
+    expect(sentence.indexOf("\u2069")).toBeGreaterThan(sentence.indexOf(name));
+  });
+
+  it("never fills a placeholder written in a value", () => {
+    setLocale("en");
+    expect(t("home.signed_in_as", { name: "{handle}", handle: "bob" })).toBe(
+      "Signed in as \u2068{handle}\u2069 (@\u2068bob\u2069)",
     );
   });
 });

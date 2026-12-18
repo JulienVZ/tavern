@@ -35,7 +35,7 @@ describe("a conversation", () => {
 
   it("shows its last row as an excerpt", () => {
     expect(excerpt(text(1, "hello\n  there", 0), ME)).toBe("hello there");
-    expect(excerpt(text(1, "mine", 0, ME), ME)).toBe("You: mine");
+    expect(excerpt(text(1, "mine", 0, ME), ME)).toBe("You: \u2068mine\u2069");
     expect(excerpt({ ...text(1, "", 0), kind: "unreadable" }, ME)).toBe("Unreadable message");
     expect(excerpt({ ...text(1, "", 0), kind: "gap", until: 4 }, ME)).toBe("Messages missed");
   });

@@ -64,7 +64,7 @@ describe("the list", () => {
     expect(rows.map((row) => row.querySelector(".name")?.textContent)).toEqual(["Clara", "Bob"]);
     expect(rows[0]?.textContent).toContain("latest");
     expect(rows[0]?.textContent).toContain("unread: 3");
-    expect(rows[1]?.textContent).toContain("You: older one");
+    expect(rows[1]?.textContent).toContain("You: \u2068older one\u2069");
   });
 
   it("opens a conversation", async () => {

@@ -88,7 +88,7 @@ describe("a DM", () => {
 
   it("shows the rows by day, its own messages sent, with their time", async () => {
     await open();
-    const log = screen.getByRole("log", { name: "Messages with Bob" });
+    const log = screen.getByRole("log", { name: "Messages with \u2068Bob\u2069" });
     expect(within(log).getByText("Yesterday")).toBeTruthy();
     expect(within(log).getByText("Today")).toBeTruthy();
     const mine = within(log).getByText("mine").closest("li");
@@ -120,9 +120,9 @@ describe("a DM", () => {
     await open();
     expect(screen.getByText("Unreadable message: this device could not decrypt it.")).toBeTruthy();
     expect(screen.getByText("Messages missed.")).toBeTruthy();
-    expect(screen.getByText("Conversation recreated · instance restored")).toBeTruthy();
-    expect(screen.getByText(/Backup of .*2026\. Messages sent after that date may be missing\./)).toBeTruthy();
-    expect(screen.getByText("Conversation recreated · no member could move it forward")).toBeTruthy();
+    expect(screen.getByText("Conversation recreated · \u2068instance restored\u2069")).toBeTruthy();
+    expect(screen.getByText(/Backup of .*2026\u2069\. Messages sent after that date may be missing\./)).toBeTruthy();
+    expect(screen.getByText("Conversation recreated · \u2068no member could move it forward\u2069")).toBeTruthy();
   });
 
   it("never reads a text as markup", async () => {
@@ -274,7 +274,7 @@ describe("the composer", () => {
 
   it("sends on Enter, the text cleared", async () => {
     await open();
-    const box = screen.getByLabelText("Message to Bob");
+    const box = screen.getByLabelText("Message to \u2068Bob\u2069");
     await fireEvent.input(box, { target: { value: "hi there" } });
     await fireEvent.keyDown(box, { key: "Enter" });
 
@@ -288,7 +288,7 @@ describe("the composer", () => {
 
   it("never sends on Shift+Enter nor while an input method composes", async () => {
     await open();
-    const box = screen.getByLabelText("Message to Bob");
+    const box = screen.getByLabelText("Message to \u2068Bob\u2069");
     await fireEvent.input(box, { target: { value: "かな" } });
     await fireEvent.keyDown(box, { key: "Enter", shiftKey: true });
     await fireEvent.keyDown(box, { key: "Enter", isComposing: true });
@@ -298,7 +298,7 @@ describe("the composer", () => {
 
   it("counts the bytes near the limit and refuses a text too long", async () => {
     await open();
-    const box = screen.getByLabelText("Message to Bob");
+    const box = screen.getByLabelText("Message to \u2068Bob\u2069");
     await fireEvent.input(box, { target: { value: "é".repeat(30_000) } });
     expect(screen.getByText("60000 / 65532 bytes")).toBeTruthy();
     await fireEvent.input(box, { target: { value: "é".repeat(33_000) } });
@@ -311,7 +311,7 @@ describe("the composer", () => {
       throw { code: "message_refused", detail: "too_long" };
     });
     await open();
-    const box = screen.getByLabelText("Message to Bob");
+    const box = screen.getByLabelText("Message to \u2068Bob\u2069");
     await fireEvent.input(box, { target: { value: "hi" } });
     await fireEvent.click(screen.getByRole("button", { name: "Send" }));
     expect(await screen.findByText("The message is too long.")).toBeTruthy();
@@ -321,7 +321,7 @@ describe("the composer", () => {
   it("is closed where nothing can be sent", async () => {
     shown = info({ readOnly: true });
     await open();
-    expect(screen.getByLabelText("Message to Bob").hasAttribute("disabled")).toBe(true);
+    expect(screen.getByLabelText("Message to \u2068Bob\u2069").hasAttribute("disabled")).toBe(true);
     expect(screen.getByText("Nothing can be sent in this conversation.")).toBeTruthy();
   });
 });
@@ -444,7 +444,7 @@ describe("the banner", () => {
     await open();
     const banner = screen.getByText("Security alarm").closest("section") as HTMLElement;
     expect(banner.getAttribute("role")).toBe("alert");
-    expect(banner.textContent).toContain("Bob's key changed.");
+    expect(banner.textContent).toContain("\u2068Bob\u2069's key changed.");
   });
 
   it("gives the date from which messages are lost, when known", async () => {
@@ -503,7 +503,7 @@ describe("the banner", () => {
     shown = info({ state: "joining", memberDevices: null });
     await open();
     expect(screen.getByText("Preparing…")).toBeTruthy();
-    expect(screen.getByLabelText("Message to Bob").hasAttribute("disabled")).toBe(false);
+    expect(screen.getByLabelText("Message to \u2068Bob\u2069").hasAttribute("disabled")).toBe(false);
     expect(screen.getByText("Your messages will go once the conversation is ready.")).toBeTruthy();
   });
 

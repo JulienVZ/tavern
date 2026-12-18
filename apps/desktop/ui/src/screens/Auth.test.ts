@@ -215,6 +215,6 @@ describe("the reason for being back here", () => {
     render(Auth);
 
     const notice = screen.getByText(/was erased from this device/);
-    expect(notice.textContent).toContain("@ann");
+    expect(notice.textContent).toContain("@\u2068ann\u2069");
   });
 });

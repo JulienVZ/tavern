@@ -61,15 +61,15 @@ async function open(): Promise<void> {
 describe("the trust screen", () => {
   it("names the other user and goes back to the conversation", async () => {
     await open();
-    expect(screen.getByRole("heading", { name: "Security · Bob" })).toBeTruthy();
-    await fireEvent.click(screen.getByRole("button", { name: /Conversation with Bob/ }));
+    expect(screen.getByRole("heading", { name: "Security · \u2068Bob\u2069" })).toBeTruthy();
+    await fireEvent.click(screen.getByRole("button", { name: /Conversation with \u2068Bob\u2069/ }));
     expect(nav.trust).toBeNull();
     expect(nav.conversation).toBe(DM);
   });
 
   it("shows the safety number in 12 groups of 5 digits, and its QR code as elements", async () => {
     await open();
-    const number = screen.getByRole("list", { name: /Safety number with Bob/ });
+    const number = screen.getByRole("list", { name: /Safety number with \u2068Bob\u2069/ });
     const groups = within(number).getAllByRole("listitem").map((item) => item.textContent);
     expect(groups).toHaveLength(12);
     expect(groups[0]).toBe("37105");
@@ -117,8 +117,8 @@ describe("the trust screen", () => {
 
   it("lists the devices pinned, by the start of their identifier", async () => {
     await open();
-    const line = screen.getByText("Device 0a1b2c3d").closest("li") as HTMLElement;
-    expect(line.textContent).toMatch(/pinned on .*2026 · key changed on .*2026/);
+    const line = screen.getByText("Device \u20680a1b2c3d\u2069").closest("li") as HTMLElement;
+    expect(line.textContent).toMatch(/pinned on .*2026\u2069 · key changed on .*2026/);
   });
 
   it("shows the history, latest first", async () => {
@@ -134,7 +134,7 @@ describe("the trust screen", () => {
     expect(items).toEqual([
       "Another key served by the instance (not accepted)",
       "Number verified on this device",
-      "Bob's key pinned",
+      "\u2068Bob\u2069's key pinned",
     ]);
   });
 
@@ -159,7 +159,7 @@ describe("a changed key", () => {
       shown = info({ state: "needs_recreation", recreatePinned: true });
     });
     await open();
-    const card = screen.getByRole("heading", { name: /served another key for Bob/ }).closest("section");
+    const card = screen.getByRole("heading", { name: /served another key for \u2068Bob\u2069/ }).closest("section");
     expect(card?.textContent).toContain("never changes key");
     expect(card?.textContent).toContain("do it in each of them");
     expect(card?.textContent).toContain("tell the instance's administrator");
@@ -183,7 +183,7 @@ describe("a changed key", () => {
     alarms = [{ kind: "device_changed", userId: BOB, deviceId: DEVICE, atMs: SEEN, lifted: false }];
     onCommand("keep_pinned_key", () => undefined);
     await open();
-    const card = screen.getByRole("heading", { name: /A device of Bob changed its key/ }).closest("section");
+    const card = screen.getByRole("heading", { name: /A device of \u2068Bob\u2069 changed its key/ }).closest("section");
     expect(card?.textContent).not.toContain("served another key for Bob");
     await fireEvent.click(screen.getByRole("button", { name: "Keep the pinned key" }));
     expect(callsTo("keep_pinned_key")).toEqual([

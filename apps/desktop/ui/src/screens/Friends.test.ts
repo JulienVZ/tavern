@@ -61,7 +61,7 @@ describe("adding a friend", () => {
     await fireEvent.input(screen.getByLabelText("Add a friend"), { target: { value: " Zoe " } });
     await fireEvent.click(screen.getByRole("button", { name: "Send the request" }));
 
-    expect(await screen.findByText("Request sent to @zoe.")).toBeTruthy();
+    expect(await screen.findByText("Request sent to @\u2068zoe\u2069.")).toBeTruthy();
     expect(callsTo("send_friend_request")).toEqual([{ handle: "Zoe" }]);
     expect(callsTo("friends").length).toBe(before + 1);
     expect((screen.getByLabelText("Add a friend") as HTMLInputElement).value).toBe("");
@@ -157,9 +157,9 @@ describe("the actions", () => {
     });
     await shown();
     await fireEvent.click(screen.getByRole("tab", { name: /^Requests received/ }));
-    await fireEvent.click(screen.getByRole("button", { name: "Accept: Inès" }));
+    await fireEvent.click(screen.getByRole("button", { name: "\u2068Accept\u2069: \u2068Inès\u2069" }));
 
-    expect(await screen.findByText("You are now friends with Inès.")).toBeTruthy();
+    expect(await screen.findByText("You are now friends with \u2068Inès\u2069.")).toBeTruthy();
     expect(callsTo("accept_friend_request")).toEqual([{ userId: ines.userId }]);
     expect(screen.getByText("No request received.")).toBeTruthy();
   });
@@ -168,11 +168,11 @@ describe("the actions", () => {
     onCommand("remove_friend_request", () => undefined);
     await shown();
     await fireEvent.click(screen.getByRole("tab", { name: /^Requests received/ }));
-    await fireEvent.click(screen.getByRole("button", { name: "Decline: Inès" }));
+    await fireEvent.click(screen.getByRole("button", { name: "\u2068Decline\u2069: \u2068Inès\u2069" }));
     expect(await screen.findByText("Request declined.")).toBeTruthy();
 
     await fireEvent.click(screen.getByRole("tab", { name: /^Requests sent/ }));
-    await fireEvent.click(screen.getByRole("button", { name: "Cancel: Zoé" }));
+    await fireEvent.click(screen.getByRole("button", { name: "\u2068Cancel\u2069: \u2068Zoé\u2069" }));
     expect(await screen.findByText("Request cancelled.")).toBeTruthy();
     expect(callsTo("remove_friend_request")).toEqual([
       { userId: ines.userId },
@@ -184,9 +184,9 @@ describe("the actions", () => {
     onCommand("unblock", () => undefined);
     await shown();
     await fireEvent.click(screen.getByRole("tab", { name: /^Blocked/ }));
-    await fireEvent.click(screen.getByRole("button", { name: "Unblock: Max" }));
+    await fireEvent.click(screen.getByRole("button", { name: "\u2068Unblock\u2069: \u2068Max\u2069" }));
 
-    expect(await screen.findByText("You no longer block Max.")).toBeTruthy();
+    expect(await screen.findByText("You no longer block \u2068Max\u2069.")).toBeTruthy();
     expect(callsTo("unblock")).toEqual([{ userId: max.userId }]);
   });
 
@@ -194,33 +194,33 @@ describe("the actions", () => {
     onCommand("block", () => undefined);
     await shown();
     await fireEvent.click(screen.getByRole("tab", { name: /^Requests received/ }));
-    await fireEvent.click(screen.getByRole("button", { name: "Block: Inès" }));
+    await fireEvent.click(screen.getByRole("button", { name: "\u2068Block\u2069: \u2068Inès\u2069" }));
 
     let dialog = screen.getByRole("alertdialog");
-    expect(dialog.textContent).toContain("Block Inès?");
+    expect(dialog.textContent).toContain("Block \u2068Inès\u2069?");
     expect(dialog.textContent).toContain("stays readable");
     await fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
     expect(callsTo("block")).toEqual([]);
 
-    await fireEvent.click(screen.getByRole("button", { name: "Block: Inès" }));
+    await fireEvent.click(screen.getByRole("button", { name: "\u2068Block\u2069: \u2068Inès\u2069" }));
     dialog = screen.getByRole("alertdialog");
     await fireEvent.click(within(dialog).getByRole("button", { name: "Block" }));
-    expect(await screen.findByText("You now block Inès.")).toBeTruthy();
+    expect(await screen.findByText("You now block \u2068Inès\u2069.")).toBeTruthy();
     expect(callsTo("block")).toEqual([{ userId: ines.userId }]);
   });
 
   it("ask before removing a friend, saying the conversation stays readable", async () => {
     onCommand("remove_friend", () => undefined);
     await shown();
-    await fireEvent.click(screen.getByRole("button", { name: "Remove: Bob" }));
+    await fireEvent.click(screen.getByRole("button", { name: "\u2068Remove\u2069: \u2068Bob\u2069" }));
 
     const dialog = screen.getByRole("alertdialog");
-    expect(dialog.textContent).toContain("Remove Bob from your friends?");
+    expect(dialog.textContent).toContain("Remove \u2068Bob\u2069 from your friends?");
     expect(dialog.textContent).toContain("stays readable");
     expect(callsTo("remove_friend")).toEqual([]);
     await fireEvent.click(within(dialog).getByRole("button", { name: "Remove" }));
 
-    expect(await screen.findByText("Bob is no longer one of your friends.")).toBeTruthy();
+    expect(await screen.findByText("\u2068Bob\u2069 is no longer one of your friends.")).toBeTruthy();
     expect(callsTo("remove_friend")).toEqual([{ userId: bob.userId }]);
   });
 
@@ -231,7 +231,7 @@ describe("the actions", () => {
     await shown();
     const before = callsTo("friends").length;
     await fireEvent.click(screen.getByRole("tab", { name: /^Requests received/ }));
-    await fireEvent.click(screen.getByRole("button", { name: "Accept: Inès" }));
+    await fireEvent.click(screen.getByRole("button", { name: "\u2068Accept\u2069: \u2068Inès\u2069" }));
 
     expect(await screen.findByText("Not found.")).toBeTruthy();
     expect(callsTo("friends").length).toBe(before + 1);
@@ -243,7 +243,7 @@ describe("writing to a friend", () => {
     onCommand("conversations", () => []);
     onCommand("create_dm", () => "00000000-0000-7000-8000-00000000c009");
     await shown();
-    await fireEvent.click(screen.getByRole("button", { name: "Message: Bob" }));
+    await fireEvent.click(screen.getByRole("button", { name: "\u2068Message\u2069: \u2068Bob\u2069" }));
 
     await vi.waitFor(() => {
       expect(nav.conversation).toBe("00000000-0000-7000-8000-00000000c009");
@@ -257,7 +257,7 @@ describe("writing to a friend", () => {
       throw { code: "unreachable" };
     });
     await shown();
-    await fireEvent.click(screen.getByRole("button", { name: "Message: Bob" }));
+    await fireEvent.click(screen.getByRole("button", { name: "\u2068Message\u2069: \u2068Bob\u2069" }));
     expect(await screen.findByText(/The instance cannot be reached/)).toBeTruthy();
   });
 });
