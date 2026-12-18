@@ -92,10 +92,10 @@ export function banner(conversation: ConversationInfo): Banner | null {
     return make(alarmRow(c), "alarm", "alarm", "blocked", "view_trust");
   }
   if (c.state === "broken_by_resyncs") {
+    // The instance refuses a recreation, the engine a retry, in a read-only DM.
     if (c.resyncRetry === "failed") {
-      return make("broken_retry_failed", "alarm", "broken", "blocked", "recreate");
+      return make("broken_retry_failed", "alarm", "broken", "blocked", c.readOnly ? null : "recreate");
     }
-    // The engine refuses the retry in a read-only DM.
     return make(
       "broken",
       "alarm",

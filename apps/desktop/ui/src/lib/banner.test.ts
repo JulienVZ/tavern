@@ -188,6 +188,12 @@ describe("the order of the rows", () => {
     expect(of({ state: "broken_by_resyncs", resyncRetry: "trying" })?.action).toBeNull();
   });
 
+  it("never offers to recreate a read-only DM: the instance would refuse it", () => {
+    const broken = of({ state: "broken_by_resyncs", resyncRetry: "failed", readOnly: true });
+    expect(broken?.row).toBe("broken_retry_failed");
+    expect(broken?.action).toBeNull();
+  });
+
   it("waits for its group under a client to update until joined", () => {
     expect(of({ state: "outside", clientOutdatedSinceMs: 1 })?.sending).toBe("waiting");
   });
