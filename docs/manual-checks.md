@@ -1,0 +1,58 @@
+# Manual checks
+
+What a person checks by hand before each version, and on the first run on each operating system. Component tests run in jsdom and see neither the real webview nor the real keychain: this list covers what they cannot. Started with the manual check of task 12 (M2); add to it whenever a defect is found by hand.
+
+Note for each run: the commit, the operating system and its version, and every step that failed, with what was seen.
+
+## Before starting
+
+- Build the stack from the commit under test: `cd deploy && ./scripts/build.sh && docker compose up -d`. `curl http://localhost:8080/version` must give that commit in `commit`, without `-dirty`.
+- Start the clients from the same commit: `cd apps/desktop && pnpm tauri dev`, then `pnpm client bob` and `pnpm client alice-2` in other terminals. Restart them after any change to Rust code.
+- Two users, Alice and Bob, friends, Alice with two devices (`alice-2` is her second). Run the whole list once in English and once in French (system language), and once in the light theme and once in the dark one.
+
+## Accounts and devices
+
+1. Register with an invitation code; the recovery key is shown once. Sign out, sign in again: the same device and its history come back.
+2. Sign in on a second device: the first device shows the new device, with a way to revoke it. Each conversation explains that the new device has no earlier history.
+3. Revoke `alice-2` while its window is open: it says "This device was revoked", its account is gone from "Accounts on this computer", and signing in again enrols a new device.
+4. Revoke `alice-2` while its window is closed, then start it: its account is gone from the list, the message says its keys and local data were erased, and signing in enrols a new device without history.
+5. "Sign out and erase this device": confirmation first, then the account is gone from the list and the store directory is deleted (store paths below).
+
+## Friends
+
+6. Send a request by handle; an unknown handle says so. Accept, decline, cancel.
+7. With the DM open on both sides, remove the friend: the DM turns read only at once on both sides, and the composer closes. Become friends again: it can be written in again.
+8. Same with a block, the DM open on both sides: read only at once on both sides; the blocked user is never told they are blocked. Unblock.
+9. Remove a friend while the other user's window is closed: at their next start the DM is read only.
+
+## Messages
+
+10. Send and receive messages both ways; their order holds with both devices of Alice.
+11. Stop the server (`docker compose stop server`) and send a message: it says "waiting for the connection" and the "Connection lost" banner shows. Start the server again: the message leaves and the banner goes away on its own.
+12. With the server running, nothing shows "Connection lost" after an action fails for another reason.
+13. Unread messages: the DM open at its bottom, put another application in front, have Bob send a message: it stays unread (the count in the list). Bring the window to the front: it is read. Same with the window minimised, and with the DM scrolled up (read only once scrolled to the bottom).
+14. A device added after the start of a DM: its history starts with "Messages from before this device was added are not available here."
+
+## Trust
+
+15. The trust screen of a DM: the safety number in 12 groups of 5 digits and its QR code, the same on both sides. Its title, the number, the devices, the alarms and the confirmation of "Mark as verified" all name the other user by display name and handle, in full: a long one wraps, never ends with "…".
+16. "Mark as verified" asks first, then the screen shows it verified.
+
+## Layout and names
+
+17. Shrink the window as far as it goes (940 by 600 points): nothing overflows or overlaps in the DM, the trust screen, the friends and the settings (every tab). The settings' tabs stay on one line.
+18. A display name of 64 characters, then one of 64 characters without a space, and a handle of 32: names in lists end with "…" (in full on hover), names in the trust screen and in confirmations wrap.
+19. A display name written right to left (for example `مريم` or `שרה`): the sentences around it keep their order (a friend request sent, a confirmation, an alarm, the trust screen's title).
+20. A display name that starts with U+202E RIGHT-TO-LEFT OVERRIDE (paste it from a character viewer, then a few letters): it shows reversed inside the name only; no sentence around it turns around.
+21. A display name written `{handle}`: it shows as written, never replaced by a handle.
+
+## Memory
+
+22. Fill a test profile with 5,000 messages (see the commit "a tool that fills a test profile's store", `crates/client-core/examples/fill_store.rs`), open that DM, and read the memory of the client's processes (Activity Monitor on macOS, Task Manager on Windows, `ps` on Linux). The budget at rest is 150 MB, webview processes included.
+
+## On each operating system
+
+The first run on Windows (WebView2) and on Linux (WebKitGTK) does the whole list, then on each version at least 3, 7, 11, 13, 15, 17 and 19.
+
+- The keychain may ask for access on the first start of each profile: allow it.
+- Store directories: macOS `~/Library/Application Support/io.github.julienvz.tavern/accounts/`, Windows `%LOCALAPPDATA%\io.github.julienvz.tavern\accounts\`, Linux `~/.local/share/io.github.julienvz.tavern/accounts/`. Each account has a directory with an opaque name; a `<name>.erase` file beside one means an erasure to finish at the next start.
