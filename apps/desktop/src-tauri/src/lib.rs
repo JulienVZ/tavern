@@ -365,9 +365,9 @@ async fn attach(app: &AppHandle, session: &mut Session, client: Client) -> Resul
                         let mut session = shell.session.lock().await;
                         if session.syncs_started == started {
                             session.stop_sync().await;
-                            // A store left behind can never be opened again
-                            // (its part of the key is erased on the
-                            // instance), and the next sign-in replaces it.
+                            // What cannot be erased now is noted, logged by
+                            // the core and finished at the next start, before
+                            // anything else: nothing more to do here.
                             if let Some(client) = session.client.take() {
                                 let _ = client.forget_revoked_device().await;
                             }

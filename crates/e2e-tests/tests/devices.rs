@@ -451,3 +451,45 @@ async fn a_session_ended_by_a_revocation_erases_the_device() {
     let next = sign_in(&laptop, &account.handle, PASSWORD).await;
     assert!(next.new_device);
 }
+
+/// Review of task 12: the erasure of a revoked device that could not delete
+/// its local store (a file held open, a permission) is noted and finished
+/// at the next start, before anything else.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL"]
+async fn an_erasure_that_failed_is_finished_at_the_next_start() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let server = Server::spawn().await;
+    let laptop = server.new_computer();
+    let account = register(&server, &laptop, "erasure").await;
+    let on_laptop = sign_in(&laptop, &account.handle, PASSWORD).await.client;
+    let laptop_device = on_laptop.device_id();
+    let laptop_store = store_dir(&on_laptop);
+    let on_desktop = sign_in(&server.new_computer(), &account.handle, PASSWORD)
+        .await
+        .client;
+    on_desktop.revoke_device(laptop_device).await.unwrap();
+
+    // Nothing in the store's directory can be deleted while it learns it.
+    let permissions = |mode| std::fs::Permissions::from_mode(mode);
+    std::fs::set_permissions(&laptop_store, permissions(0o500)).unwrap();
+    let learnt = on_laptop.session_ended().await;
+    std::fs::set_permissions(&laptop_store, permissions(0o700)).unwrap();
+    assert_eq!(learnt.unwrap(), Some(SessionEnd::Revoked));
+    assert!(laptop.known_accounts().unwrap().accounts.is_empty());
+    assert!(laptop_store.exists(), "the deletion failed");
+    drop(on_laptop);
+
+    // The next start finishes it first.
+    assert!(laptop.resume().await.unwrap().is_none());
+    assert!(!laptop_store.exists(), "its local store is erased");
+    let accounts = laptop_store.parent().unwrap();
+    let left: Vec<_> = std::fs::read_dir(accounts)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .filter(|name| name.to_string_lossy().ends_with(".erase"))
+        .collect();
+    assert!(left.is_empty(), "the note is gone: {left:?}");
+}
