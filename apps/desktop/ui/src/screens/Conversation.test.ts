@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // @vitest-environment jsdom
 import { fireEvent, render, screen, within } from "@testing-library/svelte";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { ConversationInfo, MessageRow } from "../lib/api";
 import { conversationChanged, forgetConversations } from "../lib/conversations.svelte";
@@ -47,6 +47,10 @@ beforeEach(() => {
     qrPayload: "00",
     level: "verified",
   }));
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
 });
 
 async function open(): Promise<void> {
@@ -134,6 +138,77 @@ describe("a DM", () => {
     await vi.waitFor(() => {
       expect(callsTo("mark_read")).toEqual([{ conversationId: DM, seq: 2 }]);
     });
+  });
+
+  it("marks nothing read while the window is in the background, then on focus", async () => {
+    const focus = vi.spyOn(document, "hasFocus").mockReturnValue(false);
+    shown = info({ unread: 1 });
+    await open();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(callsTo("mark_read")).toEqual([]);
+
+    focus.mockReturnValue(true);
+    window.dispatchEvent(new Event("focus"));
+    await vi.waitFor(() => {
+      expect(callsTo("mark_read")).toEqual([{ conversationId: DM, seq: 2 }]);
+    });
+  });
+
+  it("marks nothing read while the window is hidden, then once it shows", async () => {
+    const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+    shown = info({ unread: 1 });
+    await open();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(callsTo("mark_read")).toEqual([]);
+
+    visibility.mockReturnValue("visible");
+    document.dispatchEvent(new Event("visibilitychange"));
+    await vi.waitFor(() => {
+      expect(callsTo("mark_read")).toEqual([{ conversationId: DM, seq: 2 }]);
+    });
+  });
+
+  it("marks nothing read that arrives while the view is scrolled up", async () => {
+    await open();
+    const scroller = document.querySelector<HTMLElement>(".scroller");
+    if (scroller === null) {
+      throw new Error("no scroller");
+    }
+    Object.defineProperty(scroller, "scrollHeight", { configurable: true, value: 1000 });
+    Object.defineProperty(scroller, "clientHeight", { configurable: true, value: 300 });
+    scroller.scrollTop = 200;
+    await fireEvent.scroll(scroller);
+
+    shown = info({ unread: 1 });
+    rows = [...rows, text(3, "while away", at + 60_000)];
+    conversationChanged(DM);
+    await screen.findByText("while away");
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(callsTo("mark_read")).toEqual([]);
+  });
+
+  it("tries again a marking that failed, and counts it done only once it succeeded", async () => {
+    let fails = 1;
+    onCommand("mark_read", () => {
+      if (fails > 0) {
+        fails -= 1;
+        throw { code: "internal" };
+      }
+      return undefined;
+    });
+    shown = info({ unread: 1 });
+    await open();
+    await vi.waitFor(
+      () => {
+        expect(callsTo("mark_read")).toEqual([
+          { conversationId: DM, seq: 2 },
+          { conversationId: DM, seq: 2 },
+        ]);
+      },
+      { timeout: 4000 },
+    );
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(callsTo("mark_read")).toHaveLength(2);
   });
 
   it("marks nothing read when nothing is unread", async () => {

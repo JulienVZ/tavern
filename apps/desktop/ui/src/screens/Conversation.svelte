@@ -221,16 +221,66 @@
     paging = false;
   }
 
-  /** The rows seen at the bottom are read: the cursor moves (never back). */
+  /** The window is shown and in front: what is at the bottom is seen. */
+  function inFront(): boolean {
+    return document.visibilityState === "visible" && document.hasFocus();
+  }
+
+  /** A marking sent and not answered yet. */
+  let marking = false;
+  /** The wait before a failed marking is tried again. */
+  let markRetry: ReturnType<typeof setTimeout> | null = null;
+  let markDelay = 1000;
+
+  /**
+   * The rows seen at the bottom, the window in front, are read: the cursor
+   * moves (never back), counted done once the core took it.
+   */
   function markRead(): void {
     const seq = lastRead(win);
-    if (!stuck || seq === null || seq <= marked || info === null || info.unread === 0) {
+    if (
+      !stuck ||
+      !inFront() ||
+      marking ||
+      seq === null ||
+      seq <= marked ||
+      info === null ||
+      info.unread === 0
+    ) {
       return;
     }
-    marked = seq;
-    // Not an action of the user: a failure leaves the messages unread.
-    void guarded(() => api.markRead(id, seq));
+    marking = true;
+    // Not an action of the user: a failure is tried again, quietly.
+    void guarded(() => api.markRead(id, seq)).then((result) => {
+      marking = false;
+      if (result.ok) {
+        marked = Math.max(marked, seq);
+        markDelay = 1000;
+        markRead();
+      } else if (markRetry === null) {
+        markRetry = setTimeout(() => {
+          markRetry = null;
+          markRead();
+        }, markDelay);
+        markDelay = Math.min(markDelay * 2, 60_000);
+      }
+    });
   }
+
+  // Seen again when the window comes to the front.
+  $effect(() => {
+    const again = (): void => markRead();
+    window.addEventListener("focus", again);
+    document.addEventListener("visibilitychange", again);
+    return () => {
+      window.removeEventListener("focus", again);
+      document.removeEventListener("visibilitychange", again);
+      if (markRetry !== null) {
+        clearTimeout(markRetry);
+        markRetry = null;
+      }
+    };
+  });
 
   function onscroll(): void {
     if (scroller === null) {
