@@ -211,6 +211,8 @@ export interface ConversationInfo {
   resyncRetry: "none" | "trying" | "failed";
   /** The user kept the pinned keys: the group is recreated with them. */
   recreatePinned: boolean;
+  /** Which changed key they answered so; `null` when unknown (kept by an earlier version). */
+  recreateCause: AlarmKind | null;
   /** The kinds of its open alarms, those only keeping the pinned key lifts first. */
   openAlarms: AlarmKind[];
   unread: number;

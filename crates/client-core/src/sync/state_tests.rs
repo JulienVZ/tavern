@@ -1799,6 +1799,10 @@ fn keeping_the_pinned_key() {
     let kept = step_of(&alarmed, Some(CommitKind::Member), keep);
     assert_eq!(kept.conversation.state, State::Outside);
     assert_eq!(kept.conversation.recreate_pinned, Some(5));
+    assert_eq!(
+        kept.conversation.recreate_cause,
+        Some(AlarmCause::IdentityChanged)
+    );
     assert!(!kept.conversation.recreation_requested);
     assert_eq!(
         kept.actions,
@@ -1831,6 +1835,23 @@ fn keeping_the_pinned_key() {
     let lifted = step_of(&stays.conversation, None, Trigger::AlarmLifted);
     assert_eq!(lifted.conversation.state, State::Outside);
     assert_eq!(lifted.conversation.recreate_pinned, Some(5));
+    // Both kinds kept, in either order: the identity key is the one told.
+    let device = Trigger::KeptPinned {
+        user: BOB,
+        cause: AlarmCause::DeviceChanged,
+    };
+    for (first, second) in [(keep, device), (device, keep)] {
+        let once = step(&alarmed, None, left, first);
+        let twice = step_of(&once.conversation, None, second);
+        assert_eq!(
+            twice.conversation.recreate_cause,
+            Some(AlarmCause::IdentityChanged)
+        );
+    }
+    assert_eq!(
+        step_of(&alarmed, None, device).conversation.recreate_cause,
+        Some(AlarmCause::DeviceChanged)
+    );
     // Keeping is no answer to the other causes, and only in an alarm.
     let policy = Trigger::KeptPinned {
         user: BOB,

@@ -500,6 +500,15 @@ const V12_HISTORY_FROM: &str = "
         CHECK (history_from_seq >= 0);
 ";
 
+const V13_RECREATE_CAUSE: &str = "
+    -- Why the user kept the pinned keys (`recreate_pinned`): a device's key
+    -- changed (5) or an identity key (6), the causes of `alarms`. The alarm
+    -- is lifted by the same decision, so it no longer tells. Unknown (NULL)
+    -- for a decision made before this version.
+    ALTER TABLE conversations ADD COLUMN recreate_cause INTEGER
+        CHECK (recreate_cause IS NULL OR (recreate_pinned = 1 AND recreate_cause IN (5, 6)));
+";
+
 pub(super) const MIGRATIONS: &[&str] = &[
     V1_STORE_INFO,
     V2_MLS,
@@ -513,6 +522,7 @@ pub(super) const MIGRATIONS: &[&str] = &[
     V10_TRUST,
     V11_INTERFACE,
     V12_HISTORY_FROM,
+    V13_RECREATE_CAUSE,
 ];
 
 /// The schema version this client writes.

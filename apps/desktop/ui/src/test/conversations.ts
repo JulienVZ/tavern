@@ -24,6 +24,7 @@ export function info(overrides: Partial<ConversationInfo> = {}): ConversationInf
     messagesLostFromMs: null,
     resyncRetry: "none",
     recreatePinned: false,
+    recreateCause: null,
     openAlarms: [],
     unread: 0,
     peerId: BOB,

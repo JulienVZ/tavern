@@ -32,6 +32,7 @@ export type Row =
   | "waiting_instance_identity"
   | "waiting_instance_device"
   | "recreating_pinned"
+  | "waiting_instance"
   | "creation_failed"
   | "being_removed"
   | "unjoinable"
@@ -86,6 +87,19 @@ function alarmRow(conversation: ConversationInfo): Row {
 }
 
 /** The banner of `conversation`, or `null` in a joined conversation with nothing to say. */
+/** Which key was kept: its alarm is lifted, the decision alone tells. */
+function waitingRow(conversation: ConversationInfo): Row {
+  switch (conversation.recreateCause) {
+    case "identity_changed":
+      return "waiting_instance_identity";
+    case "device_changed":
+      return "waiting_instance_device";
+    default:
+      // Kept by a version that did not note which.
+      return "waiting_instance";
+  }
+}
+
 export function banner(conversation: ConversationInfo): Banner | null {
   const c = conversation;
   if (c.state === "broken_by_alarm") {
@@ -125,14 +139,7 @@ export function banner(conversation: ConversationInfo): Banner | null {
     return make("keys_unavailable", "warn", "keys_unavailable", "waiting");
   }
   if (c.recreatePinned && c.creationFailed) {
-    return make(
-      c.openAlarms.includes("device_changed") && !c.openAlarms.includes("identity_changed")
-        ? "waiting_instance_device"
-        : "waiting_instance_identity",
-      "warn",
-      "waiting_instance",
-      "waiting",
-    );
+    return make(waitingRow(c), "warn", "waiting_instance", "waiting");
   }
   if (c.recreatePinned) {
     return make("recreating_pinned", "info", "preparing", "waiting");

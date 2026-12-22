@@ -827,6 +827,9 @@ struct ConversationItem {
     resync_retry: &'static str,
     /// The user kept the pinned keys: the group is recreated with them.
     recreate_pinned: bool,
+    /// Which changed key they answered so: `identity_changed`,
+    /// `device_changed`, or null when unknown.
+    recreate_cause: Option<&'static str>,
     /// The kinds of its open alarms, those only keeping the pinned key
     /// lifts first.
     open_alarms: Vec<&'static str>,
@@ -928,6 +931,7 @@ impl From<ConversationView> for ConversationItem {
                 ResyncRetryView::Failed => "failed",
             },
             recreate_pinned: view.recreate_pinned,
+            recreate_cause: view.recreate_cause.map(alarm_kind),
             open_alarms: view.open_alarms.iter().copied().map(alarm_kind).collect(),
             unread: view.unread,
             peer_id: view.peer,
@@ -1781,10 +1785,6 @@ pub fn run() -> std::result::Result<(), tauri::Error> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-#[cfg(test)]
 mod session_end_tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
@@ -1985,6 +1985,10 @@ mod session_end_tests {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
     #[test]
     fn gateway_events_are_tagged_for_the_webview() {
         let id = Uuid::from_u128(7);
@@ -2107,6 +2111,7 @@ mod session_end_tests {
             messages_lost_from_ms: Some(6),
             resync_retry: ResyncRetryView::Failed,
             recreate_pinned: true,
+            recreate_cause: Some(AlarmKind::DeviceChanged),
             open_alarms: vec![AlarmKind::DeviceChanged, AlarmKind::Leaf],
             unread: 4,
             peer: Some(id),
@@ -2136,7 +2141,7 @@ mod session_end_tests {
         assert_eq!(
             serde_json::to_string(&item).unwrap(),
             format!(
-                r#"{{"conversationId":"{id}","state":"broken_by_alarm","readOnly":false,"instanceTooOld":true,"creationFailed":false,"stalled":true,"keysUnavailable":false,"outgoing":[{{"localId":1,"text":"later","status":"failed","createdAtMs":3,"failure":"refused_permanently"}},{{"localId":2,"text":"waits","status":"waiting","createdAtMs":4,"failure":null}}],"continuationOf":null,"continuedBy":"{id}","clientOutdatedSinceMs":5,"messagesLostFromMs":6,"resyncRetry":"failed","recreatePinned":true,"openAlarms":["device_changed","leaf"],"unread":4,"peerId":"{id}","peerHandle":"bob","peerDisplayName":"Bob","memberDevices":[{{"userId":"{id}","devices":0}}],"historyFromSeq":9}}"#
+                r#"{{"conversationId":"{id}","state":"broken_by_alarm","readOnly":false,"instanceTooOld":true,"creationFailed":false,"stalled":true,"keysUnavailable":false,"outgoing":[{{"localId":1,"text":"later","status":"failed","createdAtMs":3,"failure":"refused_permanently"}},{{"localId":2,"text":"waits","status":"waiting","createdAtMs":4,"failure":null}}],"continuationOf":null,"continuedBy":"{id}","clientOutdatedSinceMs":5,"messagesLostFromMs":6,"resyncRetry":"failed","recreatePinned":true,"recreateCause":"device_changed","openAlarms":["device_changed","leaf"],"unread":4,"peerId":"{id}","peerHandle":"bob","peerDisplayName":"Bob","memberDevices":[{{"userId":"{id}","devices":0}}],"historyFromSeq":9}}"#
             )
         );
     }

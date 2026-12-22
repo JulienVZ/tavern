@@ -686,6 +686,7 @@ pub(crate) fn step(
             .is_some_and(|kept| entered.generation > kept)
         {
             entered.recreate_pinned = None;
+            entered.recreate_cause = None;
         }
         // A join made (issue #13): the group holds no certificate this
         // client cannot read; reading may find one again.
@@ -1059,6 +1060,11 @@ fn transition(
                         kept.max(conversation.generation)
                     }),
             );
+            // Both kinds kept: the identity key says the more.
+            next.recreate_cause = match conversation.recreate_cause {
+                Some(AlarmCause::IdentityChanged) => Some(AlarmCause::IdentityChanged),
+                _ => Some(cause),
+            };
             if context.alarms_left {
                 return Step::to(&next, state, &[KeepPinned { user, cause }]);
             }

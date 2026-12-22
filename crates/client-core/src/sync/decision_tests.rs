@@ -27,6 +27,7 @@ use tavern_protocol::rest;
 use uuid::Uuid;
 
 use super::engine_tests::{Running, connected, joined, kept_conversation, start, stop, until};
+use super::live::conversation_view;
 use super::testing::{CONVERSATION, Device, Dm, FakeInstance, NOW_MS};
 use super::*;
 use crate::local::sync::{self as kept, AlarmRecord, BrokenCause, Conversation, State};
@@ -76,6 +77,17 @@ async fn has_group(dm: &Dm, id: Uuid, generation: u32) -> bool {
         })
         .await
         .unwrap()
+}
+
+/// The conversation as the interface gets it.
+async fn view_of(running: &Running) -> ConversationView {
+    let read = running
+        .engine
+        .kept(CONVERSATION, None)
+        .await
+        .unwrap()
+        .unwrap();
+    conversation_view(&running.engine, read).0
 }
 
 fn alarmed(conversation: &Option<Conversation>) -> bool {
@@ -160,6 +172,7 @@ async fn keeping_the_pinned_key_recreates_without_a_new_alarm() {
     let kept = kept_conversation(&dm).await.unwrap();
     assert_eq!(kept.state, State::Joined, "no new alarm");
     assert_eq!(kept.recreate_pinned, None, "done once joined later");
+    assert_eq!(kept.recreate_cause, None);
     let alarms = alarms_of(&dm, CONVERSATION).await;
     assert_eq!(alarms.len(), 1);
     assert!(alarms[0].lifted);
@@ -243,6 +256,9 @@ async fn an_alarm_left_open_keeps_the_conversation_in_it() {
             State::Broken(BrokenCause::Alarm),
             "{kept_only:?}"
         );
+        let view = view_of(&running).await;
+        assert_eq!(view.open_alarms, [AlarmKind::Policy]);
+        assert_eq!(view.recreate_cause, Some(kept_only.into()));
         let alarms = alarms_of(&dm, CONVERSATION).await;
         assert!(
             alarms
@@ -557,8 +573,12 @@ async fn a_pinned_key_kept_before_the_list_is_recreated_at_the_pass() {
     stop(running.engine).await;
     let kept = kept_conversation(&dm).await.unwrap();
     assert_eq!(
-        (kept.state, kept.recreate_pinned),
-        (State::Outside, Some(0))
+        (kept.state, kept.recreate_pinned, kept.recreate_cause),
+        (
+            State::Outside,
+            Some(0),
+            Some(kept::AlarmCause::IdentityChanged)
+        )
     );
     assert!(alarms_of(&dm, CONVERSATION).await[0].lifted);
     let again = connected_on(&dm, &instance).await;
@@ -701,6 +721,14 @@ async fn a_recreation_given_up_goes_again_once_the_pinned_key_is_served() {
     })
     .await;
     assert_eq!(submitted(), 2, "made again once");
+    // What the interface gets while it waits for the instance (the
+    // banner's row 9): the alarm is lifted, so only the decision kept
+    // tells which key it is about.
+    let view = view_of(&running).await;
+    assert_eq!(view.state, ConversationState::NeedsRecreation);
+    assert!(view.recreate_pinned && view.creation_failed);
+    assert_eq!(view.open_alarms, []);
+    assert_eq!(view.recreate_cause, Some(AlarmKind::IdentityChanged));
     // A new connection, the key still served differently: nothing.
     running.gateway.send(connected(9)).await.unwrap();
     tokio::time::sleep(Duration::from_secs(60)).await;

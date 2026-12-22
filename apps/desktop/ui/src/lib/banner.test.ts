@@ -66,9 +66,11 @@ describe("each row of the table", () => {
       { state: "no_group", keysUnavailable: true },
       { row: "keys_unavailable", level: "warn", action: null, pill: "keys_unavailable", sending: "waiting" },
     ],
+    // As the engine gives it (`a_recreation_given_up_goes_again_once_the_
+    // pinned_key_is_served`): keeping the key lifted the alarm.
     [
       "9 waiting for the instance, a key",
-      { state: "needs_recreation", recreatePinned: true, creationFailed: true, openAlarms: ["identity_changed"] },
+      { state: "needs_recreation", recreatePinned: true, creationFailed: true, openAlarms: [], recreateCause: "identity_changed" },
       {
         row: "waiting_instance_identity",
         level: "warn",
@@ -79,9 +81,20 @@ describe("each row of the table", () => {
     ],
     [
       "9 waiting for the instance, a device's key",
-      { state: "needs_recreation", recreatePinned: true, creationFailed: true, openAlarms: ["device_changed"] },
+      { state: "needs_recreation", recreatePinned: true, creationFailed: true, openAlarms: [], recreateCause: "device_changed" },
       {
         row: "waiting_instance_device",
+        level: "warn",
+        action: null,
+        pill: "waiting_instance",
+        sending: "waiting",
+      },
+    ],
+    [
+      "9 waiting for the instance, a decision of an earlier version",
+      { state: "needs_recreation", recreatePinned: true, creationFailed: true, openAlarms: [], recreateCause: null },
+      {
+        row: "waiting_instance",
         level: "warn",
         action: null,
         pill: "waiting_instance",
@@ -171,7 +184,7 @@ describe("the order of the rows", () => {
     ["read only before a key unavailable (I1)", { readOnly: true, keysUnavailable: true }, "read_only"],
     ["a client to update before a key unavailable", { clientOutdatedSinceMs: 1, keysUnavailable: true }, "client_outdated"],
     ["a key unavailable before the recreation", { keysUnavailable: true, recreatePinned: true }, "keys_unavailable"],
-    ["waiting for the instance before could not create", { state: "no_group", recreatePinned: true, creationFailed: true }, "waiting_instance_identity"],
+    ["waiting for the instance before could not create", { state: "no_group", recreatePinned: true, creationFailed: true }, "waiting_instance"],
     ["the pinned recreation before its state", { state: "unjoinable", recreatePinned: true }, "recreating_pinned"],
     ["could not create before to recreate", { state: "needs_recreation", creationFailed: true }, "creation_failed"],
     ["a failed creation shows only where there is no group", { state: "joining", creationFailed: true, memberDevices: null }, "preparing"],

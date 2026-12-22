@@ -476,6 +476,20 @@ describe("the banner", () => {
     expect(callsTo("recreate_conversation")).toEqual([{ conversationId: DM }]);
   });
 
+  it("says which key was kept while it waits for the instance, if known", async () => {
+    const waiting = { state: "needs_recreation", recreatePinned: true, creationFailed: true } as const;
+    for (const [recreateCause, sentence] of [
+      ["identity_changed", /^You kept .*'s pinned key\. /],
+      ["device_changed", /^You kept the pinned key of a device of /],
+      [null, /^You kept the pinned key of .* or of one of their devices\. /],
+    ] as const) {
+      shown = info({ ...waiting, recreateCause });
+      const { unmount } = render(Conversation, { id: DM });
+      expect(await screen.findByText(sentence)).toBeTruthy();
+      unmount();
+    }
+  });
+
   it("shows a refused retry", async () => {
     onCommand("retry_creation", () => {
       throw { code: "unreachable" };

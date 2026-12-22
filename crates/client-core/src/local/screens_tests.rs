@@ -462,3 +462,50 @@ async fn unread_messages_are_rows_across_a_restore() {
     .unwrap();
     assert_eq!(unread, (2, 1));
 }
+
+/// Schema 13: a decision to keep the pinned keys made before it stays, its
+/// cause unknown; a cause never stands without the decision, and only for
+/// the two alarms it answers.
+#[tokio::test]
+async fn a_decision_kept_before_version_13_has_no_cause() {
+    use super::migrations::{MIGRATIONS, upgrade};
+    let (_dir, store) = store();
+    store
+        .run(|connection| {
+            // Back to version 12: the column of version 13 alone.
+            connection
+                .execute_batch("ALTER TABLE conversations DROP COLUMN recreate_cause")
+                .and_then(|()| connection.pragma_update(None, "user_version", 12))
+                .and_then(|()| {
+                    connection.execute(
+                        "INSERT INTO conversations (conversation_id, state, generation, cursor, \
+                         acked_seq, read_only, tries, creations_refused, report, report_sends, \
+                         created_at_ms, updated_at_ms, recreation_requested, recreate_pinned, \
+                         alarm_generation) \
+                         VALUES (?1, 1, 4, 12, 12, 0, 0, 0, 0, 0, 5, 5, 0, 1, 4)",
+                        [CONVERSATION.as_bytes().as_slice()],
+                    )
+                })
+                .map_err(|error| super::database(&error))?;
+            assert_eq!(MIGRATIONS.len(), 13);
+            upgrade(connection, 12, 13)
+        })
+        .await
+        .unwrap();
+    let kept = with(&store, |tx| conversation(tx, CONVERSATION))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((kept.recreate_pinned, kept.recreate_cause), (Some(4), None));
+    for refused in [
+        "UPDATE conversations SET recreate_cause = 1",
+        "UPDATE conversations SET recreate_pinned = 0, alarm_generation = NULL, recreate_cause = 6",
+    ] {
+        let done = with(&store, move |tx| {
+            tx.execute_batch(refused)
+                .map_err(|error| super::database(&error))
+        })
+        .await;
+        assert!(done.is_err(), "{refused}");
+    }
+}

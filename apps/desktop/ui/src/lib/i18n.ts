@@ -125,6 +125,9 @@ const en = {
   "banner.recreating_pinned.title": "Preparing…",
   "banner.recreating_pinned.body": "Recreating with the pinned keys.",
   "banner.creation_failed.title": "Could not create",
+  "banner.waiting_instance.title": "Waiting for the instance",
+  "banner.waiting_instance.body":
+    "You kept the pinned key of {name} or of one of their devices. The instance still serves another key: the recreation waits until it serves the right one again.",
   "banner.creation_failed.body": "The conversation with {name} could not be created.",
   "banner.being_removed.title": "Preparing…",
   "banner.being_removed.body":
@@ -731,6 +734,9 @@ const fr: Catalogue = {
   "banner.creation_failed.body": "La conversation avec {name} n'a pas pu être créée.",
   "banner.being_removed.title": "Préparation…",
   "banner.being_removed.body":
+  "banner.waiting_instance.title": "En attente de l'instance",
+  "banner.waiting_instance.body":
+    "Vous avez gardé la clé épinglée de {name} ou d'un de ses appareils. L'instance sert encore une autre clé : la recréation attend qu'elle serve de nouveau la bonne.",
     "Retrait du groupe en cours : lecture des derniers messages, puis nouvelle jonction.",
   "banner.unjoinable.title": "Jonction impossible",
   "banner.unjoinable.body":

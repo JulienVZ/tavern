@@ -699,6 +699,7 @@ async fn alarms_are_kept_apart() {
         from_ms: Some(NOW_MS - 9),
     });
     conversation.recreate_pinned = Some(1 << 16);
+    conversation.recreate_cause = Some(AlarmCause::DeviceChanged);
     let row = conversation.clone();
     let (new, again, alarms, read) = with(&store, move |tx| {
         put_conversation(tx, &row, NOW_MS)?;

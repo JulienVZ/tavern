@@ -341,6 +341,10 @@ pub struct ConversationView {
     /// The user kept the pinned keys: the group is recreated with them
     /// (with `creation_failed`, the instance still serves another key).
     pub recreate_pinned: bool,
+    /// Which alarm the user answered by keeping them (a changed identity
+    /// key, or a changed device key): that alarm is lifted, and no longer
+    /// among the open ones. `None` when unknown.
+    pub recreate_cause: Option<AlarmKind>,
     /// The kinds of the alarms open in the conversation, those that only
     /// keeping the pinned key lifts first.
     pub open_alarms: Vec<AlarmKind>,
@@ -1239,6 +1243,7 @@ pub(crate) fn conversation_view<I: Instance>(
             kept::ResyncRetry::Failed => ResyncRetryView::Failed,
         },
         recreate_pinned: kept.conversation.recreate_pinned.is_some(),
+        recreate_cause: kept.conversation.recreate_cause.map(AlarmKind::from),
         open_alarms: kept
             .open_alarms
             .iter()
