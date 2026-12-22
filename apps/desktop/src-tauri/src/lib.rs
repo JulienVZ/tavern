@@ -684,18 +684,33 @@ struct SessionEndedView {
 /// if it was revoked (the REST API can answer before the gateway tells it).
 #[tauri::command]
 async fn session_ended(shell: State<'_, Shell>) -> Result<SessionEndedView> {
-    let mut session = shell.session.lock().await;
-    session.stop_sync().await;
-    let mut device_revoked = false;
-    if let Some(client) = session.client.take() {
-        device_revoked = client.session_ended().await? == Some(SessionEnd::Revoked);
+    end_session(&shell).await
+}
+
+async fn end_session(shell: &Shell) -> Result<SessionEndedView> {
+    let client = {
+        let mut session = shell.session.lock().await;
+        session.stop_sync().await;
+        session.client.take()
+    };
+    // The session is free while the gateway is asked (up to half a minute):
+    // the user may sign in again at once.
+    let reason = match &client {
+        Some(client) => client.end_reason().await,
+        None => None,
+    };
+    let session = shell.session.lock().await;
+    if let Some(client) = client {
+        // What fails is logged by the core, and an erasure is finished at
+        // the next start: the accounts are listed all the same.
+        let _ = client.settle_end(reason).await;
     }
     let known_handles = match session.instance.as_ref() {
         Some(instance) => known_handles(instance)?,
         None => Vec::new(),
     };
     Ok(SessionEndedView {
-        device_revoked,
+        device_revoked: reason == Some(SessionEnd::Revoked),
         known_handles,
     })
 }
@@ -1768,6 +1783,207 @@ pub fn run() -> std::result::Result<(), tauri::Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+#[cfg(test)]
+mod session_end_tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    use tavern_client_core::{KnownAccount, KnownAccounts, MemoryStore, StoredDevice};
+    use tavern_protocol::rest::{B64, Me};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::sync::oneshot;
+
+    use super::*;
+
+    const USER: Uuid = Uuid::from_u128(1);
+    const DEVICE: Uuid = Uuid::from_u128(2);
+
+    /// A keychain whose writes fail on demand.
+    #[derive(Default)]
+    struct Keychain {
+        store: MemoryStore,
+        read_only: AtomicBool,
+    }
+
+    impl SecretStore for Keychain {
+        fn read(
+            &self,
+            key: &str,
+        ) -> std::result::Result<Option<zeroize::Zeroizing<Vec<u8>>>, ClientError> {
+            self.store.read(key)
+        }
+
+        fn write(&self, key: &str, secret: &[u8]) -> std::result::Result<(), ClientError> {
+            if self.read_only.load(Ordering::SeqCst) {
+                return Err(ClientError::Store("read only (test)".to_owned()));
+            }
+            self.store.write(key, secret)
+        }
+
+        fn delete(&self, key: &str) -> std::result::Result<(), ClientError> {
+            self.store.delete(key)
+        }
+    }
+
+    async fn request_line(stream: &mut TcpStream) -> String {
+        let mut request = Vec::new();
+        let mut byte = [0; 1];
+        while !request.ends_with(b"\r\n\r\n") {
+            if stream.read(&mut byte).await.unwrap() == 0 {
+                break;
+            }
+            request.push(byte[0]);
+        }
+        String::from_utf8(request).unwrap()
+    }
+
+    /// An instance that answers `me`, then keeps the gateway's question
+    /// waiting until told; the shell of a window signed in there.
+    struct Window {
+        shell: Shell,
+        keychain: Arc<Keychain>,
+        asked: oneshot::Receiver<()>,
+        answer: oneshot::Sender<()>,
+        _data: tempfile::TempDir,
+    }
+
+    async fn signed_in_window() -> Window {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url =
+            InstanceUrl::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let (asking, asked) = oneshot::channel();
+        let (answer, answered) = oneshot::channel();
+        tokio::spawn(async move {
+            let me = serde_json::to_string(&Me {
+                user_id: USER,
+                handle: "alice".to_owned(),
+                display_name: "Alice".to_owned(),
+                is_admin: false,
+                totp_enabled: false,
+                identity_key: B64(vec![0; 32]),
+                device_id: DEVICE,
+            })
+            .unwrap();
+            let (mut stream, _) = listener.accept().await.unwrap();
+            assert!(
+                request_line(&mut stream)
+                    .await
+                    .starts_with("GET /v1/users/me")
+            );
+            let head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                 content-length: {}\r\nconnection: close\r\n\r\n",
+                me.len()
+            );
+            stream.write_all(head.as_bytes()).await.unwrap();
+            stream.write_all(me.as_bytes()).await.unwrap();
+            drop(stream);
+            let (mut stream, _) = listener.accept().await.unwrap();
+            assert!(
+                request_line(&mut stream)
+                    .await
+                    .starts_with("GET /gateway/v1")
+            );
+            let _ = asking.send(());
+            let _ = answered.await;
+        });
+
+        let keychain = Arc::new(Keychain::default());
+        let record = StoredDevice {
+            user_id: USER,
+            handle: "alice".to_owned(),
+            device_id: DEVICE,
+            device_seed: B64(vec![1; 32]),
+            wrapped_store_key: B64(vec![2; 73]),
+            session_token: Some(B64(vec![3; 32])),
+            store_key: Some(B64(vec![4; 32])),
+            local_store_created: false,
+        };
+        let known = KnownAccounts {
+            accounts: vec![KnownAccount {
+                user_id: USER,
+                handle: "alice".to_owned(),
+            }],
+            last: Some(USER),
+        };
+        let write = |key: &str, value: Vec<u8>| keychain.store.write(key, &value).unwrap();
+        write(url.as_str(), serde_json::to_vec(&known).unwrap());
+        write(
+            &format!("{}@{USER}", url.as_str()),
+            serde_json::to_vec(&record).unwrap(),
+        );
+        let data = tempfile::tempdir().unwrap();
+        let lock = Arc::new(ProfileLock::acquire(data.path(), None).unwrap());
+        let instance = InstanceClient::new(url, keychain.clone(), Arc::clone(&lock)).unwrap();
+        let resumed = instance.resume().await.unwrap().expect("a session kept");
+        let shell = Shell {
+            store: keychain.clone(),
+            profile_lock: Ok(lock),
+            session: Mutex::new(Session {
+                instance: Some(instance),
+                client: Some(resumed.client),
+                ..Session::default()
+            }),
+            clipboard: std::sync::Mutex::default(),
+        };
+        Window {
+            shell,
+            keychain,
+            asked,
+            answer,
+            _data: data,
+        }
+    }
+
+    /// The question to the gateway takes up to half a minute: a sign-in
+    /// started meanwhile does not wait for it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_session_is_free_while_the_gateway_is_asked() {
+        let Window {
+            shell,
+            asked,
+            answer,
+            _data,
+            ..
+        } = signed_in_window().await;
+        let shell = Arc::new(shell);
+        let ending = tokio::spawn({
+            let shell = Arc::clone(&shell);
+            async move { end_session(&shell).await }
+        });
+        asked.await.unwrap();
+        {
+            let session = tokio::time::timeout(Duration::from_secs(2), shell.session.lock())
+                .await
+                .expect("the session is not held during the question");
+            assert!(session.client.is_none(), "already signed out");
+        }
+        answer.send(()).unwrap();
+        let ended = ending.await.unwrap().unwrap();
+        assert!(!ended.device_revoked);
+        assert_eq!(ended.known_handles, ["alice"]);
+    }
+
+    /// What fails while the session is forgotten never keeps the list of
+    /// accounts from the interface.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_accounts_are_listed_even_when_the_end_fails() {
+        let Window {
+            shell,
+            keychain,
+            answer,
+            _data,
+            ..
+        } = signed_in_window().await;
+        keychain.read_only.store(true, Ordering::SeqCst);
+        answer.send(()).unwrap();
+        let ended = end_session(&shell).await.expect("the list all the same");
+        assert_eq!(ended.known_handles, ["alice"]);
+        assert!(shell.session.lock().await.client.is_none());
+    }
+}
 
     #[test]
     fn gateway_events_are_tagged_for_the_webview() {

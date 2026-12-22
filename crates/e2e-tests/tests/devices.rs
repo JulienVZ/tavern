@@ -572,3 +572,44 @@ async fn a_record_the_credential_store_keeps_is_not_a_device() {
     assert!(again.new_device);
     assert_ne!(again.client.device_id(), revoked);
 }
+
+/// The end of a session takes a while to be told (the gateway is asked
+/// why), and the user signs in again meanwhile: what the old session's end
+/// does then never touches the new one, whatever the reason.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL"]
+async fn the_end_of_an_old_session_never_touches_a_later_sign_in() {
+    let server = Server::spawn().await;
+    let laptop = server.new_computer();
+    let account = register(&server, &laptop, "lateend").await;
+
+    // The same device signed in again: its session is kept.
+    let old = sign_in(&laptop, &account.handle, PASSWORD).await.client;
+    let reason = old.end_reason().await;
+    assert_eq!(reason, None);
+    let later = sign_in(&laptop, &account.handle, PASSWORD).await.client;
+    old.settle_end(reason).await.unwrap();
+    drop(later);
+    let later = laptop.resume().await.unwrap().expect("still signed in");
+    assert_eq!(later.client.device_id(), old.device_id());
+
+    // Revoked, then enrolled anew: the new device is not erased.
+    let old = later.client;
+    let on_desktop = sign_in(&server.new_computer(), &account.handle, PASSWORD)
+        .await
+        .client;
+    on_desktop.revoke_device(old.device_id()).await.unwrap();
+    let reason = old.end_reason().await;
+    assert_eq!(reason, Some(SessionEnd::Revoked));
+    let refused = laptop.login(&account.handle, PASSWORD).await;
+    assert!(matches!(refused, Err(ClientError::DeviceRevoked)));
+    let enrolled = sign_in(&laptop, &account.handle, PASSWORD).await;
+    assert!(enrolled.new_device);
+    let new_store = store_dir(&enrolled.client);
+    old.settle_end(reason).await.unwrap();
+    assert!(new_store.exists());
+    let device = enrolled.client.device_id();
+    drop(enrolled);
+    let resumed = laptop.resume().await.unwrap().expect("still signed in");
+    assert_eq!(resumed.client.device_id(), device);
+}

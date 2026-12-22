@@ -1488,14 +1488,51 @@ impl Client {
     /// store, as if the gateway had told it first; any other end only signs
     /// it out, the device kept. The engine must be stopped first.
     pub async fn session_ended(&self) -> Result<Option<SessionEnd>, ClientError> {
-        let url = self.instance.instance().gateway_url()?;
-        let reason = crate::gateway::ended_session_reason(&url, &self.session_token).await;
-        if reason == Some(SessionEnd::Revoked) {
-            self.forget_revoked_device().await?;
-        } else {
-            self.forget_session()?;
-        }
+        let reason = self.end_reason().await;
+        self.settle_end(reason).await?;
         Ok(reason)
+    }
+
+    /// The first half of [`Client::session_ended`]: closes the local store,
+    /// and asks the gateway why the session ended (up to half a minute).
+    pub async fn end_reason(&self) -> Option<SessionEnd> {
+        self.local.close();
+        let url = self.instance.instance().gateway_url().ok()?;
+        crate::gateway::ended_session_reason(&url, &self.session_token).await
+    }
+
+    /// The second half: forgets the device if it was revoked, only the
+    /// session otherwise. Nothing when the user signed in again since: the
+    /// record is another session's then, or another device's. No sign-in
+    /// may run at the same time (the shell holds its session meanwhile).
+    pub async fn settle_end(&self, reason: Option<SessionEnd>) -> Result<(), ClientError> {
+        let settled = self.settle_own_end(reason).await;
+        if let Err(error) = &settled {
+            tracing::warn!(%error, "the end of a session was not settled on this computer");
+        }
+        settled
+    }
+
+    async fn settle_own_end(&self, reason: Option<SessionEnd>) -> Result<(), ClientError> {
+        self.local.close();
+        let later = self
+            .instance
+            .records
+            .device(self.user_id)?
+            .is_some_and(|record| {
+                record.device_id != self.device_id
+                    || record
+                        .session_token
+                        .is_some_and(|token| token != self.session_token)
+            });
+        if later {
+            return Ok(());
+        }
+        if reason == Some(SessionEnd::Revoked) {
+            self.forget_revoked_device().await
+        } else {
+            self.forget_session()
+        }
     }
 
     /// Closes the local store, and removes the session token and the store
