@@ -9,10 +9,10 @@
 
 # Both base images are pinned by the digest of their multi-arch index, after
 # their tag, written out: Dependabot does not read a tag built from an ARG.
-# The Rust version changes together with rust-toolchain.toml, or the build
-# downloads another toolchain (CONTRIBUTING.md).
+# The Rust version is the exact one of rust-toolchain.toml, and changes with
+# it, or the build downloads another toolchain (CONTRIBUTING.md).
 
-FROM rust:1.100-slim-trixie@sha256:bdf548b9314415469f081d13981d641e7720fb716ca288af2006993cdf8fd819 AS build
+FROM rust:1.100.0-slim-trixie@sha256:24516ae4487ab804e3db145c93f7240e58e225587ab9b7c62ea31a218727bf67 AS build
 WORKDIR /src
 COPY . .
 # Shown by GET /version, to tell which commit a running server was built
