@@ -24,6 +24,7 @@ export type Row =
   | "alarm_other"
   | "broken"
   | "broken_retry_failed"
+  | "broken_retry_failed_read_only"
   | "instance_too_old"
   | "continued"
   | "read_only"
@@ -31,8 +32,8 @@ export type Row =
   | "keys_unavailable"
   | "waiting_instance_identity"
   | "waiting_instance_device"
-  | "recreating_pinned"
   | "waiting_instance"
+  | "recreating_pinned"
   | "creation_failed"
   | "being_removed"
   | "unjoinable"
@@ -86,7 +87,6 @@ function alarmRow(conversation: ConversationInfo): Row {
   return "alarm_other";
 }
 
-/** The banner of `conversation`, or `null` in a joined conversation with nothing to say. */
 /** Which key was kept: its alarm is lifted, the decision alone tells. */
 function waitingRow(conversation: ConversationInfo): Row {
   switch (conversation.recreateCause) {
@@ -100,6 +100,7 @@ function waitingRow(conversation: ConversationInfo): Row {
   }
 }
 
+/** The banner of `conversation`, or `null` in a joined conversation with nothing to say. */
 export function banner(conversation: ConversationInfo): Banner | null {
   const c = conversation;
   if (c.state === "broken_by_alarm") {
@@ -108,7 +109,9 @@ export function banner(conversation: ConversationInfo): Banner | null {
   if (c.state === "broken_by_resyncs") {
     // The instance refuses a recreation, the engine a retry, in a read-only DM.
     if (c.resyncRetry === "failed") {
-      return make("broken_retry_failed", "alarm", "broken", "blocked", c.readOnly ? null : "recreate");
+      return c.readOnly
+        ? make("broken_retry_failed_read_only", "alarm", "broken", "blocked")
+        : make("broken_retry_failed", "alarm", "broken", "blocked", "recreate");
     }
     return make(
       "broken",

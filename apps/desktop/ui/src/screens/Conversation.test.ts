@@ -476,6 +476,18 @@ describe("the banner", () => {
     expect(callsTo("recreate_conversation")).toEqual([{ conversationId: DM }]);
   });
 
+  it("says that a read-only one cannot be recreated", async () => {
+    shown = info({ state: "broken_by_resyncs", resyncRetry: "failed", readOnly: true });
+    await open();
+    expect(
+      screen.getByText(
+        "The new attempt failed. The conversation cannot be recreated while it is read-only.",
+      ),
+    ).toBeTruthy();
+    expect(screen.queryByText(/What remains is to recreate it/)).toBeNull();
+    expect(screen.queryByRole("button", { name: "Recreate" })).toBeNull();
+  });
+
   it("says which key was kept while it waits for the instance, if known", async () => {
     const waiting = { state: "needs_recreation", recreatePinned: true, creationFailed: true } as const;
     for (const [recreateCause, sentence] of [

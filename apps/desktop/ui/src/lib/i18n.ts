@@ -102,6 +102,9 @@ const en = {
   "banner.broken_retry_failed.title": "Broken conversation",
   "banner.broken_retry_failed.body":
     "The new attempt failed. What remains is to recreate it; messages may be missing for the others.",
+  "banner.broken_retry_failed_read_only.title": "Broken conversation",
+  "banner.broken_retry_failed_read_only.body":
+    "The new attempt failed. The conversation cannot be recreated while it is read-only.",
   "banner.instance_too_old.title": "Instance too old",
   "banner.instance_too_old.body": "Read only until the administrator updates the instance.",
   "banner.continued.title": "Conversation continued",
@@ -706,6 +709,9 @@ const fr: Catalogue = {
   "banner.broken_retry_failed.title": "Conversation cassée",
   "banner.broken_retry_failed.body":
     "Le nouvel essai a échoué. Il reste à la recréer ; des messages peuvent manquer chez les autres.",
+  "banner.broken_retry_failed_read_only.title": "Conversation cassée",
+  "banner.broken_retry_failed_read_only.body":
+    "Le nouvel essai a échoué. Elle ne peut pas être recréée tant qu'elle est en lecture seule.",
   "banner.instance_too_old.title": "Instance trop ancienne",
   "banner.instance_too_old.body":
     "Lecture seule tant que l'administrateur n'a pas mis l'instance à jour.",
