@@ -9,6 +9,7 @@ import {
   toCommandError,
   type CommandError,
   type DeviceErasure,
+  type ErasedDevice,
   type Account,
   type GatewayEvent,
   type LoginResult,
@@ -100,11 +101,14 @@ export function applyLogin(result: LoginResult): void {
   session.registration = null;
   session.endedMessage = null;
   session.ownKeyPinWrong = null;
-  session.newDevices = [];
-  session.securityNotices = [];
-  session.offline = false;
-  session.connected = false;
-  session.instanceWentBack = false;
+  // The engine starts before the shell answers: what it told already stays
+  // (`signedOut` cleared the rest). Not connected yet, nothing came but what
+  // an earlier session's end may have left.
+  if (!session.connected) {
+    session.newDevices = [];
+    session.securityNotices = [];
+    session.offline = false;
+  }
   session.screen = "home";
 }
 
@@ -123,6 +127,7 @@ export function signedOut(reason: MessageKey | null, params?: Record<string, str
   session.securityNotices = [];
   session.offline = false;
   session.connected = false;
+  session.instanceWentBack = false;
   session.endedMessage =
     reason === null ? null : params === undefined ? { key: reason } : { key: reason, params };
   session.screen = session.instanceUrl === "" ? "instance" : "auth";
@@ -138,14 +143,21 @@ function addNewDevices(ids: readonly string[]): void {
 }
 
 /**
- * Returns to the sign-in screen after the device of `handle` was erased.
- * `remaining` are the accounts still known on this computer, as the keychain
- * lists them: the instance's revocation notice may have signed the window out
- * already, so its own state no longer says which account was erased.
+ * Returns to the sign-in screen after the device of `handle` was revoked at
+ * the user's request: its data is said to be erased only when it is. The
+ * accounts still known on this computer come from the keychain: the
+ * instance's revocation notice may have signed the window out already, so
+ * its own state no longer says which account was erased.
  */
-export function erased(handle: string, remaining: string[]): void {
-  signedOut("ended.erased", { handle });
-  session.knownHandles = remaining;
+export function erased(handle: string, { erasure, knownHandles }: ErasedDevice): void {
+  if (erasure === "erased") {
+    signedOut("ended.erased", { handle });
+  } else {
+    signedOut("ended.erased_unfinished");
+  }
+  session.knownHandles =
+    knownHandles ??
+    session.knownHandles.filter((known) => erasure !== "erased" || known !== handle);
   if (session.rememberedHandle === handle) {
     session.rememberedHandle = null;
   }
@@ -167,7 +179,9 @@ function forgetEndedSession(): void {
   void api
     .sessionEnded()
     .then((ended) => {
-      session.knownHandles = ended.knownHandles;
+      if (ended.knownHandles !== null) {
+        session.knownHandles = ended.knownHandles;
+      }
       if (ended.deviceRevoked !== null && session.endedMessage?.key === "ended.invalid") {
         session.endedMessage = { key: REVOKED[ended.deviceRevoked] };
       }

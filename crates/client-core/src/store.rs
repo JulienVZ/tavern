@@ -102,6 +102,10 @@ pub struct KnownAccounts {
     pub accounts: Vec<KnownAccount>,
     /// The account used last: resumed at start-up, prefilled at sign-in.
     pub last: Option<Uuid>,
+    /// Accounts whose revoked device is still to be erased from this
+    /// computer, when that could not be noted beside its store.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub erasing: Vec<Uuid>,
 }
 
 /// A place to keep small secrets under string keys.
@@ -221,6 +225,28 @@ impl Records {
         Err(failure.unwrap_or_else(|| {
             ClientError::Store("the credential store kept an entry it said it deleted".to_owned())
         }))
+    }
+
+    /// Notes here that the revoked device of an account is to be erased:
+    /// kept until [`Records::erasure_finished`], whatever happens to its
+    /// record.
+    pub(crate) fn note_erasure(&self, user_id: Uuid) -> Result<(), ClientError> {
+        let mut known = self.known()?;
+        if known.erasing.contains(&user_id) {
+            return Ok(());
+        }
+        known.erasing.push(user_id);
+        self.save(&self.base, &known)
+    }
+
+    /// Nothing is left to erase of that device.
+    pub(crate) fn erasure_finished(&self, user_id: Uuid) -> Result<(), ClientError> {
+        let mut known = self.known()?;
+        if !known.erasing.contains(&user_id) {
+            return Ok(());
+        }
+        known.erasing.retain(|other| *other != user_id);
+        self.save(&self.base, &known)
     }
 
     /// Deletes the device record of an account: this computer is no longer a

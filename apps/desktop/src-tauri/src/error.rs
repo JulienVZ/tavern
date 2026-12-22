@@ -103,6 +103,9 @@ impl From<ClientError> for CommandError {
             ClientError::SessionEnded => Self::code("session_ended"),
             ClientError::DeviceRevoked(Erasure::Done) => Self::code("device_revoked"),
             ClientError::DeviceRevoked(Erasure::Noted) => Self::code("device_revoked_unfinished"),
+            ClientError::DeviceRevoked(Erasure::Failed) => Self::code("device_revoked_failed"),
+            // The interface never offers it for this device.
+            ClientError::OwnDevice => Self::code("internal"),
             ClientError::UntrustedKeyMaterial | ClientError::DeviceKeyChanged { .. } => {
                 Self::code("untrusted_key_material")
             }

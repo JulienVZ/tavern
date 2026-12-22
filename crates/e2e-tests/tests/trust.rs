@@ -15,8 +15,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use tavern_client_core::{
-    AlarmKind, ClientError, ConversationState, FaultCommit, MemoryStore, SyncEvent, TrustLevel,
-    TrustRefusal,
+    AlarmKind, ClientError, ConversationState, Erasure, FaultCommit, MemoryStore, SyncEvent,
+    TrustLevel, TrustRefusal,
 };
 use tavern_e2e_tests::messaging::{
     Person, Running, befriend, dm, joined_dm, person, settled, sign_in, start, until,
@@ -653,7 +653,7 @@ async fn a_wrong_pin_of_the_own_key_before_any_start_is_erased() {
     ));
 
     // Erased without an engine: revoked, its record and its store gone.
-    client.erase_device().await.unwrap();
+    assert_eq!(client.erase_device().await.unwrap(), Erasure::Done);
     assert!(
         computer
             .known_accounts()

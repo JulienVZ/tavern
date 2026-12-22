@@ -74,6 +74,17 @@ struct Session {
 }
 
 impl Session {
+    /// This device was revoked at the user's request: nobody is signed in.
+    fn erased(&mut self, erasure: Erasure) -> ErasedView {
+        self.pending_totp = None;
+        self.client = None;
+        self.stranded = None;
+        ErasedView {
+            erasure: erasure.into(),
+            known_handles: listed(self.instance.as_ref()),
+        }
+    }
+
     /// Stops the sync engine, and waits for it: its tasks write to the
     /// local store.
     async fn stop_sync(&mut self) {
@@ -327,6 +338,7 @@ impl From<Erasure> for ErasureView {
         match erasure {
             Erasure::Done => Self::Erased,
             Erasure::Noted => Self::Noted,
+            Erasure::Failed => Self::Failed,
         }
     }
 }
@@ -336,6 +348,7 @@ impl From<Erasure> for ErasureView {
 async fn settle(client: &Client, reason: Option<SessionEnd>) -> Option<ErasureView> {
     match client.settle_end(reason).await {
         Ok(erasure) => erasure.map(Into::into),
+        // Whose device the record is could not be read: nothing was erased.
         Err(_) => (reason == Some(SessionEnd::Revoked)).then_some(ErasureView::Failed),
     }
 }
@@ -526,18 +539,14 @@ async fn probe_instance(
     shell: State<'_, Shell>,
     url: String,
 ) -> Result<InstanceProbe> {
-    // One window per profile: the first command of every start.
-    let profile_lock = held(&shell.profile_lock)?;
-    let instance_url = InstanceUrl::parse(&url)?;
-    let health = fetch_health(&instance_url).await?;
-    let version = fetch_version(&instance_url).await?;
+    let (instance, health) = reach(&shell, &url).await?;
+    let version = fetch_version(instance.instance()).await?;
     let server_outdated = match compatibility(&version) {
         Compatibility::Compatible => false,
         Compatibility::ServerOlder => true,
         // Nothing would work reliably: refuse now, with a clear reason.
         Compatibility::ServerNewer => return Err(ClientError::ClientTooOld.into()),
     };
-    let instance = InstanceClient::new(instance_url, shell.store.clone(), profile_lock)?;
 
     let mut session = shell.session.lock().await;
     session.stop_sync().await;
@@ -558,7 +567,11 @@ async fn probe_instance(
         Err(error) => return Err(error.into()),
     };
     // Read after the resume: a revoked device is no longer known.
-    let known_handles = known_handles(&instance)?;
+    let known_handles = match &device_revoked {
+        // Said all the same: the next start would not say it again.
+        Some(_) => listed(Some(&instance)).unwrap_or_default(),
+        None => known_handles(&instance)?,
+    };
     let url = instance.instance().as_str().to_owned();
     session.instance = Some(instance);
     Ok(InstanceProbe {
@@ -574,6 +587,18 @@ async fn probe_instance(
     })
 }
 
+/// The instance at the address the user typed, once it answers.
+async fn reach(shell: &Shell, url: &str) -> Result<(InstanceClient, HealthResponse)> {
+    // One window per profile: the first command of every start.
+    let profile_lock = held(&shell.profile_lock)?;
+    let instance_url = InstanceUrl::parse(url)?;
+    let instance = InstanceClient::new(instance_url.clone(), shell.store.clone(), profile_lock)?;
+    // Before the instance is asked anything: it may not answer.
+    instance.finish_erasures().await;
+    let health = fetch_health(&instance_url).await?;
+    Ok((instance, health))
+}
+
 /// The accounts that have a device on this computer for this instance.
 fn known_handles(instance: &InstanceClient) -> Result<Vec<String>> {
     Ok(instance
@@ -582,6 +607,15 @@ fn known_handles(instance: &InstanceClient) -> Result<Vec<String>> {
         .into_iter()
         .map(|account| account.handle)
         .collect())
+}
+
+/// The same after a device was erased or a session ended: `None` when they
+/// cannot be read, which never hides what became of the device.
+fn listed(instance: Option<&InstanceClient>) -> Option<Vec<String>> {
+    match instance {
+        Some(instance) => known_handles(instance).ok(),
+        None => Some(Vec::new()),
+    }
 }
 
 // --- Registration and login -------------------------------------------------------
@@ -673,20 +707,17 @@ async fn logout(shell: State<'_, Shell>) -> Result<()> {
 /// keys are deleted from this computer. The next sign-in enrols a new device,
 /// without history.
 ///
-/// Returns the accounts still known on this computer. The window cannot work
-/// them out itself: the instance's revocation notice reaches it through the
-/// gateway, often before this answer, and signs it out first.
+/// Tells what became of the data, and the accounts still known on this
+/// computer. The window cannot work them out itself: the instance's
+/// revocation notice reaches it through the gateway, often before this
+/// answer, and signs it out first. An error means that the device was not
+/// revoked: nothing was erased.
 #[tauri::command]
-async fn erase_device(app: AppHandle, shell: State<'_, Shell>) -> Result<Vec<String>> {
+async fn erase_device(app: AppHandle, shell: State<'_, Shell>) -> Result<ErasedView> {
     let mut session = shell.session.lock().await;
     // Without an engine: this device pinned a wrong key for its own account.
     if let Some(client) = session.stranded.clone() {
-        client.erase_device().await?;
-        session.stranded = None;
-        return match session.instance.as_ref() {
-            Some(instance) => known_handles(instance),
-            None => Ok(Vec::new()),
-        };
+        return erase_stranded(&mut session, client).await;
     }
     let client = session
         .client
@@ -697,16 +728,28 @@ async fn erase_device(app: AppHandle, shell: State<'_, Shell>) -> Result<Vec<Str
     // and the user is still signed in, the engine started again, so the
     // action can be retried.
     session.stop_sync().await;
-    if let Err(error) = client.clone().erase_device().await {
-        attach(&app, &mut session, client).await?;
-        return Err(error.into());
+    match client.clone().erase_device().await {
+        Ok(erasure) => Ok(session.erased(erasure)),
+        Err(error) => {
+            attach(&app, &mut session, client).await?;
+            Err(error.into())
+        }
     }
-    session.pending_totp = None;
-    session.client = None;
-    match session.instance.as_ref() {
-        Some(instance) => known_handles(instance),
-        None => Ok(Vec::new()),
-    }
+}
+
+/// The same for a device that could not start its engine.
+async fn erase_stranded(session: &mut Session, client: Client) -> Result<ErasedView> {
+    let erasure = client.erase_device().await?;
+    Ok(session.erased(erasure))
+}
+
+/// What became of this device, erased at the user's request.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ErasedView {
+    erasure: ErasureView,
+    /// `None` when they cannot be read.
+    known_handles: Option<Vec<String>>,
 }
 
 /// After the instance ended the session: asks why, and forgets the device
@@ -716,7 +759,8 @@ async fn erase_device(app: AppHandle, shell: State<'_, Shell>) -> Result<Vec<Str
 struct SessionEndedView {
     /// The device was revoked, and what became of its data.
     device_revoked: Option<ErasureView>,
-    known_handles: Vec<String>,
+    /// `None` when they cannot be read.
+    known_handles: Option<Vec<String>>,
 }
 
 /// Forgets the local session after the instance ended it, the device too
@@ -744,13 +788,9 @@ async fn end_session(shell: &Shell) -> Result<SessionEndedView> {
         Some(client) => settle(&client, reason).await,
         None => None,
     };
-    let known_handles = match session.instance.as_ref() {
-        Some(instance) => known_handles(instance)?,
-        None => Vec::new(),
-    };
     Ok(SessionEndedView {
         device_revoked,
-        known_handles,
+        known_handles: listed(session.instance.as_ref()),
     })
 }
 
@@ -769,21 +809,12 @@ async fn devices(shell: State<'_, Shell>) -> Result<Vec<DeviceView>> {
     Ok(list.devices.into_iter().map(DeviceView::from).collect())
 }
 
+/// Revokes another device of the account; this one is erased instead
+/// (`erase_device`), which tells what became of its data.
 #[tauri::command]
-async fn revoke_device(app: AppHandle, shell: State<'_, Shell>, device_id: Uuid) -> Result<()> {
+async fn revoke_device(shell: State<'_, Shell>, device_id: Uuid) -> Result<()> {
     let client = signed(&shell).await?;
-    if device_id != client.device_id() {
-        return Ok(client.revoke_device(device_id).await?);
-    }
-    // This device: its store closes and is deleted, the engine stops first
-    // (and starts again if the instance refused).
-    let mut session = shell.session.lock().await;
-    session.stop_sync().await;
-    if let Err(error) = client.revoke_device(device_id).await {
-        attach(&app, &mut session, client).await?;
-        return Err(error.into());
-    }
-    Ok(())
+    Ok(client.revoke_device(device_id).await?)
 }
 
 /// The user has seen the devices announced by the gateway.
@@ -1893,6 +1924,11 @@ mod session_end_tests {
     }
 
     async fn signed_in_window() -> Window {
+        window_of_an_instance_answering("204 No Content").await
+    }
+
+    /// The same, where a device's revocation is answered with `status`.
+    async fn window_of_an_instance_answering(status: &'static str) -> Window {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url =
             InstanceUrl::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
@@ -1924,11 +1960,13 @@ mod session_end_tests {
             stream.write_all(me.as_bytes()).await.unwrap();
             drop(stream);
             let (mut stream, _) = listener.accept().await.unwrap();
-            assert!(
-                request_line(&mut stream)
-                    .await
-                    .starts_with("GET /gateway/v1")
-            );
+            let asked = request_line(&mut stream).await;
+            if asked.starts_with("DELETE /v1/devices/") {
+                let answer = format!("HTTP/1.1 {status}\r\nconnection: close\r\n\r\n");
+                stream.write_all(answer.as_bytes()).await.unwrap();
+                return;
+            }
+            assert!(asked.starts_with("GET /gateway/v1"));
             let _ = asking.send(());
             let _ = answered.await;
         });
@@ -1950,6 +1988,7 @@ mod session_end_tests {
                 handle: "alice".to_owned(),
             }],
             last: Some(USER),
+            erasing: Vec::new(),
         };
         let write = |key: &str, value: Vec<u8>| keychain.store.write(key, &value).unwrap();
         write(url.as_str(), serde_json::to_vec(&known).unwrap());
@@ -2006,7 +2045,108 @@ mod session_end_tests {
         answer.send(()).unwrap();
         let ended = ending.await.unwrap().unwrap();
         assert_eq!(ended.device_revoked, None);
-        assert_eq!(ended.known_handles, ["alice"]);
+        assert_eq!(ended.known_handles, Some(vec!["alice".to_owned()]));
+    }
+
+    /// "Sign out and erase this device": once the instance revoked it, what
+    /// became of its data is told, whatever failed, and nobody is signed in.
+    /// The sign-in screen's way out (a wrong key pinned) takes the same path.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn erasing_this_device_tells_what_became_of_its_data() {
+        use std::sync::atomic::Ordering::SeqCst;
+
+        for (undeletable, read_only, unwritable, told) in [
+            (false, false, false, ErasureView::Erased),
+            (true, false, false, ErasureView::Noted),
+            (true, false, true, ErasureView::Noted),
+            (true, true, true, ErasureView::Failed),
+        ] {
+            if unwritable && !cfg!(unix) {
+                continue;
+            }
+            let window = signed_in_window().await;
+            let mut session = window.shell.session.lock().await;
+            let client = session.client.take().unwrap();
+            session.stranded = Some(client.clone());
+            window.keychain.undeletable.store(undeletable, SeqCst);
+            window.keychain.read_only.store(read_only, SeqCst);
+            let accounts = window._data.path().join("accounts");
+            let mode = if unwritable { 0o500 } else { 0o700 };
+            set_mode(&accounts, mode);
+            let erased = erase_stranded(&mut session, client).await;
+            set_mode(&accounts, 0o700);
+            let listed = if told == ErasureView::Erased {
+                Vec::new()
+            } else {
+                vec!["alice".to_owned()]
+            };
+            assert_eq!(
+                erased.expect("it is revoked: never an error"),
+                ErasedView {
+                    erasure: told,
+                    known_handles: Some(listed),
+                }
+            );
+            assert!(session.client.is_none() && session.stranded.is_none());
+        }
+    }
+
+    /// The next start finishes an erasure, even with the instance out of
+    /// reach.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_erasure_is_finished_before_the_instance_is_reached() {
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let window = signed_in_window().await;
+        let url = {
+            let mut session = window.shell.session.lock().await;
+            let client = session.client.take().unwrap();
+            window.keychain.undeletable.store(true, SeqCst);
+            let accounts = window._data.path().join("accounts");
+            set_mode(&accounts, 0o500);
+            let erased = erase_stranded(&mut session, client).await;
+            set_mode(&accounts, 0o700);
+            assert_eq!(erased.unwrap().erasure, ErasureView::Noted);
+            session
+                .instance
+                .as_ref()
+                .unwrap()
+                .instance()
+                .as_str()
+                .to_owned()
+        };
+        window.keychain.undeletable.store(false, SeqCst);
+        // It answered its one request, and listens no more.
+        let error = reach(&window.shell, &url).await.map(|_| ()).unwrap_err();
+        assert_eq!(serde_json::to_value(&error).unwrap()["code"], "unreachable");
+        let session = window.shell.session.lock().await;
+        assert_eq!(listed(session.instance.as_ref()), Some(Vec::new()));
+    }
+
+    /// The instance did not revoke it: an error, and nothing is erased.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_device_not_revoked_is_not_erased() {
+        let window = window_of_an_instance_answering("503 Service Unavailable").await;
+        let mut session = window.shell.session.lock().await;
+        let client = session.client.take().unwrap();
+        session.stranded = Some(client.clone());
+        assert!(erase_stranded(&mut session, client).await.is_err());
+        assert!(session.stranded.is_some(), "it can be tried again");
+        assert_eq!(
+            listed(session.instance.as_ref()),
+            Some(vec!["alice".to_owned()])
+        );
+    }
+
+    fn set_mode(directory: &std::path::Path, mode: u32) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(directory, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+        #[cfg(not(unix))]
+        let _ = (directory, mode);
     }
 
     async fn revoked(window: &Window) -> Option<ErasureView> {
@@ -2032,6 +2172,14 @@ mod session_end_tests {
         assert_eq!(json(Erasure::Done.into()), "erased");
         assert_eq!(json(Erasure::Noted.into()), "noted");
         assert_eq!(json(ErasureView::Failed), "failed");
+        assert_eq!(
+            serde_json::to_value(ErasedView {
+                erasure: ErasureView::Noted,
+                known_handles: None,
+            })
+            .unwrap(),
+            serde_json::json!({ "erasure": "noted", "knownHandles": null })
+        );
         let event = GatewayView::SessionEnded {
             reason: "revoked",
             device_revoked: Some(ErasureView::Noted),
@@ -2043,13 +2191,15 @@ mod session_end_tests {
         for (erasure, code) in [
             (Erasure::Done, "device_revoked"),
             (Erasure::Noted, "device_revoked_unfinished"),
+            (Erasure::Failed, "device_revoked_failed"),
         ] {
             let error = CommandError::from(ClientError::DeviceRevoked(erasure));
             assert_eq!(serde_json::to_value(&error).unwrap()["code"], code);
         }
     }
 
-    /// Neither erased nor noted: never told as tried again later.
+    /// Neither erased nor noted, beside the store or in the keychain: never
+    /// told as tried again later.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
     async fn an_erasure_that_cannot_be_noted_is_told_as_failed() {
@@ -2058,6 +2208,7 @@ mod session_end_tests {
         let window = signed_in_window().await;
         let accounts = window._data.path().join("accounts");
         let permissions = |mode| std::fs::Permissions::from_mode(mode);
+        window.keychain.read_only.store(true, Ordering::SeqCst);
         std::fs::set_permissions(&accounts, permissions(0o500)).unwrap();
         let told = revoked(&window).await;
         std::fs::set_permissions(&accounts, permissions(0o700)).unwrap();
@@ -2078,7 +2229,7 @@ mod session_end_tests {
         keychain.read_only.store(true, Ordering::SeqCst);
         answer.send(()).unwrap();
         let ended = end_session(&shell).await.expect("the list all the same");
-        assert_eq!(ended.known_handles, ["alice"]);
+        assert_eq!(ended.known_handles, Some(vec!["alice".to_owned()]));
         assert!(shell.session.lock().await.client.is_none());
     }
 }

@@ -533,6 +533,8 @@ const en = {
   "ended.replaced": "This account is now connected from another window of this device.",
   "ended.erased":
     "The account @{handle} was erased from this device. Signing in to it here again will enrol a new device, without history.",
+  "ended.erased_unfinished":
+    "This device was revoked, but its data could not be fully erased from this computer. Restart Tavern to try again, especially before giving this computer away.",
   "ended.logout_unconfirmed":
     "You are signed out on this computer, but the instance could not be reached: the session stays valid there until it expires. To end it now, revoke this device from another one.",
 
@@ -578,6 +580,8 @@ const en = {
     "The instance no longer knows this device: it was revoked from another device, or the instance was restored from a backup older than this device. Its keys and local data were erased from this computer. Sign in again to add it as a new device.",
   "error.device_revoked_unfinished":
     "The instance no longer knows this device: it was revoked from another device, or the instance was restored from a backup older than this device. The data of this device could not be fully erased from this computer. Tavern will try again at the next start.",
+  "error.device_revoked_failed":
+    "The instance no longer knows this device: it was revoked from another device, or the instance was restored from a backup older than this device. The data of this device could not be fully erased from this computer.",
   "error.session_ended": "Your session ended. Sign in again.",
   "error.forbidden": "You are not allowed to do this.",
   "error.invalid_argument": "The instance refused this request.",
@@ -1158,6 +1162,8 @@ const fr: Catalogue = {
   "ended.replaced": "Ce compte est maintenant connecté depuis une autre fenêtre de cet appareil.",
   "ended.erased":
     "Le compte @{handle} a été effacé de cet appareil. S'y reconnecter ici enrôlera un nouvel appareil, sans historique.",
+  "ended.erased_unfinished":
+    "Cet appareil a été révoqué, mais ses données n'ont pas pu être entièrement effacées de cet ordinateur. Relancez Tavern pour réessayer, surtout avant de céder cet ordinateur.",
   "ended.logout_unconfirmed":
     "Vous êtes déconnecté sur cet ordinateur, mais l'instance n'a pas pu être jointe : la session y reste valide jusqu'à son expiration. Pour y mettre fin maintenant, révoquez cet appareil depuis un autre.",
 
@@ -1204,6 +1210,8 @@ const fr: Catalogue = {
     "L'instance ne connaît plus cet appareil : il a été révoqué depuis un autre appareil, ou l'instance a été restaurée depuis une sauvegarde antérieure à cet appareil. Ses clés et ses données locales ont été effacées de cet ordinateur. Reconnectez-vous pour l'ajouter comme nouvel appareil.",
   "error.device_revoked_unfinished":
     "L'instance ne connaît plus cet appareil : il a été révoqué depuis un autre appareil, ou l'instance a été restaurée depuis une sauvegarde antérieure à cet appareil. Les données de cet appareil n'ont pas pu être entièrement effacées de cet ordinateur. Tavern réessaiera au prochain lancement.",
+  "error.device_revoked_failed":
+    "L'instance ne connaît plus cet appareil : il a été révoqué depuis un autre appareil, ou l'instance a été restaurée depuis une sauvegarde antérieure à cet appareil. Les données de cet appareil n'ont pas pu être entièrement effacées de cet ordinateur.",
   "error.session_ended": "Votre session est terminée. Reconnectez-vous.",
   "error.forbidden": "Vous n'êtes pas autorisé à faire cela.",
   "error.invalid_argument": "L'instance a refusé cette demande.",

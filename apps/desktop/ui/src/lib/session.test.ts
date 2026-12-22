@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+import type { Account, LoginResult, SecurityNotice } from "./api";
 import { setLocale, t } from "./i18n";
-import { guarded, handleGatewayEvent, session } from "./session.svelte";
+import { applyLogin, guarded, handleGatewayEvent, session, signedOut } from "./session.svelte";
 import { onCommand, resetCommands } from "../test/tauri";
 
 vi.mock("@tauri-apps/api/core", async () => ({ invoke: (await import("../test/tauri")).invoke }));
@@ -23,6 +24,53 @@ beforeEach(() => {
   session.endedMessage = null;
 });
 
+/** The engine starts before the shell answers `login`: its events may come first. */
+describe("a sign-in answered after the engine's first events", () => {
+  const notice = { noticeId: "n1", kind: "password_changed", createdAtMs: 1 } as SecurityNotice;
+  const answer = (): LoginResult => ({
+    status: "signed_in",
+    account: { ...(account as Account) },
+    newDevice: false,
+    storeReset: false,
+  });
+  let account: Account | null;
+
+  beforeEach(() => {
+    account = session.account;
+    signedOut(null);
+  });
+
+  it("keeps the connection, the new devices and the notices", async () => {
+    handleGatewayEvent({ type: "connected", newDevices: ["d2"], securityNotices: [notice] });
+    applyLogin(answer());
+    expect(session.screen).toBe("home");
+    expect(session.connected).toBe(true);
+    expect(session.newDevices).toEqual(["d2"]);
+    expect(session.securityNotices).toEqual([notice]);
+
+    // A request that fails while connected: the instance is not lost.
+    await guarded(() => Promise.reject({ code: "unreachable" }));
+    expect(session.offline).toBe(false);
+  });
+
+  it("keeps that the instance went back, told once", () => {
+    handleGatewayEvent({ type: "instance_went_back" });
+    applyLogin(answer());
+    expect(session.instanceWentBack).toBe(true);
+    // Forgotten with the session.
+    signedOut(null);
+    expect(session.instanceWentBack).toBe(false);
+  });
+
+  it("starts afresh when nothing came yet", () => {
+    // What an earlier session's end left behind.
+    handleGatewayEvent({ type: "disconnected" });
+    applyLogin(answer());
+    expect(session.offline).toBe(false);
+    expect(session.connected).toBe(false);
+  });
+});
+
 describe("a session the instance ended", () => {
   it("says the device was revoked, and forgets it, when a request learns it first", async () => {
     onCommand("session_ended", () => ({ deviceRevoked: "erased", knownHandles: ["bob"] }));
@@ -34,6 +82,15 @@ describe("a session the instance ended", () => {
       expect(session.endedMessage).toEqual({ key: "ended.revoked" });
     });
     expect(session.knownHandles).toEqual(["bob"]);
+  });
+
+  it("says it even when the accounts cannot be listed", async () => {
+    onCommand("session_ended", () => ({ deviceRevoked: "failed", knownHandles: null }));
+    await guarded(() => Promise.reject({ code: "session_ended" }));
+    await vi.waitFor(() => {
+      expect(session.endedMessage).toEqual({ key: "ended.revoked_failed" });
+    });
+    expect(session.knownHandles).toEqual(["ann", "bob"]);
   });
 
   it("keeps the device, signed out, when it was not revoked", async () => {

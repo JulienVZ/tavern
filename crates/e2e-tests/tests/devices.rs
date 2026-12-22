@@ -209,7 +209,12 @@ async fn erasing_a_device_revokes_it_and_leaves_nothing() {
     let local = first.client.local_store().clone();
     let directory = store_dir(&first.client);
 
-    first.client.erase_device().await.unwrap();
+    // Not by the way of the other devices, which tells nothing of its data.
+    assert!(matches!(
+        first.client.revoke_device(device_id).await,
+        Err(ClientError::OwnDevice)
+    ));
+    assert_eq!(first.client.erase_device().await.unwrap(), Erasure::Done);
 
     assert!(!local.is_open());
     assert!(!directory.exists(), "the local store is deleted");
@@ -451,7 +456,7 @@ async fn a_session_ended_by_a_revocation_erases_the_device() {
 
     assert_eq!(
         on_laptop.session_ended().await.unwrap(),
-        Some(SessionEnd::Revoked)
+        (Some(SessionEnd::Revoked), Some(Erasure::Done))
     );
     assert!(laptop.known_accounts().unwrap().accounts.is_empty());
     assert!(!laptop_store.exists(), "its local store is erased");
@@ -484,7 +489,10 @@ async fn an_erasure_that_failed_is_finished_at_the_next_start() {
     std::fs::set_permissions(&laptop_store, permissions(0o500)).unwrap();
     let learnt = on_laptop.session_ended().await;
     std::fs::set_permissions(&laptop_store, permissions(0o700)).unwrap();
-    assert_eq!(learnt.unwrap(), Some(SessionEnd::Revoked));
+    assert_eq!(
+        learnt.unwrap(),
+        (Some(SessionEnd::Revoked), Some(Erasure::Noted))
+    );
     assert!(laptop.known_accounts().unwrap().accounts.is_empty());
     assert!(laptop_store.exists(), "the deletion failed");
     drop(on_laptop);
@@ -529,7 +537,10 @@ async fn a_device_enrolled_after_an_unfinished_erasure_is_kept() {
     std::fs::set_permissions(&laptop_store, permissions(0o500)).unwrap();
     let learnt = on_laptop.session_ended().await;
     std::fs::set_permissions(&laptop_store, permissions(0o700)).unwrap();
-    assert_eq!(learnt.unwrap(), Some(SessionEnd::Revoked));
+    assert_eq!(
+        learnt.unwrap(),
+        (Some(SessionEnd::Revoked), Some(Erasure::Noted))
+    );
     assert_eq!(erasure_notes(&laptop_store).len(), 1, "it did not finish");
     drop(on_laptop);
 
@@ -616,6 +627,42 @@ async fn an_erasure_only_noted_is_told_as_such() {
         assert!(laptop.resume().await.unwrap().is_none());
         assert!(laptop.known_accounts().unwrap().accounts.is_empty());
     }
+}
+
+/// "Sign out and erase this device" while nothing can be deleted nor noted
+/// beside the store: revoked, told as unfinished, and finished at the next
+/// start, which asks the instance nothing for it.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL"]
+async fn a_device_erased_without_a_note_is_finished_at_the_next_start() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let server = Server::spawn().await;
+    let (laptop, store) = server.new_computer_with_store();
+    let account = register(&server, &laptop, "unnoted").await;
+    let on_laptop = sign_in(&laptop, &account.handle, PASSWORD).await.client;
+    let laptop_store = store_dir(&on_laptop);
+    let accounts = laptop_store.parent().unwrap().to_owned();
+    let user = on_laptop.user_id();
+
+    let permissions = |mode| std::fs::Permissions::from_mode(mode);
+    store.fail_deletions(DeletionFault::Refused, u32::MAX);
+    std::fs::set_permissions(&laptop_store, permissions(0o500)).unwrap();
+    std::fs::set_permissions(&accounts, permissions(0o500)).unwrap();
+    let told = on_laptop.erase_device().await;
+    std::fs::set_permissions(&accounts, permissions(0o700)).unwrap();
+    std::fs::set_permissions(&laptop_store, permissions(0o700)).unwrap();
+    assert_eq!(told.unwrap(), Erasure::Noted);
+    assert_eq!(active_devices(&server, user).await, 0, "revoked");
+    assert!(erasure_notes(&laptop_store).is_empty(), "no note there");
+    assert!(laptop_store.exists());
+
+    store.fail_deletions(DeletionFault::Refused, 0);
+    laptop.finish_erasures().await;
+    assert!(!laptop_store.exists(), "its local store is erased");
+    assert!(laptop.known_accounts().unwrap().accounts.is_empty());
+    assert!(sign_in(&laptop, &account.handle, PASSWORD).await.new_device);
 }
 
 /// The end of a session takes a while to be told (the gateway is asked

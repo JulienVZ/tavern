@@ -59,6 +59,9 @@ pub enum ClientError {
     /// in again enrols this computer as a new device.
     #[error("this device was revoked")]
     DeviceRevoked(crate::account::Erasure),
+    /// This device is not revoked as the others are: it is erased.
+    #[error("this device is erased, not revoked")]
+    OwnDevice,
     /// The instance returned key material that does not verify. Either the
     /// data is corrupted or the instance is misbehaving.
     #[error("the instance returned invalid key material")]

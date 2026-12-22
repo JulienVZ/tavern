@@ -187,7 +187,7 @@ describe("a device that pinned another key for its own account", () => {
   });
 
   it("erases the device, confirmed first, and forgets the account", async () => {
-    onCommand("erase_device", () => ["bob"]);
+    onCommand("erase_device", () => ({ erasure: "erased", knownHandles: ["bob"] }));
     await signInStranded();
     await fireEvent.click(screen.getByRole("button", { name: "Erase this device" }));
     const dialog = screen.getByRole("alertdialog");
@@ -201,6 +201,22 @@ describe("a device that pinned another key for its own account", () => {
     expect(session.knownHandles).toEqual(["bob"]);
     expect(session.ownKeyPinWrong).toBeNull();
     expect(screen.queryByText(/The only way out is to erase this device/)).toBeNull();
+  });
+
+  it("says that a part of the data stays, and that it is to be tried again", async () => {
+    onCommand("erase_device", () => ({ erasure: "failed", knownHandles: ["ann", "bob"] }));
+    await signInStranded();
+    await fireEvent.click(screen.getByRole("button", { name: "Erase this device" }));
+    const dialog = screen.getByRole("alertdialog");
+    await fireEvent.click(within(dialog).getByRole("button", { name: "Erase this device" }));
+
+    expect(
+      await screen.findByText(
+        "This device was revoked, but its data could not be fully erased from this computer. Restart Tavern to try again, especially before giving this computer away.",
+      ),
+    ).toBeTruthy();
+    expect(session.ownKeyPinWrong).toBeNull();
+    expect(session.knownHandles).toEqual(["ann", "bob"]);
   });
 
   it("keeps the way out, with the error, when the erasure fails", async () => {

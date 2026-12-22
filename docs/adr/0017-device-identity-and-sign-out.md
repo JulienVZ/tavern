@@ -28,7 +28,7 @@ Requirements set by the maintainer:
 ### Records
 
 - **One keychain record per instance, profile and account**, named `<instance>#<profile>@<user id>`. It holds the account id, the handle, the device id, the device key seed, the wrapped store key (below) and, while signed in, the session token and the store key.
-- **One index record per instance and profile**, `<instance>#<profile>`: the accounts known on this computer (id and handle) and the last one used, to offer them on the sign-in screen and to resume at start-up. It holds no key and no token, and stays, without the account, when a device is erased.
+- **One index record per instance and profile**, `<instance>#<profile>`: the accounts known on this computer (id and handle) and the last one used, to offer them on the sign-in screen and to resume at start-up. Since 2026-12-22 it also holds the accounts whose device is revoked and still to be erased here, when no note could be written beside the store ([ADR 0019](0019-mls-direct-messages.md), "Corrections after the measures of 2026-12-22"); absent when there is none. It holds no key and no token, and stays, without the account, when a device is erased.
 - A record this version cannot read is treated as absent. The M1 record, stored under the key that now holds the index, is therefore ignored: the M1 test accounts are recreated rather than migrated (below).
 - After OPAQUE completes, the login grant names the account; the client loads that account's record and reopens its device, or enrols a new one if there is none.
 - The local store of an account (from task 2 of M2) is a directory of its own, named after the instance, the profile and the account.

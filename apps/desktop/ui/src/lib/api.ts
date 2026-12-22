@@ -48,8 +48,15 @@ export type DeviceErasure = "erased" | "noted" | "failed";
 export interface SessionEnded {
   /** The device was revoked, and what became of its data. */
   deviceRevoked: DeviceErasure | null;
-  /** Accounts still known on this computer for this instance. */
-  knownHandles: string[];
+  /** Accounts still known on this computer for this instance; `null`: unreadable. */
+  knownHandles: string[] | null;
+}
+
+/** This device, revoked at the user's request: what became of its data. */
+export interface ErasedDevice {
+  erasure: DeviceErasure;
+  /** Accounts still known on this computer for this instance; `null`: unreadable. */
+  knownHandles: string[] | null;
 }
 
 export type PasswordIssue = "too_short" | "too_long" | "too_guessable";
@@ -403,8 +410,8 @@ export const api = {
   login: (handle: string, password: string) => invoke<LoginResult>("login", { handle, password }),
   submitTotp: (code: string) => invoke<LoginResult>("submit_totp", { code }),
   logout: () => invoke<void>("logout"),
-  /** Returns the accounts still known on this computer. */
-  eraseDevice: () => invoke<string[]>("erase_device"),
+  /** An error means that the device was not revoked, and nothing erased. */
+  eraseDevice: () => invoke<ErasedDevice>("erase_device"),
   sessionEnded: () => invoke<SessionEnded>("session_ended"),
   account: () => invoke<Account>("account"),
   devices: () => invoke<Device[]>("devices"),

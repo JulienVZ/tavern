@@ -33,7 +33,9 @@ export async function acknowledgeStoreReset(): Promise<CommandError | null> {
 
 /**
  * Signs out and erases this device: revoked on the instance, keys and
- * local data deleted. Returns the error when nothing was erased.
+ * local data deleted. Once it is revoked the user is signed out, and told
+ * what became of the data. Returns the error when the instance did not
+ * confirm the revocation: nothing was erased.
  */
 export async function eraseThisDevice(): Promise<CommandError | null> {
   // Read now: the instance's revocation notice can sign the window out
@@ -47,6 +49,7 @@ export async function eraseThisDevice(): Promise<CommandError | null> {
     erased(handle, result.value);
     return null;
   }
-  // Nothing was erased: the device is still signed in and can retry.
+  // Not revoked as far as is known: nothing was erased, and it can be tried
+  // again. A session that ended meanwhile was signed out by `guarded`.
   return result.error;
 }

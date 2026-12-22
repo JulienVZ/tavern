@@ -156,7 +156,7 @@ describe("an instance gone back", () => {
   });
 
   it("offers to erase this device, after a confirmation", async () => {
-    onCommand("erase_device", () => true);
+    onCommand("erase_device", () => ({ erasure: "noted", knownHandles: ["ann"] }));
     session.instanceWentBack = true;
     render(Home);
     await fireEvent.click(screen.getByRole("button", { name: "Erase this device" }));
@@ -168,6 +168,7 @@ describe("an instance gone back", () => {
     await vi.waitFor(() => {
       expect(session.account).toBeNull();
     });
+    expect(session.endedMessage?.key).toBe("ended.erased_unfinished");
   });
 
   it("says why the device could not be erased", async () => {

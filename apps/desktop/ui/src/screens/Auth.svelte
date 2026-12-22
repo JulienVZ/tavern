@@ -128,9 +128,9 @@
     working = true;
     error = null;
     try {
-      const remaining = await api.eraseDevice();
+      const result = await api.eraseDevice();
       session.ownKeyPinWrong = null;
-      erased(stranded, remaining);
+      erased(stranded, result);
     } catch (thrown: unknown) {
       error = toCommandError(thrown);
     } finally {

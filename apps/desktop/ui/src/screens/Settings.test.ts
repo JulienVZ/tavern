@@ -183,7 +183,7 @@ describe("erasing this device", () => {
   });
 
   it("signs out and forgets the account on this computer", async () => {
-    onCommand("erase_device", () => ["bob"]);
+    onCommand("erase_device", () => ({ erasure: "erased", knownHandles: ["bob"] }));
     const dialog = await askToErase();
     await fireEvent.click(within(dialog).getByRole("button", { name: "Erase this device" }));
 
@@ -203,7 +203,7 @@ describe("erasing this device", () => {
     onCommand("session_ended", () => ({ deviceRevoked: "erased", knownHandles: ["bob"] }));
     onCommand("erase_device", () => {
       handleGatewayEvent({ type: "session_ended", reason: "revoked" });
-      return ["bob"];
+      return { erasure: "erased", knownHandles: ["bob"] };
     });
     const dialog = await askToErase();
     await fireEvent.click(within(dialog).getByRole("button", { name: "Erase this device" }));
@@ -215,6 +215,36 @@ describe("erasing this device", () => {
     expect(session.screen).toBe("auth");
     expect(session.knownHandles).toEqual(["bob"]);
     expect(session.rememberedHandle).toBeNull();
+  });
+
+  for (const erasure of ["noted", "failed"]) {
+    it(`never says that all is erased when a part stays (${erasure})`, async () => {
+      onCommand("session_ended", () => ({ deviceRevoked: null, knownHandles: null }));
+      onCommand("erase_device", () => ({ erasure, knownHandles: ["ann", "bob"] }));
+      const dialog = await askToErase();
+      await fireEvent.click(within(dialog).getByRole("button", { name: "Erase this device" }));
+
+      // Revoked: signed out, never as if it could go on.
+      await vi.waitFor(() => {
+        expect(session.screen).toBe("auth");
+      });
+      expect(session.account).toBeNull();
+      expect(session.endedMessage?.key).toBe("ended.erased_unfinished");
+      expect(session.knownHandles).toEqual(["ann", "bob"]);
+      // The instance's own notice, late, takes nothing back.
+      handleGatewayEvent({ type: "session_ended", reason: "revoked" });
+      expect(session.endedMessage?.key).toBe("ended.erased_unfinished");
+    });
+  }
+
+  it("says it too when the accounts cannot be listed", async () => {
+    onCommand("erase_device", () => ({ erasure: "erased", knownHandles: null }));
+    const dialog = await askToErase();
+    await fireEvent.click(within(dialog).getByRole("button", { name: "Erase this device" }));
+    await vi.waitFor(() => {
+      expect(session.endedMessage?.key).toBe("ended.erased");
+    });
+    expect(session.knownHandles).toEqual(["bob"]);
   });
 
   it("keeps the user signed in, with the error, when the instance refuses", async () => {
