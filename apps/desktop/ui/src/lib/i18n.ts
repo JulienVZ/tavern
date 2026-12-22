@@ -125,12 +125,12 @@ const en = {
   "banner.waiting_instance_device.title": "Waiting for the instance",
   "banner.waiting_instance_device.body":
     "You kept the pinned key of a device of {name}. The instance still serves another key for that device: the recreation waits.",
-  "banner.recreating_pinned.title": "Preparing…",
-  "banner.recreating_pinned.body": "Recreating with the pinned keys.",
-  "banner.creation_failed.title": "Could not create",
   "banner.waiting_instance.title": "Waiting for the instance",
   "banner.waiting_instance.body":
     "You kept the pinned key of {name} or of one of their devices. The instance still serves another key: the recreation waits until it serves the right one again.",
+  "banner.recreating_pinned.title": "Preparing…",
+  "banner.recreating_pinned.body": "Recreating with the pinned keys.",
+  "banner.creation_failed.title": "Could not create",
   "banner.creation_failed.body": "The conversation with {name} could not be created.",
   "banner.being_removed.title": "Preparing…",
   "banner.being_removed.body":
@@ -734,15 +734,15 @@ const fr: Catalogue = {
   "banner.waiting_instance_device.title": "En attente de l'instance",
   "banner.waiting_instance_device.body":
     "Vous avez gardé la clé épinglée d'un appareil de {name}. L'instance sert encore une autre clé pour cet appareil : la recréation attend.",
+  "banner.waiting_instance.title": "En attente de l'instance",
+  "banner.waiting_instance.body":
+    "Vous avez gardé la clé épinglée de {name} ou d'un de ses appareils. L'instance sert encore une autre clé : la recréation attend qu'elle serve de nouveau la bonne.",
   "banner.recreating_pinned.title": "Préparation…",
   "banner.recreating_pinned.body": "Recréation avec les clés épinglées en cours.",
   "banner.creation_failed.title": "Création impossible",
   "banner.creation_failed.body": "La conversation avec {name} n'a pas pu être créée.",
   "banner.being_removed.title": "Préparation…",
   "banner.being_removed.body":
-  "banner.waiting_instance.title": "En attente de l'instance",
-  "banner.waiting_instance.body":
-    "Vous avez gardé la clé épinglée de {name} ou d'un de ses appareils. L'instance sert encore une autre clé : la recréation attend qu'elle serve de nouveau la bonne.",
     "Retrait du groupe en cours : lecture des derniers messages, puis nouvelle jonction.",
   "banner.unjoinable.title": "Jonction impossible",
   "banner.unjoinable.body":
@@ -1263,13 +1263,39 @@ export function isMessageKey(key: string): key is MessageKey {
 const ISOLATE = "\u2068";
 const POP = "\u2069";
 
+/** The embeddings, overrides and isolates of a direction, and what ends them. */
+const DIRECTION_CONTROLS = /[\u202A-\u202E\u2066-\u2069]/g;
+
+/**
+ * `value` without its direction controls. A name holding U+2069 would end
+ * the isolate put around it (or that of its `<bdi>`), and an override after
+ * it, such as U+202E, would turn the rest of the sentence. Every name that
+ * another user chose is shown through this, in `t()` or not.
+ */
+export function withoutDirectionControls(value: string): string {
+  return value.replace(DIRECTION_CONTROLS, "");
+}
+
+/** A text `t()` made from values it cleaned and isolated: inserted whole. */
+export interface Composed {
+  readonly composed: string;
+}
+
+/** The message of `key`, to insert in another message. */
+export function compose(key: MessageKey, params: Record<string, string>): Composed {
+  return { composed: t(key, params) };
+}
+
 /**
  * The message of `key`, its placeholders filled in one pass (a `{name}`
- * written in a value stays as it is). Each text filled in is isolated:
- * a name written right to left, or holding a direction override such as
- * U+202E, never turns the sentence around it.
+ * written in a value stays as it is). Each text filled in loses its
+ * direction controls, then is isolated: a name written right to left, or
+ * made to look so, never turns the sentence around it.
  */
-export function t(key: MessageKey, params?: Record<string, string | number>): string {
+export function t(
+  key: MessageKey,
+  params?: Record<string, string | number | Composed>,
+): string {
   const message: string = catalogues[locale][key];
   if (params === undefined) {
     return message;
@@ -1279,7 +1305,13 @@ export function t(key: MessageKey, params?: Record<string, string | number>): st
       return placeholder;
     }
     const value = params[name];
-    return typeof value === "number" ? String(value) : `${ISOLATE}${value}${POP}`;
+    if (typeof value === "number") {
+      return String(value);
+    }
+    if (typeof value === "object") {
+      return `${ISOLATE}${value.composed}${POP}`;
+    }
+    return `${ISOLATE}${withoutDirectionControls(value ?? "")}${POP}`;
   });
 }
 

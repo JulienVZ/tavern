@@ -2,9 +2,17 @@
 <script lang="ts">
   import { api, type CommandError, type Friend, type FriendLists } from "../lib/api";
   import ConfirmDialog from "../lib/ConfirmDialog.svelte";
+  import { initial } from "../lib/conversation";
   import { openDm } from "../lib/conversations.svelte";
   import { friends, refreshFriends } from "../lib/friends.svelte";
-  import { errorMessage, formatDate, isMessageKey, t, type MessageKey } from "../lib/i18n";
+  import {
+    errorMessage,
+    formatDate,
+    isMessageKey,
+    t,
+    withoutDirectionControls,
+    type MessageKey,
+  } from "../lib/i18n";
   import { guarded, session } from "../lib/session.svelte";
   import Tabs from "../lib/Tabs.svelte";
 
@@ -27,11 +35,6 @@
   let actionError = $state<CommandError | null>(null);
   /** An action that asks first: removing a friend, blocking. */
   let asking = $state<{ action: "block" | "remove"; user: Friend } | null>(null);
-
-  /** The first letter of a name, for an avatar. */
-  function initial(name: string): string {
-    return [...name.trim()][0]?.toLocaleUpperCase() ?? "?";
-  }
 
   /** The message of a failed request: the form's own, if it has one. */
   function addErrorText(error: CommandError): string {
@@ -214,12 +217,14 @@
     {:else}
       <ul class="plain rows">
         {#each friends.lists[tab] as user (user.userId)}
+          {@const name = withoutDirectionControls(user.displayName)}
+          {@const handle = withoutDirectionControls(user.handle)}
           <li class="person">
             <span class="avatar" aria-hidden="true">{initial(user.displayName)}</span>
             <span class="who">
-              <bdi class="name" title={user.displayName}>{user.displayName}</bdi>
-              <span class="muted small" title="@{user.handle}">
-                <bdi>@{user.handle}</bdi> · {t(sinceKey[tab], { date: formatDate(user.sinceMs) })}
+              <bdi class="name" title={name}>{name}</bdi>
+              <span class="muted small" title="@{handle}">
+                <bdi>@{handle}</bdi> · {t(sinceKey[tab], { date: formatDate(user.sinceMs) })}
               </span>
             </span>
             <span class="actions">

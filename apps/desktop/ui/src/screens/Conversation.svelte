@@ -30,7 +30,7 @@
     utf8Bytes,
   } from "../lib/conversation";
   import { conversations } from "../lib/conversations.svelte";
-  import { errorMessage, formatDate, t } from "../lib/i18n";
+  import { errorMessage, formatDate, t, withoutDirectionControls } from "../lib/i18n";
   import { openConversation, openTrust } from "../lib/nav.svelte";
   import {
     EMPTY_WINDOW,
@@ -490,8 +490,9 @@
     <div class="who">
       <h1 title={name}><bdi>{name}</bdi></h1>
       {#if info !== null && info.peerHandle !== null}
-        <p class="muted small" title="@{info.peerHandle}">
-          <bdi>@{info.peerHandle}</bdi>{#if devices !== null}{` · ${
+        {@const handle = withoutDirectionControls(info.peerHandle)}
+        <p class="muted small" title="@{handle}">
+          <bdi>@{handle}</bdi>{#if devices !== null}{` · ${
               devices === 1
                 ? t("conversation.devices.one")
                 : t("conversation.devices.many", { count: devices })

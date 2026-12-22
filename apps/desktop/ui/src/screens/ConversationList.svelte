@@ -4,7 +4,7 @@
   import { banner } from "../lib/banner";
   import { excerpt, initial, peerName } from "../lib/conversation";
   import { conversations } from "../lib/conversations.svelte";
-  import { errorMessage, t } from "../lib/i18n";
+  import { errorMessage, t, withoutDirectionControls } from "../lib/i18n";
   import { nav, openConversation } from "../lib/nav.svelte";
   import { session } from "../lib/session.svelte";
   import { listTime } from "../lib/time";
@@ -41,7 +41,7 @@
               <span class="line">
                 <bdi class="name">{name}</bdi>
                 {#if item.conversation.peerHandle !== null && item.conversation.peerDisplayName !== null}
-                  <bdi class="handle">@{item.conversation.peerHandle}</bdi>
+                  <bdi class="handle">@{withoutDirectionControls(item.conversation.peerHandle)}</bdi>
                 {/if}
                 {#if item.last !== null}
                   <span class="time">{listTime(item.last.sentAtMs, now)}</span>

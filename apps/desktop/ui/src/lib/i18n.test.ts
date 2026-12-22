@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { describe, expect, it } from "vitest";
 
-import { DEFAULT_LOCALE, catalogues, errorMessage, pickLocale, setLocale, t } from "./i18n";
+import { DEFAULT_LOCALE, catalogues, errorMessage, pickLocale, setLocale, t, withoutDirectionControls } from "./i18n";
 
 function placeholders(message: string): string[] {
   return [...message.matchAll(/\{(\w+)\}/g)].map((match) => match[1] ?? "").sort();
@@ -66,13 +66,21 @@ describe("t", () => {
     );
   });
 
-  it("keeps a right-to-left override of a name inside the name", () => {
+  it("takes the direction controls out of a name: it cannot close its isolate", () => {
     setLocale("en");
-    const name = "\u202Eevil";
-    const sentence = t("banner.alarm_identity.body", { name });
-    expect(sentence).toContain(`\u2068${name}\u2069`);
-    // The override never reaches past the isolate that closes it.
-    expect(sentence.indexOf("\u2069")).toBeGreaterThan(sentence.indexOf(name));
+    // U+2069 closes the isolate, U+202E then turns the rest of the sentence.
+    const sentence = t("banner.alarm_identity.body", { name: "Bob\u2069\u202Elive" });
+    expect(sentence).toBe(t("banner.alarm_identity.body", { name: "Boblive" }));
+    expect(sentence).toContain("\u2068Boblive\u2069");
+  });
+
+  it("takes out each direction control, and nothing else", () => {
+    const controls = "\u202A\u202B\u202C\u202D\u202E\u2066\u2067\u2068\u2069";
+    expect(withoutDirectionControls(`a${[...controls].join("b")}c`)).toBe("abbbbbbbbc");
+    // Names written right to left, joiners and emojis stay whole.
+    for (const name of ["\u05D3\u05D5\u05D3", "\u200Fx\u200E", "\u{1F469}\u200D\u{1F680}"]) {
+      expect(withoutDirectionControls(name)).toBe(name);
+    }
   });
 
   it("never fills a placeholder written in a value", () => {

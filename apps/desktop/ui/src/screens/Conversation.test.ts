@@ -71,6 +71,15 @@ describe("a DM", () => {
     });
   });
 
+  it("shows the names of the header without direction controls", async () => {
+    shown = info({ peerDisplayName: "\u2069\u202EBob", peerHandle: "\u202Ebob" });
+    await open();
+    const heading = screen.getByRole("heading", { level: 1 });
+    expect([heading.textContent, heading.title]).toEqual(["Bob", "Bob"]);
+    const handle = heading.parentElement?.querySelector("p");
+    expect([handle?.querySelector("bdi")?.textContent, handle?.title]).toEqual(["@bob", "@bob"]);
+  });
+
   it("says, at its start, that a device added later lacks what came before", async () => {
     shown = info({ historyFromSeq: 7 });
     rows = [text(8, "hello", yesterday)];

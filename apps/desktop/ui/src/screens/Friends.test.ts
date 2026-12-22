@@ -53,6 +53,19 @@ beforeEach(() => {
   onCommand("friends", () => lists);
 });
 
+describe("the names", () => {
+  it("are shown without direction controls", async () => {
+    lists.friends = [{ ...bob, displayName: "\u2069\u202EBob", handle: "\u202Ebob" }];
+    await shown();
+    const row = (await screen.findAllByRole("listitem"))[0];
+    const name = row?.querySelector<HTMLElement>(".name");
+    expect([name?.textContent, name?.title]).toEqual(["Bob", "Bob"]);
+    expect(row?.querySelector(".avatar")?.textContent).toBe("B");
+    const handle = row?.querySelector<HTMLElement>(".who .small");
+    expect([handle?.querySelector("bdi")?.textContent, handle?.title]).toEqual(["@bob", "@bob"]);
+  });
+});
+
 describe("adding a friend", () => {
   it("sends the handle typed, says so, and reads the list again", async () => {
     onCommand("send_friend_request", () => ({ userId: zoe.userId, outcome: "request_sent" }));

@@ -2,8 +2,8 @@
 import { beforeEach, describe, expect, it } from "vitest";
 
 import { BOB, ME, info, text } from "../test/conversations";
-import { canSend, excerpt, peerDevices, peerName, utf8Bytes } from "./conversation";
-import { setLocale } from "./i18n";
+import { canSend, excerpt, initial, peerDevices, peerLabel, peerName, utf8Bytes } from "./conversation";
+import { setLocale, t } from "./i18n";
 
 beforeEach(() => {
   setLocale("en");
@@ -31,6 +31,22 @@ describe("a conversation", () => {
     expect(peerName(info())).toBe("Bob");
     expect(peerName(info({ peerDisplayName: null }))).toBe("bob");
     expect(peerName(info({ peerDisplayName: null, peerHandle: null }))).toBe("Conversation");
+  });
+
+  it("is named without direction controls, wherever it is shown", () => {
+    const hostile = info({ peerDisplayName: "\u2069\u202EBob", peerHandle: "\u202Ebob" });
+    expect(peerName(hostile)).toBe("Bob");
+    expect(peerLabel(hostile)).toEqual({ composed: "\u2068Bob\u2069 (@\u2068bob\u2069)" });
+    // Inserted, the name and the handle stay isolated from each other.
+    expect(t("trust.title", { name: peerLabel(hostile) })).toContain(
+      "\u2068\u2068Bob\u2069 (@\u2068bob\u2069)\u2069",
+    );
+    expect(peerLabel(info({ peerDisplayName: null, peerHandle: "\u202Ebob" }))).toBe("@bob");
+    expect(peerLabel(info({ peerDisplayName: "\u202EBob", peerHandle: null }))).toBe("Bob");
+    expect(peerName(info({ peerDisplayName: null, peerHandle: "\u202Ebob" }))).toBe("bob");
+    // A name made of controls only is no name.
+    expect(peerName(info({ peerDisplayName: "\u202E" }))).toBe("bob");
+    expect(initial("\u202Ebob")).toBe("B");
   });
 
   it("shows its last row as an excerpt", () => {

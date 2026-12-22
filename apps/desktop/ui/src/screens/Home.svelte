@@ -3,6 +3,7 @@
   import { api, type CommandError, type SecurityNotice } from "../lib/api";
   import Banner from "../lib/Banner.svelte";
   import ConfirmDialog from "../lib/ConfirmDialog.svelte";
+  import { initial } from "../lib/conversation";
   import {
     forgetConversations,
     refreshConversations,
@@ -15,7 +16,7 @@
     refreshStoreReset,
   } from "../lib/device.svelte";
   import { forgetFriends, friends, refreshFriends } from "../lib/friends.svelte";
-  import { errorMessage, formatDate, t } from "../lib/i18n";
+  import { errorMessage, formatDate, t, withoutDirectionControls } from "../lib/i18n";
   import { nav, openSettings, show, type View } from "../lib/nav.svelte";
   import { guarded, session } from "../lib/session.svelte";
   import Conversation from "./Conversation.svelte";
@@ -43,11 +44,6 @@
 
   /** The instance's address without its scheme, as the user reads it. */
   const host = $derived(session.instanceUrl.replace(/^https?:\/\//, "").replace(/\/$/, ""));
-
-  /** The first letter of a name, for an avatar. */
-  function initial(name: string): string {
-    return [...name.trim()][0]?.toLocaleUpperCase() ?? "?";
-  }
 
   /** A notice's text; a restore's gives the date of the backup, if known. */
   function noticeText(notice: SecurityNotice): string {
@@ -275,7 +271,7 @@
         <footer class="me">
           <span class="avatar" aria-hidden="true">{initial(session.account.displayName)}</span>
           <span class="who">
-            <bdi class="name">{session.account.displayName}</bdi>
+            <bdi class="name">{withoutDirectionControls(session.account.displayName)}</bdi>
             <bdi class="muted small">@{session.account.handle}</bdi>
           </span>
           <button

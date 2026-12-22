@@ -4,7 +4,7 @@
 
   import { api, type AdminUser, type CommandError, type Invite } from "../lib/api";
   import ConfirmDialog from "../lib/ConfirmDialog.svelte";
-  import { errorMessage, formatDate, t } from "../lib/i18n";
+  import { errorMessage, formatDate, t, withoutDirectionControls } from "../lib/i18n";
   import { guarded, session } from "../lib/session.svelte";
 
   let invites = $state<Invite[]>([]);
@@ -147,7 +147,8 @@
       {#each users as user (user.user_id)}
         <li class="row spread">
           <div>
-            <strong>{user.display_name}</strong> <span class="muted">@{user.handle}</span>
+            <strong><bdi>{withoutDirectionControls(user.display_name)}</bdi></strong>
+            <span class="muted"><bdi>@{withoutDirectionControls(user.handle)}</bdi></span>
             {#if user.is_admin}<span class="badge">{t("home.admin_badge")}</span>{/if}
             {#if user.disabled}<span class="badge neutral">{t("admin.users.disabled")}</span>{/if}
             {#if user.totp_enabled}<span class="badge neutral">{t("admin.users.totp")}</span>{/if}

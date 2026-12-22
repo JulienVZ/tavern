@@ -43,6 +43,18 @@ async function askToDisableTotp(): Promise<HTMLElement> {
   return screen.getByRole("alertdialog");
 }
 
+describe("the users", () => {
+  it("are named without direction controls, each name isolated", async () => {
+    onCommand("admin_users", () => [
+      { ...uma, display_name: "\u2069\u202EUma", handle: "\u202Euma" },
+    ]);
+    render(Admin);
+    const name = await screen.findByText("Uma");
+    expect(name.tagName).toBe("BDI");
+    expect(screen.getByText("@uma").tagName).toBe("BDI");
+  });
+});
+
 describe("disabling a user's two-factor authentication", () => {
   it("asks first, then calls the instance and confirms", async () => {
     onCommand("admin_disable_user_totp", () => undefined);

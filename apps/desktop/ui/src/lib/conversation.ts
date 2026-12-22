@@ -3,7 +3,7 @@
 // What the screens say of a conversation (task 12), pure.
 
 import type { ConversationInfo, MessageRow } from "./api";
-import { t } from "./i18n";
+import { compose, t, withoutDirectionControls, type Composed } from "./i18n";
 
 /** The bytes a message may hold (the padding's content: 64 KiB less 4). */
 export const MAX_TEXT_BYTES = 65_532;
@@ -16,26 +16,38 @@ export function utf8Bytes(text: string): number {
   return new TextEncoder().encode(text).length;
 }
 
+/** A name without direction controls, or `null` if nothing is left of it. */
+function cleaned(name: string | null): string | null {
+  const left = name === null ? "" : withoutDirectionControls(name);
+  return left === "" ? null : left;
+}
+
 /** The name a conversation shows: the other user's, else a generic one. */
 export function peerName(conversation: ConversationInfo): string {
-  return conversation.peerDisplayName ?? conversation.peerHandle ?? t("conversation.unknown");
+  return (
+    cleaned(conversation.peerDisplayName) ??
+    cleaned(conversation.peerHandle) ??
+    t("conversation.unknown")
+  );
 }
 
 /**
  * The other user as trust speaks of them: the display name, chosen by them
  * and shared by anyone, with the handle, which is unique on the instance.
+ * To insert in a message.
  */
-export function peerLabel(conversation: ConversationInfo): string {
-  const { peerDisplayName: name, peerHandle: handle } = conversation;
+export function peerLabel(conversation: ConversationInfo): string | Composed {
+  const name = cleaned(conversation.peerDisplayName);
+  const handle = cleaned(conversation.peerHandle);
   if (handle === null) {
     return name ?? t("conversation.unknown");
   }
-  return name === null ? `@${handle}` : t("conversation.peer_label", { name, handle });
+  return name === null ? `@${handle}` : compose("conversation.peer_label", { name, handle });
 }
 
 /** The first letter of a name, for an avatar. */
 export function initial(name: string): string {
-  return [...name.trim()][0]?.toLocaleUpperCase() ?? "?";
+  return [...withoutDirectionControls(name).trim()][0]?.toLocaleUpperCase() ?? "?";
 }
 
 /**

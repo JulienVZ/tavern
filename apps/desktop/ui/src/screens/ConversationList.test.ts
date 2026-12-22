@@ -68,6 +68,22 @@ describe("the list", () => {
     expect(rows.map((row) => row.querySelector(".handle")?.textContent)).toEqual(["@clara", "@bob"]);
   });
 
+  it("shows names without direction controls", async () => {
+    list = [
+      {
+        conversation: info({ peerDisplayName: "\u2069\u202EBob", peerHandle: "\u202Ebob" }),
+        last: null,
+        unread: 0,
+      },
+    ];
+    render(ConversationList);
+    await refreshConversations();
+    const row = await screen.findByRole("button");
+    expect(row.querySelector(".name")?.textContent).toBe("Bob");
+    expect(row.querySelector(".handle")?.textContent).toBe("@bob");
+    expect(row.querySelector(".avatar")?.textContent).toBe("B");
+  });
+
   it("opens a conversation", async () => {
     render(ConversationList);
     await refreshConversations();
