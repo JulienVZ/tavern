@@ -122,6 +122,9 @@ pub(crate) struct Records {
     base: String,
 }
 
+/// How many times a deletion is tried before it is reported as failed.
+const DELETION_ATTEMPTS: usize = 3;
+
 impl Records {
     /// `profile` separates several sets of accounts on one computer (used
     /// for development and tests).
@@ -202,10 +205,29 @@ impl Records {
         self.save(&self.device_key(device.user_id), device)
     }
 
+    /// Deletes the entry `key`, and never takes the store at its word: reads
+    /// it again, and deletes it again while it is there, a few times. Fails
+    /// when the entry stays, or when nothing shows that it is gone.
+    fn erase(&self, key: &str) -> Result<(), ClientError> {
+        let mut failure = None;
+        for _ in 0..DELETION_ATTEMPTS {
+            let deleted = self.store.delete(key);
+            match self.store.read(key) {
+                Ok(None) => return Ok(()),
+                Ok(Some(_)) => failure = deleted.err(),
+                Err(error) => failure = Some(error),
+            }
+        }
+        Err(failure.unwrap_or_else(|| {
+            ClientError::Store("the credential store kept an entry it said it deleted".to_owned())
+        }))
+    }
+
     /// Deletes the device record of an account: this computer is no longer a
-    /// device of it.
+    /// device of it. When the record stays, that is an error and the account
+    /// stays in the index, where a later attempt finds it.
     pub(crate) fn forget_device(&self, user_id: Uuid) -> Result<(), ClientError> {
-        self.store.delete(&self.device_key(user_id))?;
+        self.erase(&self.device_key(user_id))?;
         let mut known = self.known()?;
         known.accounts.retain(|account| account.user_id != user_id);
         if known.last == Some(user_id) {
@@ -215,18 +237,59 @@ impl Records {
     }
 }
 
+/// What goes wrong with a deletion of a [`MemoryStore`]: tests only.
+#[cfg(any(test, feature = "test-faults"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeletionFault {
+    /// The store answers with an error, and keeps the entry.
+    Refused,
+    /// The store answers that it is done, and keeps the entry.
+    Ignored,
+}
+
 /// A store that forgets everything when dropped. For tests.
 #[derive(Debug, Default)]
-pub struct MemoryStore(Mutex<HashMap<String, Vec<u8>>>);
+pub struct MemoryStore {
+    entries: Mutex<HashMap<String, Vec<u8>>>,
+    /// The fault of the next deletions, and how many it still hits.
+    #[cfg(any(test, feature = "test-faults"))]
+    deletions: Mutex<Option<(DeletionFault, u32)>>,
+}
 
 impl MemoryStore {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Vec<u8>>> {
+        self.entries.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Tests only: the next `times` deletions meet `fault` (none: 0).
+    #[cfg(any(test, feature = "test-faults"))]
+    pub fn fail_deletions(&self, fault: DeletionFault, times: u32) {
+        *self
+            .deletions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some((fault, times));
+    }
+
+    #[cfg(any(test, feature = "test-faults"))]
+    fn deletion_fault(&self) -> Option<DeletionFault> {
+        let mut deletions = self
+            .deletions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match deletions.as_mut() {
+            Some((fault, times)) if *times > 0 => {
+                *times -= 1;
+                Some(*fault)
+            }
+            _ => None,
+        }
+    }
+
     /// Tests only: every entry, to hand this computer's secrets to another
     /// process of the same test (a client killed with `kill -9`).
     #[cfg(feature = "test-faults")]
     pub fn entries(&self) -> Vec<(String, Vec<u8>)> {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        self.lock()
             .iter()
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect()
@@ -235,46 +298,39 @@ impl MemoryStore {
     /// Tests only: a store holding `entries`.
     #[cfg(feature = "test-faults")]
     pub fn from_entries(entries: Vec<(String, Vec<u8>)>) -> Self {
-        Self(Mutex::new(entries.into_iter().collect()))
+        Self {
+            entries: Mutex::new(entries.into_iter().collect()),
+            deletions: Mutex::default(),
+        }
     }
 
     /// Every secret stored, concatenated: lets a test check that some bytes
     /// are not kept anywhere.
     pub fn all_bytes(&self) -> Vec<u8> {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .values()
-            .flatten()
-            .copied()
-            .collect()
+        self.lock().values().flatten().copied().collect()
     }
 }
 
 impl SecretStore for MemoryStore {
     fn read(&self, key: &str) -> Result<Option<Zeroizing<Vec<u8>>>, ClientError> {
-        Ok(self
-            .0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(key)
-            .cloned()
-            .map(Zeroizing::new))
+        Ok(self.lock().get(key).cloned().map(Zeroizing::new))
     }
 
     fn write(&self, key: &str, secret: &[u8]) -> Result<(), ClientError> {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(key.to_owned(), secret.to_vec());
+        self.lock().insert(key.to_owned(), secret.to_vec());
         Ok(())
     }
 
     fn delete(&self, key: &str) -> Result<(), ClientError> {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(key);
+        #[cfg(any(test, feature = "test-faults"))]
+        match self.deletion_fault() {
+            Some(DeletionFault::Refused) => {
+                return Err(ClientError::Store("deletion refused (test)".to_owned()));
+            }
+            Some(DeletionFault::Ignored) => return Ok(()),
+            None => {}
+        }
+        self.lock().remove(key);
         Ok(())
     }
 }
@@ -396,6 +452,83 @@ mod tests {
         assert_eq!(records.device(alice.user_id).unwrap(), None);
         assert_eq!(records.last_device().unwrap(), None);
         assert_eq!(records.device(bob.user_id).unwrap(), Some(bob));
+    }
+
+    /// A deletion is never taken at its word: the record is read again, and
+    /// deleted again while it is there.
+    #[test]
+    fn a_deletion_without_effect_is_made_again() {
+        for fault in [DeletionFault::Ignored, DeletionFault::Refused] {
+            let store = Arc::new(MemoryStore::default());
+            let records = records(&store, None);
+            let alice = sample(1, "alice");
+            records.save_device(&alice).unwrap();
+
+            store.fail_deletions(fault, 2);
+            records.forget_device(alice.user_id).unwrap();
+            assert_eq!(records.device(alice.user_id).unwrap(), None, "{fault:?}");
+            assert_eq!(records.known().unwrap(), KnownAccounts::default());
+        }
+    }
+
+    /// A record that stays is a failure, and its account stays listed: the
+    /// erasure is finished at the next start, which finds it there.
+    #[test]
+    fn a_record_that_stays_is_a_failure() {
+        for fault in [DeletionFault::Ignored, DeletionFault::Refused] {
+            let store = Arc::new(MemoryStore::default());
+            let records = records(&store, None);
+            let alice = sample(1, "alice");
+            records.save_device(&alice).unwrap();
+
+            store.fail_deletions(fault, u32::MAX);
+            assert!(
+                matches!(
+                    records.forget_device(alice.user_id),
+                    Err(ClientError::Store(_))
+                ),
+                "{fault:?}"
+            );
+            assert_eq!(records.known().unwrap().accounts.len(), 1);
+        }
+    }
+
+    /// The real keychain, under a service name of the tests: what is
+    /// written reads back, and what is deleted is gone.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "writes to the login keychain"]
+    fn the_keychain_deletes_what_it_kept() {
+        const SERVICE: &str = "io.github.julienvz.tavern.tests";
+        let store = Arc::new(KeychainStore::new(SERVICE));
+        let instance = format!("https://{}.test/", Uuid::new_v4());
+        let records = Records::new(store.clone(), &instance, Some("keychain"));
+        let alice = sample(1, "alice");
+        let key = records.device_key(alice.user_id);
+
+        records.save_device(&alice).unwrap();
+        // Written over, as each sign-in and sign-out does.
+        records.update_device(&alice).unwrap();
+        let written = records.device(alice.user_id);
+        let deleted = store.delete(&key);
+        let after = store.read(&key).map(|secret| secret.is_some());
+        let again = store.delete(&key);
+        records.save_device(&alice).unwrap();
+        let forgotten = records.forget_device(alice.user_id);
+        let left = store.read(&key).map(|secret| secret.is_some());
+        // The index goes too, before any assertion: nothing of this test
+        // stays in the keychain.
+        let index = store.delete(&records.base);
+        let index_left = store.read(&records.base).map(|secret| secret.is_some());
+
+        assert_eq!(written.unwrap(), Some(alice));
+        deleted.unwrap();
+        assert!(!after.unwrap(), "deleted, read again: gone");
+        again.unwrap();
+        forgotten.unwrap();
+        assert!(!left.unwrap(), "forgotten, read again: gone");
+        index.unwrap();
+        assert!(!index_left.unwrap());
     }
 
     #[test]

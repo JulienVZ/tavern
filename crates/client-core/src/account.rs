@@ -333,9 +333,6 @@ impl InstanceClient {
         Ok((local, directory, device.user_id, device.device_id))
     }
 
-    /// Deletes an account's local store from this computer, after its device
-    /// was revoked: nothing can open it any more. A failure is only logged:
-    /// the files are unreadable, and the next new store replaces them.
     /// What marks the erasure notes of this instance and profile: opaque,
     /// as the directories' names are (no user id is ever 16 zero bytes).
     fn erasure_scope(&self) -> String {
@@ -355,12 +352,17 @@ impl InstanceClient {
         let noted = blocking(move || write_erasure_note(&note, &scope)).await;
         let forgotten = self.records.forget_device(user_id);
         let note = erasure_note(&directory.0);
+        let record_gone = forgotten.is_ok();
         let removed = blocking(move || {
             directory.remove()?;
-            remove_erasure_note(&note)
+            // The note stays as long as anything does: the record too.
+            if record_gone {
+                remove_erasure_note(&note)?;
+            }
+            Ok::<_, crate::local::LocalStoreError>(())
         })
         .await;
-        let erased = forgotten.is_ok() && matches!(removed, Ok(Ok(())));
+        let erased = record_gone && matches!(removed, Ok(Ok(())));
         if !erased {
             tracing::warn!("the erasure of a revoked device did not finish");
         }
@@ -398,13 +400,18 @@ impl InstanceClient {
         if pending.is_empty() {
             return;
         }
-        let known = self.records.known().map(|known| known.accounts);
+        let known = match self.records.known() {
+            Ok(known) => known.accounts,
+            Err(error) => {
+                // Whose erasures these are cannot be told: none is finished.
+                tracing::warn!(%error, "could not finish the erasure of a revoked device");
+                return;
+            }
+        };
         for name in pending {
-            let account = known.as_ref().ok().and_then(|known| {
-                known.iter().find(|account| {
-                    local_store::directory_name(self.records.scope(), account.user_id.as_bytes())
-                        == name
-                })
+            let account = known.iter().find(|account| {
+                local_store::directory_name(self.records.scope(), account.user_id.as_bytes())
+                    == name
             });
             if let Some(account) = account
                 && let Err(error) = self.records.forget_device(account.user_id)
@@ -426,6 +433,29 @@ impl InstanceClient {
                 Err(_) => {}
             }
         }
+    }
+
+    /// Before a sign-in uses the record or the store of an account: the
+    /// erasure of its revoked device that did not finish is finished, or the
+    /// sign-in fails. Its note must never outlive it: the next start would
+    /// erase the device enrolled since in its place.
+    async fn finish_erasure_of(&self, user_id: Uuid) -> Result<(), ClientError> {
+        let directory = self.account_directory(user_id);
+        let note = erasure_note(&directory.0);
+        if !note
+            .try_exists()
+            .map_err(crate::local::LocalStoreError::from)?
+        {
+            return Ok(());
+        }
+        self.records.forget_device(user_id)?;
+        blocking(move || {
+            directory.remove()?;
+            remove_erasure_note(&note)
+        })
+        .await??;
+        tracing::info!("finished the erasure of a revoked device");
+        Ok(())
     }
 
     /// The instance this client talks to.
@@ -597,6 +627,7 @@ impl InstanceClient {
             ClientError::from_wrapped_root(error, ClientError::UntrustedKeyMaterial)
         })?;
 
+        self.finish_erasure_of(grant.user_id).await?;
         let known = self.records.device(grant.user_id)?;
         let (session, device_seed, wrapped, new_device, store_created) = match known {
             Some(device) => {
@@ -2124,7 +2155,116 @@ fn own_identity_alarm(me: Uuid, now: u64) -> kept::AlarmRecord {
 
 #[cfg(test)]
 mod erasure_tests {
-    use super::{erasure_note, pending_erasures, remove_erasure_note, write_erasure_note};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use tavern_protocol::rest::B64;
+    use uuid::Uuid;
+    use zeroize::Zeroizing;
+
+    use super::{
+        InstanceClient, erasure_note, pending_erasures, remove_erasure_note, write_erasure_note,
+    };
+    use crate::error::ClientError;
+    use crate::instance::InstanceUrl;
+    use crate::local::ProfileLock;
+    use crate::store::{DeletionFault, MemoryStore, SecretStore, StoredDevice};
+
+    /// A secret store whose reads fail on demand (a locked keychain).
+    #[derive(Debug, Default)]
+    struct Locked {
+        store: MemoryStore,
+        locked: AtomicBool,
+    }
+
+    impl SecretStore for Locked {
+        fn read(&self, key: &str) -> Result<Option<Zeroizing<Vec<u8>>>, ClientError> {
+            if self.locked.load(Ordering::SeqCst) {
+                return Err(ClientError::Store("locked (test)".to_owned()));
+            }
+            self.store.read(key)
+        }
+
+        fn write(&self, key: &str, secret: &[u8]) -> Result<(), ClientError> {
+            self.store.write(key, secret)
+        }
+
+        fn delete(&self, key: &str) -> Result<(), ClientError> {
+            self.store.delete(key)
+        }
+    }
+
+    /// A computer with one account signed in, and its local store's
+    /// directory. No instance answers there: none is asked.
+    fn computer(
+        data: &tempfile::TempDir,
+        store: Arc<dyn SecretStore>,
+    ) -> (InstanceClient, Uuid, std::path::PathBuf) {
+        let lock = Arc::new(ProfileLock::acquire(data.path(), None).unwrap());
+        let url = InstanceUrl::parse("http://127.0.0.1:9").unwrap();
+        let instance = InstanceClient::new(url, store, lock).unwrap();
+        let user = Uuid::from_u128(1);
+        instance
+            .records
+            .save_device(&StoredDevice {
+                user_id: user,
+                handle: "alice".to_owned(),
+                device_id: Uuid::from_u128(2),
+                device_seed: B64(vec![0xAB; 32]),
+                wrapped_store_key: B64(vec![0xEF; 73]),
+                session_token: None,
+                store_key: None,
+                local_store_created: true,
+            })
+            .unwrap();
+        let directory = instance.account_directory(user).0;
+        std::fs::create_dir_all(&directory).unwrap();
+        (instance, user, directory)
+    }
+
+    /// A record the credential store says it deleted, and still holds: the
+    /// erasure is not done, its note stays, and the next start finishes it.
+    #[tokio::test]
+    async fn a_record_that_stays_keeps_the_erasure_to_finish() {
+        for fault in [DeletionFault::Ignored, DeletionFault::Refused] {
+            let data = tempfile::tempdir().unwrap();
+            let store = Arc::new(MemoryStore::default());
+            let (instance, user, directory) = computer(&data, store.clone());
+
+            store.fail_deletions(fault, u32::MAX);
+            instance.erase_revoked(user).await.unwrap();
+            assert!(erasure_note(&directory).exists(), "{fault:?}: noted");
+            assert!(instance.records.device(user).unwrap().is_some());
+            // Still failing at the next start: noted still.
+            instance.finish_erasures().await;
+            assert!(erasure_note(&directory).exists(), "{fault:?}: noted still");
+
+            store.fail_deletions(fault, 0);
+            instance.finish_erasures().await;
+            assert!(instance.records.device(user).unwrap().is_none());
+            assert!(instance.known_accounts().unwrap().accounts.is_empty());
+            assert!(!erasure_note(&directory).exists(), "{fault:?}: finished");
+        }
+    }
+
+    /// The index cannot be read: whose erasure it is cannot be told, so
+    /// nothing is said to be finished.
+    #[tokio::test]
+    async fn an_index_that_cannot_be_read_keeps_the_erasure_to_finish() {
+        let data = tempfile::tempdir().unwrap();
+        let store = Arc::new(Locked::default());
+        let (instance, user, directory) = computer(&data, store.clone());
+        write_erasure_note(&erasure_note(&directory), &instance.erasure_scope()).unwrap();
+
+        store.locked.store(true, Ordering::SeqCst);
+        instance.finish_erasures().await;
+        assert!(erasure_note(&directory).exists(), "noted still");
+
+        store.locked.store(false, Ordering::SeqCst);
+        instance.finish_erasures().await;
+        assert!(instance.records.device(user).unwrap().is_none());
+        assert!(!erasure_note(&directory).exists());
+    }
 
     #[test]
     fn only_the_notes_of_this_instance_and_profile_are_pending() {

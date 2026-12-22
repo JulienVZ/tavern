@@ -13,6 +13,7 @@
 use std::path::PathBuf;
 
 use tavern_client_core::local::{DATABASE_FILE, StoreInfo, UNREADABLE_FILE};
+use tavern_client_core::store::DeletionFault;
 use tavern_client_core::{
     Client, ClientError, InstanceClient, LoginStep, NewAccount, SessionEnd, SignedIn,
 };
@@ -485,11 +486,89 @@ async fn an_erasure_that_failed_is_finished_at_the_next_start() {
     // The next start finishes it first.
     assert!(laptop.resume().await.unwrap().is_none());
     assert!(!laptop_store.exists(), "its local store is erased");
-    let accounts = laptop_store.parent().unwrap();
-    let left: Vec<_> = std::fs::read_dir(accounts)
+    let left = erasure_notes(&laptop_store);
+    assert!(left.is_empty(), "the note is gone: {left:?}");
+}
+
+/// The erasure notes left on a computer, beside the store at `store`.
+#[cfg(unix)]
+fn erasure_notes(store: &std::path::Path) -> Vec<std::ffi::OsString> {
+    std::fs::read_dir(store.parent().unwrap())
         .unwrap()
         .map(|entry| entry.unwrap().file_name())
         .filter(|name| name.to_string_lossy().ends_with(".erase"))
-        .collect();
-    assert!(left.is_empty(), "the note is gone: {left:?}");
+        .collect()
+}
+
+/// An erasure that did not finish, then a sign-in in the same run: the
+/// computer becomes a new device, which the next start must not erase in
+/// place of the revoked one.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL"]
+async fn a_device_enrolled_after_an_unfinished_erasure_is_kept() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let server = Server::spawn().await;
+    let laptop = server.new_computer();
+    let account = register(&server, &laptop, "unfinished").await;
+    let on_laptop = sign_in(&laptop, &account.handle, PASSWORD).await.client;
+    let revoked = on_laptop.device_id();
+    let laptop_store = store_dir(&on_laptop);
+    let on_desktop = sign_in(&server.new_computer(), &account.handle, PASSWORD)
+        .await
+        .client;
+    on_desktop.revoke_device(revoked).await.unwrap();
+    let permissions = |mode| std::fs::Permissions::from_mode(mode);
+    std::fs::set_permissions(&laptop_store, permissions(0o500)).unwrap();
+    let learnt = on_laptop.session_ended().await;
+    std::fs::set_permissions(&laptop_store, permissions(0o700)).unwrap();
+    assert_eq!(learnt.unwrap(), Some(SessionEnd::Revoked));
+    assert_eq!(erasure_notes(&laptop_store).len(), 1, "it did not finish");
+    drop(on_laptop);
+
+    // Without a restart.
+    let again = sign_in(&laptop, &account.handle, PASSWORD).await;
+    assert!(again.new_device);
+    let enrolled = again.client.device_id();
+    assert_ne!(enrolled, revoked);
+    assert!(erasure_notes(&laptop_store).is_empty(), "finished first");
+    drop(again);
+
+    // The next start resumes the new device.
+    let resumed = laptop.resume().await.unwrap().expect("still signed in");
+    assert_eq!(resumed.client.device_id(), enrolled);
+}
+
+/// The credential store keeps the record of a revoked device although it
+/// says it deleted it: the refusal is not repeated for ever. While the
+/// record stays, a sign-in says that it cannot be deleted, not that the
+/// device was revoked once more; once it goes, a sign-in enrols anew.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL"]
+async fn a_record_the_credential_store_keeps_is_not_a_device() {
+    let server = Server::spawn().await;
+    let (laptop, store) = server.new_computer_with_store();
+    let account = register(&server, &laptop, "stubborn").await;
+    let on_laptop = sign_in(&laptop, &account.handle, PASSWORD).await.client;
+    let revoked = on_laptop.device_id();
+    on_laptop.logout().await.unwrap();
+    let on_desktop = sign_in(&server.new_computer(), &account.handle, PASSWORD)
+        .await
+        .client;
+    on_desktop.revoke_device(revoked).await.unwrap();
+
+    store.fail_deletions(DeletionFault::Ignored, u32::MAX);
+    let refused = laptop.login(&account.handle, PASSWORD).await;
+    assert!(
+        matches!(refused, Err(ClientError::DeviceRevoked)),
+        "{refused:?}"
+    );
+    let stays = laptop.login(&account.handle, PASSWORD).await;
+    assert!(matches!(stays, Err(ClientError::Store(_))), "{stays:?}");
+
+    store.fail_deletions(DeletionFault::Ignored, 0);
+    let again = sign_in(&laptop, &account.handle, PASSWORD).await;
+    assert!(again.new_device);
+    assert_ne!(again.client.device_id(), revoked);
 }
