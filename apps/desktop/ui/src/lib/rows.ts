@@ -7,7 +7,8 @@
 import type { MessageRow, Outgoing } from "./api";
 
 export const PAGE = 100;
-export const WINDOW_MAX = 600;
+/** Never above what the shell gives at once (`ROWS_AT_MOST`), checked by a test. */
+export const WINDOW_MAX = 500;
 
 export interface RowWindow {
   rows: MessageRow[];

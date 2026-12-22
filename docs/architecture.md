@@ -376,7 +376,7 @@ See [ADR 0004](adr/0004-livekit-sfu-native-media.md).
 
 | Budget (from `CLAUDE.md`) | Main levers |
 |---|---|
-| Client idle under 150 MB | System webview, virtualised message list, paged history, lazy loading of LiveKit |
+| Client idle under 150 MB (release build, a DM of 5,000 messages open and not scrolled) | System webview, a window of at most 500 messages, paged history, lazy loading of LiveKit |
 | Client in voice call under 200 MB | Native media stack, no video surfaces when nobody shares |
 | Client sharing 1080p60 under 300 MB | Hardware encoding, zero-copy frames where the capturer allows |
 | Cold start under 2 s | Small UI bundle, local store opened before the network |

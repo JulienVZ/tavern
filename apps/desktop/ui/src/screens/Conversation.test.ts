@@ -9,6 +9,7 @@ import { setLocale } from "../lib/i18n";
 import { nav } from "../lib/nav.svelte";
 import { session } from "../lib/session.svelte";
 import { BOB, DM, ME, info, text } from "../test/conversations";
+import { shellRowsAtMost } from "../test/shell";
 import { callsTo, onCommand, resetCommands } from "../test/tauri";
 import Conversation from "./Conversation.svelte";
 
@@ -58,6 +59,123 @@ async function open(): Promise<void> {
   render(Conversation, { id: DM });
   await screen.findByText("hello");
 }
+
+/**
+ * A DM longer than what the interface keeps, read from a shell that gives at
+ * most its own number of rows, however many are asked.
+ */
+describe("a long DM", () => {
+  const LENGTH = 1200;
+  let last: number;
+
+  function range(from: number, to: number): MessageRow[] {
+    const first = Math.max(1, from);
+    return Array.from({ length: Math.max(0, Math.min(last, to) - first + 1) }, (_, index) =>
+      text(first + index, `m${first + index}`, at),
+    );
+  }
+
+  function read(args: Record<string, unknown> | undefined): MessageRow[] {
+    const { before, after, limit } = args as { before?: number | null; after?: number; limit: number };
+    const given = Math.min(limit, shellRowsAtMost());
+    if (after !== undefined) {
+      return range(after + 1, after + given);
+    }
+    const end = before == null ? last : before - 1;
+    return range(end - given + 1, end);
+  }
+
+  const bubbles = (): string[] =>
+    [...document.querySelectorAll("li.message .bubble")].map((bubble) => bubble.textContent ?? "");
+  const older = (): HTMLElement | null => screen.queryByText("Earlier messages");
+  const newer = (): HTMLElement | null => screen.queryByText("Later messages");
+  const start = (): HTMLElement | null =>
+    screen.queryByText("The beginning of this conversation on this device.");
+
+  async function openAndClimb(pages: number): Promise<HTMLElement> {
+    render(Conversation, { id: DM });
+    await vi.waitFor(() => expect(bubbles()).toHaveLength(100));
+    await settled();
+    for (let page = 1; page <= pages; page += 1) {
+      await fireEvent.click(older() as HTMLElement);
+      await vi.waitFor(() => expect(bubbles()[0]).toBe(`m${LENGTH - 99 - page * 100}`));
+      await settled();
+    }
+    return document.querySelector(".scroller") as HTMLElement;
+  }
+
+  /** Lets the view finish what it was doing: it reads one page at a time. */
+  const settled = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0));
+
+  /** A message arrives: the view reads itself again. */
+  async function arrives(): Promise<void> {
+    const reads = callsTo("conversation_window").length;
+    last += 1;
+    conversationChanged(DM);
+    await vi.waitFor(() => expect(callsTo("conversation_window").length).toBeGreaterThan(reads));
+    await settled();
+  }
+
+  beforeEach(() => {
+    last = LENGTH;
+    onCommand("conversation_window", (args) => ({ conversation: shown, messages: read(args) }));
+    onCommand("messages", read);
+  });
+
+  /** Back at the bottom, whatever must be read again on the way. */
+  async function descend(scroller: HTMLElement): Promise<void> {
+    Object.defineProperty(scroller, "scrollHeight", { configurable: true, value: 1000 });
+    for (let turn = 0; turn < 3; turn += 1) {
+      scroller.scrollTop = 1000;
+      await fireEvent.scroll(scroller);
+      await settled();
+    }
+    expect(bubbles().at(-1)).toBe("m1200");
+  }
+
+  it("read again at the bottom, never takes what it holds for the beginning", async () => {
+    await descend(await openAndClimb(5));
+
+    await arrives();
+    expect(bubbles().at(-1)).toBe("m1201");
+    expect(start()).toBeNull();
+    const first = bubbles()[0];
+    await fireEvent.click(older() as HTMLElement);
+    await vi.waitFor(() => expect(bubbles()[0]).not.toBe(first));
+  });
+
+  it("read again after a send, never takes what it holds for the beginning", async () => {
+    onCommand("send_text", () => {
+      last += 1;
+      return 7;
+    });
+    await descend(await openAndClimb(5));
+
+    const composer = screen.getByRole("textbox");
+    await fireEvent.input(composer, { target: { value: "hi" } });
+    await fireEvent.keyDown(composer, { key: "Enter" });
+    await vi.waitFor(() => expect(bubbles().at(-1)).toBe("m1201"));
+    await settled();
+    expect(start()).toBeNull();
+    expect(older()).toBeTruthy();
+  });
+
+  it("read again far from the end, never takes what it holds for the end", async () => {
+    await openAndClimb(10);
+    expect(bubbles()[0]).toBe("m101");
+
+    await arrives();
+    expect(bubbles()[0]).toBe("m101");
+    // Down to the message that arrived.
+    for (let page = 0; page < 12 && newer() !== null; page += 1) {
+      const end = bubbles().at(-1);
+      await fireEvent.click(newer() as HTMLElement);
+      await vi.waitFor(() => expect(newer() === null || bubbles().at(-1) !== end).toBe(true));
+      await settled();
+    }
+    expect(bubbles().at(-1)).toBe("m1201");
+  });
+});
 
 describe("a DM", () => {
   it("shows the other user, their handle and their devices in the group", async () => {

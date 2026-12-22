@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { describe, expect, it } from "vitest";
 
+import { shellCappedReads, shellRowsAtMost } from "../test/shell";
 import type { MessageRow, Outgoing } from "./api";
 import {
   EMPTY_WINDOW,
@@ -34,30 +35,38 @@ function range(from: number, to: number): MessageRow[] {
 const seqs = (rows: MessageRow[]) => rows.map((each) => each.seq);
 
 describe("the window of rows", () => {
+  // Fewer rows than asked mean the start or the end of the conversation:
+  // the shell must never give fewer for a reason of its own.
+  it("never asks for more rows than the shell gives", () => {
+    expect(WINDOW_MAX).toBeLessThanOrEqual(shellRowsAtMost());
+    expect(PAGE).toBeLessThanOrEqual(shellRowsAtMost());
+    expect(shellCappedReads()).toBe(2);
+  });
+
   it("starts from the latest rows, at the start when fewer than asked", () => {
     expect(latest(range(1, 10), PAGE)).toEqual({ rows: range(1, 10), atEnd: true, atStart: true });
     expect(latest(range(101, 200), PAGE).atStart).toBe(false);
   });
 
   it("keeps older rows above, dropping the newest past the maximum", () => {
-    let window = latest(range(501, 600), PAGE);
-    for (let first = 401; first >= 1; first -= 100) {
+    let window = latest(range(401, 500), PAGE);
+    for (let first = 301; first >= 1; first -= 100) {
       window = withOlder(window, range(first, first + 99), PAGE);
     }
     expect(window.rows).toHaveLength(WINDOW_MAX);
     expect(window.atEnd).toBe(true);
     // Fewer rows than asked: the start.
-    window = withOlder(latest(range(601, 700), PAGE), range(1, 600), 700);
+    window = withOlder(latest(range(501, 600), PAGE), range(1, 500), 600);
     expect(window.rows).toHaveLength(WINDOW_MAX);
-    expect(seqs(window.rows).slice(-1)).toEqual([600]);
+    expect(seqs(window.rows).slice(-1)).toEqual([500]);
     expect(window.atEnd).toBe(false);
     expect(window.atStart).toBe(true);
   });
 
   it("keeps newer rows below, dropping the oldest past the maximum", () => {
     const window = withNewer(
-      { rows: range(1, 600), atEnd: false, atStart: true },
-      range(601, 650),
+      { rows: range(1, 500), atEnd: false, atStart: true },
+      range(501, 550),
       PAGE,
     );
     expect(seqs(window.rows).slice(0, 1)).toEqual([51]);

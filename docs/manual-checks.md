@@ -51,7 +51,19 @@ Note for each run: the commit, the operating system and its version, and every s
 
 ## Memory
 
-22. Fill a test profile with 5,000 messages (see the commit "a tool that fills a test profile's store", `crates/client-core/examples/fill_store.rs`), open that DM, and read the memory of the client's processes (Activity Monitor on macOS, Task Manager on Windows, `ps` on Linux). The budget at rest is 150 MB, webview processes included.
+22. The client's memory, always on a release build (a development build adds about 30 MB to the page after scrolling). Fill a test profile with 5,000 messages (see the commit "a tool that fills a test profile's store", `crates/client-core/examples/fill_store.rs`), build with `pnpm tauri build --no-bundle` in `apps/desktop`, and start `target/release/tavern-desktop` (or the same path under `CARGO_TARGET_DIR`) with `TAVERN_PROFILE` naming that profile, its other window closed. On macOS read "Memory" in Activity Monitor and add up `tavern-desktop`, the web page, "Graphics and Media" and "Networking"; note AutoFill, a service of macOS, apart. On Windows use Task Manager, on Linux `ps`, with the webview's processes. Read it:
+    - (a) signed in, no DM open;
+    - (b) the DM of 5,000 messages open, not scrolled: **under 150 MB**;
+    - (c) after scrolling up to its first message: the peak, noted apart, **an alert from 250 MB**;
+    - (d) one minute after leaving the DM (the Friends screen).
+
+    Then do (b) to (d) twice more: the peak (c) must not rise from one cycle to the next.
+
+    | macOS, release build | (a) | (b) | (c), three cycles | (d), three cycles |
+    |---|---|---|---|---|
+    | Estimated on 2026-12-22, to be replaced by the values read by hand | 95 to 105 MB | 110 to 130 MB | 230, 180, 160 MB | 220, 155, 140 MB |
+
+    The estimate adds about 72 MB (`tavern-desktop`, "Graphics and Media" and "Networking", read on a development build) to the memory of the production page, measured alone in a WKWebView with scripted answers in place of the shell. WebKit gives memory back late: a high (d) is no leak by itself, a peak that rises at each cycle may be one.
 
 ## On each operating system
 
