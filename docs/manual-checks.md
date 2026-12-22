@@ -10,7 +10,7 @@ Note for each run: the commit, the operating system and its version, and every s
 - Start the clients from the same commit: `cd apps/desktop && pnpm tauri dev`, then `pnpm client bob` and `pnpm client alice-2` in other terminals. Restart them after any change to Rust code.
 - Two users, Alice and Bob, friends, Alice with two devices (`alice-2` is her second). Run the whole list once in English and once in French (system language), and once in the light theme and once in the dark one.
 
-- Before a version, update the digests of the images the workflows take from `mirror.gcr.io` (see `CONTRIBUTING.md`).
+- Before a version, update the digests of the images the workflows take from `mirror.gcr.io`, and check those of the server image's base images in `deploy/Dockerfile` (see `CONTRIBUTING.md`).
 
 ## Accounts and devices
 
@@ -18,8 +18,9 @@ Note for each run: the commit, the operating system and its version, and every s
 2. Sign in on a second device: the first device shows the new device, with a way to revoke it. Each conversation explains that the new device has no earlier history.
 3. Revoke `alice-2` while its window is open: it says "This device was revoked", its account is gone from "Accounts on this computer", and signing in again enrols a new device.
 4. Revoke `alice-2` while its window is closed, then start it: its account is gone from the list, the message says its keys and local data were erased, and signing in enrols a new device without history. If it says instead that the data could not be fully erased, start it again: the erasure is finished then.
-   - Once, on 2026-12-17 (at `e8143c7`), the sign-in was refused the same way at each attempt. The cause was not found: the server's logs held a single refused sign-in and no request after it, and it did not happen again. If it comes back, note the time and keep the server's logs before anything recreates the container (`docker compose logs --timestamps server > server.log`, in `deploy`).
+   - Once, on 2026-12-17 (at `e8143c7`), the sign-in was refused the same way at each attempt. Cause unknown. The server's logs hold two trials that day, and in each one the server refused one sign-in (15:45 and 18:13 UTC; another, seconds before, was started and not finished, as a wrong password leaves it); it received no other sign-in, session or device request until the next trial, which enrolled a new device, and until 18:49 after the second. It did not happen again. If it comes back, note the time and keep the server's logs before anything recreates the container (`docker compose logs --timestamps server > server.log`, in `deploy`).
 5. "Sign out and erase this device": confirmation first, then the account is gone from the list and the store directory is deleted (store paths below).
+   - With a part that cannot be deleted (macOS and Linux: sign in on a test profile, `chmod 500` its store directory, then erase the device): signed out, and the message says "This device was revoked, but its data could not be fully erased from this computer", never that the account was erased. Give the directory its rights back (`chmod 700`), start Tavern again and submit the instance's address: the directory and its `.erase` file are gone, even with the server stopped.
 
 ## Friends
 
@@ -61,15 +62,28 @@ Note for each run: the commit, the operating system and its version, and every s
 
     | macOS, release build | (a) | (b) | (c), three cycles | (d), three cycles |
     |---|---|---|---|---|
-    | Estimated on 2026-12-22, to be replaced by the values read by hand | 95 to 105 MB | 110 to 130 MB | 230, 180, 160 MB | 220, 155, 140 MB |
+    | Read by hand on 2026-12-22, at `b76e69d` | 89.7 MB | 130.9 MB | 236.9 MB (first cycle) | 247.4 MB (first cycle) |
 
-    The estimate adds about 72 MB (`tavern-desktop`, "Graphics and Media" and "Networking", read on a development build) to the memory of the production page, measured alone in a WKWebView with scripted answers in place of the shell. WebKit gives memory back late: a high (d) is no leak by itself, a peak that rises at each cycle may be one.
+    The same values by process, in MB:
+
+    | | `tavern-desktop` | Web page | Graphics and Media | Networking | Total |
+    |---|---|---|---|---|---|
+    | (a) | 34.7 | 33.7 | 14.6 | 6.7 | 89.7 |
+    | (b) | 35.6 | 68.0 | 20.6 | 6.7 | 130.9 |
+    | (c) | 37.5 | 170.4 | 22.3 | 6.7 | 236.9 |
+    | (d) | 37.4 | 141.3 | 62.0 | 6.7 | 247.4 |
+
+    The three cycles are still to be read, on a build that has the scrolling of step 23: before it, a long scroll skipped messages. WebKit gives memory back late: a high (d) is no leak by itself, a peak that rises at each cycle may be one.
+
+## A long history
+
+23. In the DM of 5,000 messages of step 22, scroll up past more than 500 messages, then down to the end, with the wheel or the trackpad. The messages follow one another without a jump, both ways, also when a page loads (compare the numbers of the messages just before and just after). Stop in the middle and have the other user send a message, where the DM is not read only: the text being read does not move. On Windows and Linux too: the webviews do not all correct the scrolling by themselves.
 
 ## On each operating system
 
-The first run on Windows (WebView2) and on Linux (WebKitGTK) does the whole list, then on each version at least 3, 7, 11, 13, 15, 17 and 19.
+The first run on Windows (WebView2) and on Linux (WebKitGTK) does the whole list, then on each version at least 3, 7, 11, 13, 15, 17, 19 and 23.
 
 - The keychain may ask for access on the first start of each profile: allow it.
-- Store directories: macOS `~/Library/Application Support/io.github.julienvz.tavern/accounts/`, Windows `%LOCALAPPDATA%\io.github.julienvz.tavern\accounts\`, Linux `~/.local/share/io.github.julienvz.tavern/accounts/`. Each account has a directory with an opaque name; a `<name>.erase` file beside one means an erasure to finish at the next start.
+- Store directories: macOS `~/Library/Application Support/io.github.julienvz.tavern/accounts/`, Windows `%LOCALAPPDATA%\io.github.julienvz.tavern\accounts\`, Linux `~/.local/share/io.github.julienvz.tavern/accounts/`. Each account has a directory with an opaque name; a `<name>.erase` file beside one means an erasure to finish at the next start (when it cannot be written, the index of accounts in the keychain holds it instead).
 - macOS: the real keychain, which no other test uses: `cargo test -p tavern-client-core --lib -- --ignored the_keychain`. After item 4, `security dump-keychain | grep '"acct"' | grep alice-2` (attributes only, never `-d`) lists `…#alice-2`, the index of accounts, without any `…#alice-2@<user id>`, the device's record, until the next sign-in.
 - Windows, first test: the window at each scale the screen offers. The minimum of 940 by 600 points is larger than some scaled screens (1280 by 800 at 150 % is 853 points wide): [issue #25](https://github.com/JulienVZ/tavern/issues/25).

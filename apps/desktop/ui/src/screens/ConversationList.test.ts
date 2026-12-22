@@ -68,6 +68,14 @@ describe("the list", () => {
     expect(rows.map((row) => row.querySelector(".handle")?.textContent)).toEqual(["@clara", "@bob"]);
   });
 
+  it("isolates an excerpt from the rest of its line", async () => {
+    list = [{ conversation: info(), last: text(1, "\u202Eabc", 0), unread: 3 }];
+    render(ConversationList);
+    await refreshConversations();
+    const row = await screen.findByRole("button");
+    expect(row.querySelector("bdi.excerpt")?.textContent?.trim()).toBe("abc");
+  });
+
   it("shows names without direction controls", async () => {
     list = [
       {

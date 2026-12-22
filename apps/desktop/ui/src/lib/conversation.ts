@@ -66,12 +66,15 @@ export function canSend(conversation: ConversationInfo): boolean {
   );
 }
 
-/** The excerpt of a row in the list. */
+/**
+ * The excerpt of a row in the list, without direction controls: shown in a
+ * line with other texts, as a name is. The message itself keeps them.
+ */
 export function excerpt(row: MessageRow, ownUserId: string | undefined): string {
   switch (row.kind) {
     case "text": {
       const own = row.localId !== null || (ownUserId !== undefined && row.senderUserId === ownUserId);
-      const line = row.text.replace(/\s+/g, " ").trim();
+      const line = withoutDirectionControls(row.text).replace(/\s+/g, " ").trim();
       return own ? t("list.you", { text: line }) : line;
     }
     case "unreadable":

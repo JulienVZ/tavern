@@ -56,6 +56,13 @@ describe("a conversation", () => {
     expect(excerpt({ ...text(1, "", 0), kind: "gap", until: 4 }, ME)).toBe("Messages missed");
   });
 
+  it("shows an excerpt without direction controls, the message untouched", () => {
+    const row = text(1, "\u202Eabc\u2069 d\u2066ef", 0);
+    expect(excerpt(row, ME)).toBe("abc def");
+    expect(excerpt({ ...row, senderUserId: ME }, ME)).toBe("You: \u2068abc def\u2069");
+    expect(row).toEqual(text(1, "\u202Eabc\u2069 d\u2066ef", 0));
+  });
+
   it("counts the other user's devices in the group held", () => {
     expect(peerDevices(info())).toBe(2);
     expect(peerDevices(info({ memberDevices: [{ userId: ME, devices: 1 }] }))).toBe(0);

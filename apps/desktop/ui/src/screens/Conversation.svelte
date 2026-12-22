@@ -6,7 +6,7 @@
   made, names isolated by <bdi>.
 -->
 <script lang="ts">
-  import { tick } from "svelte";
+  import { tick, untrack } from "svelte";
 
   import {
     api,
@@ -52,7 +52,12 @@
     id: string;
   }
 
-  let { id }: Props = $props();
+  let { id: given }: Props = $props();
+  // The DM this view was opened on, for all its life: once it is closed, the
+  // property already names the next one.
+  const id = untrack(() => given);
+  /** The view was closed: nothing is read, marked or tried again. */
+  let closed = false;
 
   let info = $state<ConversationInfo | null>(null);
   let win = $state<RowWindow>(EMPTY_WINDOW);
@@ -71,7 +76,7 @@
   let recreating = $state(false);
 
   let scroller = $state<HTMLElement | null>(null);
-  /** The view sits at the bottom: it follows what arrives. */
+  /** The view sits at the end of the conversation: it follows what arrives. */
   let stuck = true;
   /** Rows arrived below while the view was scrolled up. */
   let newBelow = $state(false);
@@ -126,21 +131,65 @@
   let reading = false;
   let readAgain = false;
 
-  /** The view's height and scroll, before a change of its rows. */
-  function measure(): { height: number; top: number } {
-    return { height: scroller?.scrollHeight ?? 0, top: scroller?.scrollTop ?? 0 };
+  /** The rows in sight and where each stands in the view, before a change. */
+  function sight(): Map<string, number> {
+    const seen = new Map<string, number>();
+    if (scroller !== null) {
+      const view = scroller.getBoundingClientRect();
+      for (const row of scroller.querySelectorAll<HTMLElement>("[data-row]")) {
+        const { top, bottom } = row.getBoundingClientRect();
+        if (bottom > view.top && top < view.bottom) {
+          seen.set(row.dataset.row ?? "", top - view.top);
+        }
+      }
+    }
+    return seen;
   }
 
-  /** After a change: at the bottom when stuck, else where the eye was. */
-  async function settle(before: { height: number; top: number }, keepTop: boolean): Promise<void> {
+  /**
+   * After a change of the rows: at the bottom when stuck, else the first row
+   * in sight before that is still there goes back where it stood. Never from
+   * the height of the content: a full window drops at one end what it gains
+   * at the other.
+   */
+  async function settle(before: Map<string, number>): Promise<void> {
     await tick();
     if (scroller === null) {
       return;
     }
     if (stuck) {
       scroller.scrollTop = scroller.scrollHeight;
-    } else if (keepTop) {
-      scroller.scrollTop = before.top + (scroller.scrollHeight - before.height);
+      return;
+    }
+    const top = scroller.getBoundingClientRect().top;
+    for (const row of scroller.querySelectorAll<HTMLElement>("[data-row]")) {
+      const stood = before.get(row.dataset.row ?? "");
+      if (stood !== undefined) {
+        scroller.scrollTop += row.getBoundingClientRect().top - top - stood;
+        look();
+        return;
+      }
+    }
+    // Nothing seen is left (the latest rows took the place of old ones).
+    if (before.size > 0 && win.atEnd) {
+      scroller.scrollTop = scroller.scrollHeight;
+    }
+    look();
+  }
+
+  /** Whether the view sits at the bottom of its rows, the last ones or not. */
+  function atBottom(): boolean {
+    return (
+      scroller !== null && scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 48
+    );
+  }
+
+  /** Notes whether the end of the conversation is in sight: read then. */
+  function look(): void {
+    stuck = win.atEnd && atBottom();
+    if (stuck) {
+      newBelow = false;
+      markRead();
     }
   }
 
@@ -154,10 +203,14 @@
     do {
       readAgain = false;
       const from = stuck ? null : rereadFrom(win);
+      const first = win.rows[0]?.seq;
       const limit =
         from === null ? Math.min(WINDOW_MAX, Math.max(PAGE, win.rows.length)) : WINDOW_MAX;
       const page = from === null ? { before: null } : { after: from };
       const result = await guarded(() => api.conversationWindow(id, page, limit));
+      if (closed) {
+        return;
+      }
       loading = false;
       if (!result.ok) {
         error = result.error;
@@ -170,7 +223,12 @@
         continue;
       }
       const lastBefore = win.rows[win.rows.length - 1]?.seq ?? -1;
-      const before = measure();
+      if (win.rows[0]?.seq !== first) {
+        // Older or newer rows came meanwhile: the window moved.
+        readAgain = true;
+        continue;
+      }
+      const before = sight();
       info = result.value.conversation;
       win =
         from === null
@@ -180,7 +238,7 @@
       if (!stuck && lastNow > lastBefore) {
         newBelow = true;
       }
-      await settle(before, false);
+      await settle(before);
       markRead();
     } while (readAgain);
     reading = false;
@@ -197,9 +255,12 @@
     stuck = false;
     const result = await guarded(() => api.messages(id, { before: first.seq }, PAGE));
     if (result.ok) {
-      const before = measure();
-      win = withOlder(win, result.value, PAGE);
-      await settle(before, true);
+      // Unless other rows took the place of those it continues.
+      if (win.rows[0]?.seq === first.seq) {
+        const before = sight();
+        win = withOlder(win, result.value, PAGE);
+        await settle(before);
+      }
     } else {
       error = result.error;
     }
@@ -214,10 +275,11 @@
     paging = true;
     const result = await guarded(() => api.messages(id, { after: last.seq }, PAGE));
     if (result.ok) {
-      const before = measure();
-      win = withNewer(win, result.value, PAGE);
-      await settle(before, false);
-      markRead();
+      if (win.rows[win.rows.length - 1]?.seq === last.seq) {
+        const before = sight();
+        win = withNewer(win, result.value, PAGE);
+        await settle(before);
+      }
     } else {
       error = result.error;
     }
@@ -242,6 +304,7 @@
   function markRead(): void {
     const seq = lastRead(win);
     if (
+      closed ||
       !stuck ||
       !inFront() ||
       marking ||
@@ -256,6 +319,9 @@
     // Not an action of the user: a failure is tried again, quietly.
     void guarded(() => api.markRead(id, seq)).then((result) => {
       marking = false;
+      if (closed) {
+        return;
+      }
       if (result.ok) {
         marked = Math.max(marked, seq);
         markDelay = 1000;
@@ -278,6 +344,7 @@
     return () => {
       window.removeEventListener("focus", again);
       document.removeEventListener("visibilitychange", again);
+      closed = true;
       if (markRetry !== null) {
         clearTimeout(markRetry);
         markRetry = null;
@@ -289,15 +356,9 @@
     if (scroller === null) {
       return;
     }
-    const fromBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
-    stuck = fromBottom < 48;
-    if (stuck) {
-      newBelow = false;
-      if (!win.atEnd) {
-        void newer();
-      } else {
-        markRead();
-      }
+    look();
+    if (!win.atEnd && atBottom()) {
+      void newer();
     }
     if (scroller.scrollTop < 96) {
       void older();
@@ -322,7 +383,8 @@
   $effect(() => {
     void conversations.changes[id];
     void session.reloads;
-    void read();
+    // Untracked: the rows it reads are not what makes it read again.
+    untrack(() => void read());
   });
 
   // --- Sending ----------------------------------------------------------------
@@ -572,7 +634,7 @@
           {#if item.kind === "day"}
             <li class="day"><span>{item.label}</span></li>
           {:else if item.row.kind === "text"}
-            <li class="message" class:own={own(item.row)}>
+            <li class="message" class:own={own(item.row)} data-row={item.key}>
               <p class="bubble">{item.row.text}</p>
               <span class="time">
                 {own(item.row)
@@ -581,12 +643,12 @@
               </span>
             </li>
           {:else if item.row.kind === "unreadable"}
-            <li class="message" class:own={own(item.row)}>
+            <li class="message" class:own={own(item.row)} data-row={item.key}>
               <p class="bubble unreadable">{t("conversation.unreadable")}</p>
               <span class="time">{clock(item.row.sentAtMs)}</span>
             </li>
           {:else if item.row.kind === "gap"}
-            <li class="gap">
+            <li class="gap" data-row={item.key}>
               <span class="gap-box">
                 <svg viewBox="0 0 24 24" aria-hidden="true">
                   <path d="M12 3 2 21h20zM12 10v5M12 18v.01" />
@@ -596,7 +658,7 @@
             </li>
           {:else}
             {@const body = generationBody(item.row.cause, item.row.backupTakenAtMs)}
-            <li class="generation">
+            <li class="generation" data-row={item.key}>
               <strong>{generationTitle(item.row.cause)}</strong>
               {#if body !== null}
                 <span class="muted small">{body}</span>
@@ -607,7 +669,7 @@
 
         {#each waiting as entry (entry.localId)}
           {#if entry.status === "sending" || entry.status === "waiting"}
-            <li class="message own">
+            <li class="message own" data-row="local-{entry.localId}">
               <p class="bubble">{entry.text}</p>
               <span class="time">
                 {entry.status === "waiting"
@@ -618,7 +680,7 @@
               </span>
             </li>
           {:else}
-            <li class="message own">
+            <li class="message own" data-row="local-{entry.localId}">
               <p class="bubble failed" aria-describedby="why-{entry.localId}">{entry.text}</p>
               <span class="failed-line small">
                 <span id="why-{entry.localId}">
@@ -863,6 +925,9 @@
     min-height: 0;
     padding: 1rem 1.5rem;
     overflow-y: auto;
+    /* The view keeps the row in sight in place itself (settle): the
+       browser's own anchoring, on by default in WebView2, would add to it. */
+    overflow-anchor: none;
   }
 
   .center {

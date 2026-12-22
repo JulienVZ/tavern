@@ -1,16 +1,19 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // @vitest-environment jsdom
-import { fireEvent, render, screen, within } from "@testing-library/svelte";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/svelte";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { ConversationInfo, MessageRow } from "../lib/api";
 import { conversationChanged, forgetConversations } from "../lib/conversations.svelte";
 import { setLocale } from "../lib/i18n";
 import { nav } from "../lib/nav.svelte";
+import { WINDOW_MAX } from "../lib/rows";
 import { session } from "../lib/session.svelte";
 import { BOB, DM, ME, info, text } from "../test/conversations";
+import { layOut, type Layout } from "../test/layout";
 import { shellRowsAtMost } from "../test/shell";
 import { callsTo, onCommand, resetCommands } from "../test/tauri";
+import Keyed from "../test/Keyed.svelte";
 import Conversation from "./Conversation.svelte";
 
 vi.mock("@tauri-apps/api/core", async () => ({ invoke: (await import("../test/tauri")).invoke }));
@@ -67,11 +70,23 @@ async function open(): Promise<void> {
 describe("a long DM", () => {
   const LENGTH = 1200;
   let last: number;
+  /** A row whose text changed since. */
+  let longer: { row: string; text: string } | null;
 
   function range(from: number, to: number): MessageRow[] {
     const first = Math.max(1, from);
     return Array.from({ length: Math.max(0, Math.min(last, to) - first + 1) }, (_, index) =>
-      text(first + index, `m${first + index}`, at),
+      line(first + index),
+    );
+  }
+
+  /** Eight messages a day, so that days separate them. */
+  function line(seq: number): MessageRow {
+    const body = `m${seq}`;
+    return text(
+      seq,
+      longer?.row === body ? longer.text : body,
+      at - (LENGTH - seq) * 3 * 3_600_000,
     );
   }
 
@@ -118,6 +133,7 @@ describe("a long DM", () => {
 
   beforeEach(() => {
     last = LENGTH;
+    longer = null;
     onCommand("conversation_window", (args) => ({ conversation: shown, messages: read(args) }));
     onCommand("messages", read);
   });
@@ -174,6 +190,187 @@ describe("a long DM", () => {
       await settled();
     }
     expect(bubbles().at(-1)).toBe("m1201");
+  });
+
+  it("is read once for each event, and once on arrival", async () => {
+    await openAndClimb(0);
+    const reads = (): number => callsTo("conversation_window").length;
+    expect(reads()).toBe(1);
+    for (let event = 1; event <= 3; event += 1) {
+      await arrives();
+      expect(reads()).toBe(1 + event);
+    }
+  });
+
+  describe("under the eye", () => {
+    const pause = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 5));
+    const pages = (): number => callsTo("messages").length;
+
+    async function openLaidOut(): Promise<Layout> {
+      render(Conversation, { id: DM });
+      const view = layOut(600);
+      await vi.waitFor(() => expect(bubbles()).toHaveLength(100));
+      await pause();
+      return view;
+    }
+
+    /** One page further by `move`: the message in sight must not move. */
+    async function further(view: Layout, move: () => unknown): Promise<void> {
+      const before = pages();
+      await move();
+      const eye = view.eye();
+      await vi.waitFor(() => expect(pages()).toBe(before + 1));
+      await pause();
+      expect(pages(), "one page at a time").toBe(before + 1);
+      const place = view.place(eye.text);
+      if (newer() === null && view.atEnd()) {
+        // The end: the button below went, the view rests on the last message.
+        expect(place).toBeGreaterThanOrEqual(eye.at);
+        expect(place).toBeLessThanOrEqual(eye.at + 40);
+      } else {
+        expect({ ...eye, at: place }).toEqual(eye);
+      }
+    }
+
+    it("stays in place all the way up, then all the way down", async () => {
+      const view = await openLaidOut();
+      while (older() !== null) {
+        await further(view, () => view.scrollTo(50));
+      }
+      expect(bubbles()[0]).toBe("m1");
+      expect(bubbles()).toHaveLength(WINDOW_MAX);
+
+      while (newer() !== null) {
+        await further(view, () => view.toEnd());
+      }
+      expect(bubbles().at(-1)).toBe("m1200");
+      expect(bubbles()).toHaveLength(WINDOW_MAX);
+    });
+
+    it("stays in place from the buttons too", async () => {
+      const view = await openLaidOut();
+      view.scrollTo(900);
+      await pause();
+      for (let page = 0; page < 7; page += 1) {
+        await further(view, () => (older() as HTMLElement).click());
+        view.scrollTo(900);
+        await pause();
+      }
+      let down = 0;
+      for (; newer() !== null; down += 1) {
+        view.scrollTo(view.scroller.scrollHeight - 1500);
+        await pause();
+        await further(view, () => (newer() as HTMLElement).click());
+      }
+      expect(down).toBeGreaterThanOrEqual(3);
+      expect(bubbles().at(-1)).toBe("m1200");
+    });
+
+    it("stays in place when a message arrives while the history is read", async () => {
+      const view = await openLaidOut();
+      // In a window not full yet, in a full one, then far from the end.
+      for (const climbed of [2, 4, 7]) {
+        while (pages() < climbed) {
+          await further(view, () => view.scrollTo(50));
+        }
+        const eye = view.eye();
+        await arrives();
+        await pause();
+        expect({ ...eye, at: view.place(eye.text) }).toEqual(eye);
+      }
+    });
+
+    it("loses no row to a message that arrives while older ones load", async () => {
+      for (const first of ["page", "reading"]) {
+        last = LENGTH;
+        const view = await openLaidOut();
+        const waiting: { what: string; go: () => void }[] = [];
+        const held = (what: string, answer: () => unknown) => () =>
+          new Promise((resolve) => waiting.push({ what, go: () => resolve(answer()) }));
+        onCommand("messages", (args) => held("page", () => read(args))());
+        onCommand("conversation_window", (args) =>
+          held("reading", () => ({ conversation: shown, messages: read(args) }))(),
+        );
+        view.scrollTo(50);
+        await pause();
+        const eye = view.eye();
+        last += 1;
+        conversationChanged(DM);
+        await pause();
+        waiting.sort((a) => (a.what === first ? -1 : 1));
+        while (waiting.length > 0) {
+          waiting.shift()?.go();
+          await pause();
+        }
+        expect(bubbles()[0], `${first} first`).toBe("m1001");
+        expect(bubbles().at(-1), `${first} first`).toBe("m1201");
+        expect(bubbles()).toHaveLength(201);
+        expect({ ...eye, at: view.place(eye.text) }).toEqual(eye);
+        cleanup();
+        vi.restoreAllMocks();
+        onCommand("conversation_window", (args) => ({ conversation: shown, messages: read(args) }));
+        onCommand("messages", read);
+      }
+    });
+
+    for (const from of ["the bottom", "higher up"]) {
+      it(`keeps the beginning that loaded while it was read again from ${from}`, async () => {
+        last = 150;
+        const view = await openLaidOut();
+        if (from === "higher up") {
+          view.scrollTo(400);
+          await pause();
+        }
+        let answer = (): void => undefined;
+        onCommand("conversation_window", (args) => {
+          const messages = read(args);
+          return new Promise((resolve) => {
+            answer = () => resolve({ conversation: shown, messages });
+          });
+        });
+        last += 1;
+        conversationChanged(DM);
+        await pause();
+        view.scrollTo(50);
+        await vi.waitFor(() => expect(bubbles()[0]).toBe("m1"));
+        const stale = answer;
+        onCommand("conversation_window", (args) => ({ conversation: shown, messages: read(args) }));
+        stale();
+        await pause();
+        expect(bubbles()[0]).toBe("m1");
+        expect(bubbles().at(-1)).toBe("m151");
+      });
+    }
+
+    it("stays in place when a row above it changes its height", async () => {
+      const view = await openLaidOut();
+      await further(view, () => view.scrollTo(50));
+      const eye = view.eye();
+      const above = bubbles()[bubbles().indexOf(eye.text) - 3] as string;
+      const height = view.scroller.scrollHeight;
+      longer = { row: above, text: `${above} ${"and more ".repeat(12)}` };
+      await arrives();
+      await pause();
+      expect(view.scroller.scrollHeight).toBeGreaterThan(height);
+      expect({ ...eye, at: view.place(eye.text) }).toEqual(eye);
+    });
+
+    it("follows what arrives at the bottom, once down to the end again", async () => {
+      const view = await openLaidOut();
+      for (let page = 0; page < 5; page += 1) {
+        await further(view, () => view.scrollTo(50));
+      }
+      while (newer() !== null) {
+        await further(view, () => view.toEnd());
+      }
+      view.toEnd();
+      await pause();
+      await arrives();
+      await pause();
+      expect(bubbles().at(-1)).toBe("m1201");
+      expect(view.place("m1201")).toBeLessThan(600);
+      expect(screen.queryByText("New messages")).toBeNull();
+    });
   });
 });
 
@@ -337,6 +534,34 @@ describe("a DM", () => {
     );
     await new Promise((resolve) => setTimeout(resolve, 50));
     expect(callsTo("mark_read")).toHaveLength(2);
+  });
+
+  it("never marks another DM, nor tries again, once it is left", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      let refuse: () => void = () => undefined;
+      onCommand(
+        "mark_read",
+        () =>
+          new Promise((_resolve, reject) => {
+            refuse = () => reject({ code: "internal" });
+          }),
+      );
+      shown = info({ unread: 1 });
+      // As the window does: another DM takes the place of this one.
+      const other = "00000000-0000-7000-8000-00000000c002";
+      const view = render(Keyed, { id: DM });
+      await vi.waitFor(() => expect(callsTo("mark_read")).toHaveLength(1));
+      shown = info({ conversationId: other, unread: 0 });
+      await view.rerender({ id: other });
+      refuse();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(vi.getTimerCount(), "nothing planned").toBe(0);
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(callsTo("mark_read")).toEqual([{ conversationId: DM, seq: 2 }]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("marks nothing read when nothing is unread", async () => {

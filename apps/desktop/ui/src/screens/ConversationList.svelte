@@ -51,9 +51,9 @@
                 {#if state !== null && state.pill !== null}
                   <span class="pill {state.level}">{t(`pill.${state.pill}`)}</span>
                 {:else}
-                  <span class="excerpt">
+                  <bdi class="excerpt">
                     {item.last === null ? "" : excerpt(item.last, session.account?.userId)}
-                  </span>
+                  </bdi>
                 {/if}
                 {#if item.unread > 0}
                   <span class="badge count" aria-hidden="true">{item.unread}</span>
@@ -198,6 +198,8 @@
     overflow: hidden;
     font-size: 0.875rem;
     color: var(--text-2);
+    /* Isolated (`<bdi>`), a text written right to left keeps its place. */
+    text-align: left;
     text-overflow: ellipsis;
     white-space: nowrap;
   }
