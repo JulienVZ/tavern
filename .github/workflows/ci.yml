@@ -48,7 +48,9 @@ jobs:
       postgres:
         # Docker Hub's image through Google's public mirror: Docker Hub
         # refuses the shared runners' anonymous pulls too often (429).
-        image: mirror.gcr.io/library/postgres:18-alpine
+        # Pinned by the digest of its index, as every image taken from the
+        # mirror; updated by hand (CONTRIBUTING.md).
+        image: mirror.gcr.io/library/postgres:18-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5
         env:
           POSTGRES_USER: tavern
           POSTGRES_PASSWORD: tavern
@@ -287,7 +289,7 @@ jobs:
         with:
           # Docker Hub images through Google's public mirror: Docker Hub
           # refuses the shared runners' anonymous pulls too often (429).
-          driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1
+          driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
           buildkitd-config-inline: |
             [registry."docker.io"]
               mirrors = ["mirror.gcr.io"]
