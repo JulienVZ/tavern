@@ -476,4 +476,7 @@ jobs:
       - name: Show logs on failure
         if: failure()
         working-directory: deploy
-        run: docker compose logs --tail 80
+        run: |
+          # Which process listens where: a port already taken stops Caddy.
+          sudo ss --listening --tcp --udp --numeric --processes || true
+          docker compose logs --tail 80
