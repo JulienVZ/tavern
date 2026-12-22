@@ -7,9 +7,12 @@
 #
 # Multi-arch (amd64 + arm64) images are produced by CI with buildx.
 
-ARG RUST_VERSION=1.100
+# Both base images are pinned by the digest of their multi-arch index, after
+# their tag, written out: Dependabot does not read a tag built from an ARG.
+# The Rust version changes together with rust-toolchain.toml, or the build
+# downloads another toolchain (CONTRIBUTING.md).
 
-FROM rust:${RUST_VERSION}-slim-trixie AS build
+FROM rust:1.100-slim-trixie@sha256:bdf548b9314415469f081d13981d641e7720fb716ca288af2006993cdf8fd819 AS build
 WORKDIR /src
 COPY . .
 # Shown by GET /version, to tell which commit a running server was built
@@ -28,7 +31,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
 RUN mkdir -p /data/tavern
 
 # Distroless: no shell, no package manager, runs as an unprivileged user.
-FROM gcr.io/distroless/cc-debian13:nonroot
+FROM gcr.io/distroless/cc-debian13:nonroot@sha256:147226966a55b5d45e282d5c504872f2b0abcc2ef2a3a7eba44f8e175f872bdd
 COPY --from=build /tavern-server /usr/local/bin/tavern-server
 COPY --from=build --chown=65532:65532 /data/tavern /var/lib/tavern
 USER nonroot:nonroot
