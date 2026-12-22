@@ -10,6 +10,8 @@ Note for each run: the commit, the operating system and its version, and every s
 - Start the clients from the same commit: `cd apps/desktop && pnpm tauri dev`, then `pnpm client bob` and `pnpm client alice-2` in other terminals. Restart them after any change to Rust code.
 - Two users, Alice and Bob, friends, Alice with two devices (`alice-2` is her second). Run the whole list once in English and once in French (system language), and once in the light theme and once in the dark one.
 
+- Before a version, update the digests of the images the workflows take from `mirror.gcr.io` (see `CONTRIBUTING.md`).
+
 ## Accounts and devices
 
 1. Register with an invitation code; the recovery key is shown once. Sign out, sign in again: the same device and its history come back.
@@ -43,7 +45,7 @@ Note for each run: the commit, the operating system and its version, and every s
 17. Shrink the window as far as it goes (940 by 600 points): nothing overflows or overlaps in the DM, the trust screen, the friends and the settings (every tab). The settings' tabs stay on one line.
 18. A display name of 64 characters, then one of 64 characters without a space, and a handle of 32: names in lists end with "…" (in full on hover), names in the trust screen and in confirmations wrap.
 19. A display name written right to left (for example `مريم` or `שרה`): the sentences around it keep their order (a friend request sent, a confirmation, an alarm, the trust screen's title).
-20. A display name that starts with U+202E RIGHT-TO-LEFT OVERRIDE (paste it from a character viewer, then a few letters): it shows reversed inside the name only; no sentence around it turns around.
+20. A display name that starts with U+2069 POP DIRECTIONAL ISOLATE then U+202E RIGHT-TO-LEFT OVERRIDE (paste them from a character viewer, then a few letters): both are taken out, the letters show in their order, and no sentence around them turns around.
 21. A display name written `{handle}`: it shows as written, never replaced by a handle.
 
 ## Memory
@@ -56,3 +58,5 @@ The first run on Windows (WebView2) and on Linux (WebKitGTK) does the whole list
 
 - The keychain may ask for access on the first start of each profile: allow it.
 - Store directories: macOS `~/Library/Application Support/io.github.julienvz.tavern/accounts/`, Windows `%LOCALAPPDATA%\io.github.julienvz.tavern\accounts\`, Linux `~/.local/share/io.github.julienvz.tavern/accounts/`. Each account has a directory with an opaque name; a `<name>.erase` file beside one means an erasure to finish at the next start.
+- macOS: the real keychain, which no other test uses: `cargo test -p tavern-client-core --lib -- --ignored the_keychain`. After item 4, `security dump-keychain | grep '"acct"' | grep alice-2` (attributes only, never `-d`) lists `…#alice-2`, the index of accounts, without any `…#alice-2@<user id>`, the device's record, until the next sign-in.
+- Windows, first test: the window at each scale the screen offers. The minimum of 940 by 600 points is larger than some scaled screens (1280 by 800 at 150 % is 853 points wide): [issue #25](https://github.com/JulienVZ/tavern/issues/25).
