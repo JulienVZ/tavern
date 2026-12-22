@@ -21,7 +21,7 @@ use tavern_client_core::password::{self, PasswordStrength};
 use tavern_client_core::qr::{self, QrMatrix};
 use tavern_client_core::{
     AlarmKind, AlarmView, Client, ClientError, Compatibility, ConversationState,
-    ConversationSummary, ConversationView, GatewayEvent, GenerationCause, InstanceClient,
+    ConversationSummary, ConversationView, Erasure, GatewayEvent, GenerationCause, InstanceClient,
     InstanceUrl, KeychainStore, LoginStep, MessageContent, MessageRefusal, MessageView, NewAccount,
     OutgoingFailure, OutgoingStatus, PendingTotp, PinnedDeviceView, ResyncRetryView, SecretStore,
     SecurityNotice, SecurityNoticeKind, SessionEnd, SignedIn, SyncEngine, SyncEvent,
@@ -134,9 +134,8 @@ struct InstanceProbe {
     /// With `account`: its local store could not be opened and starts empty.
     store_reset: bool,
     /// The saved session's device was revoked while this computer was
-    /// away: its keys and local store are deleted, the next sign-in enrols
-    /// a new device.
-    device_revoked: bool,
+    /// away, and what became of its keys and local store.
+    device_revoked: Option<ErasureView>,
 }
 
 /// A new account. `recovery_key` is displayed once and never stored.
@@ -239,8 +238,12 @@ enum GatewayView {
         notice: SecurityNoticeView,
     },
     Disconnected,
+    #[serde(rename_all = "camelCase")]
     SessionEnded {
         reason: &'static str,
+        /// With `revoked`, when this event had the device erased.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        device_revoked: Option<ErasureView>,
     },
     /// The instance went back to an earlier backup than this device saw:
     /// the sync stopped for good (task 10c, M2).
@@ -288,6 +291,7 @@ impl GatewayView {
                     SessionEnd::Invalid => "invalid",
                     SessionEnd::Replaced => "replaced",
                 },
+                device_revoked: None,
             },
             GatewayEvent::FriendshipChanged { .. }
             | GatewayEvent::UserDevicesChanged { .. }
@@ -303,6 +307,36 @@ impl GatewayView {
             | GatewayEvent::EventsMissed
             | GatewayEvent::WelcomesMissed => return None,
         })
+    }
+}
+
+/// What became of the keys and the local store of a revoked device. The
+/// interface says they are erased only when each deletion was checked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ErasureView {
+    Erased,
+    /// A part of it stays: tried again at the next start.
+    Noted,
+    /// A part of it stays, and could not even be noted.
+    Failed,
+}
+
+impl From<Erasure> for ErasureView {
+    fn from(erasure: Erasure) -> Self {
+        match erasure {
+            Erasure::Done => Self::Erased,
+            Erasure::Noted => Self::Noted,
+        }
+    }
+}
+
+/// Settles on this computer the end of a session: what became of the device
+/// if it was revoked. What fails is logged by the core.
+async fn settle(client: &Client, reason: Option<SessionEnd>) -> Option<ErasureView> {
+    match client.settle_end(reason).await {
+        Ok(erasure) => erasure.map(Into::into),
+        Err(_) => (reason == Some(SessionEnd::Revoked)).then_some(ErasureView::Failed),
     }
 }
 
@@ -360,6 +394,7 @@ async fn attach(app: &AppHandle, session: &mut Session, client: Client) -> Resul
                     // This device was revoked (not signed out: signing out
                     // stops the engine first): its keys and local store are
                     // deleted before the webview is told, engine stopped.
+                    let mut erasure = None;
                     if event == GatewayEvent::SessionEnded(SessionEnd::Revoked) {
                         let shell = app.state::<Shell>();
                         let mut session = shell.session.lock().await;
@@ -367,9 +402,9 @@ async fn attach(app: &AppHandle, session: &mut Session, client: Client) -> Resul
                             session.stop_sync().await;
                             // What cannot be erased now is noted, logged by
                             // the core and finished at the next start, before
-                            // anything else: nothing more to do here.
+                            // anything else: the webview is told which.
                             if let Some(client) = session.client.take() {
-                                let _ = client.forget_revoked_device().await;
+                                erasure = settle(&client, Some(SessionEnd::Revoked)).await;
                             }
                         }
                     }
@@ -387,7 +422,10 @@ async fn attach(app: &AppHandle, session: &mut Session, client: Client) -> Resul
                         }
                         _ => {}
                     }
-                    if let Some(view) = GatewayView::of(event) {
+                    if let Some(mut view) = GatewayView::of(event) {
+                        if let GatewayView::SessionEnded { device_revoked, .. } = &mut view {
+                            *device_revoked = erasure;
+                        }
                         let _ = app.emit(GATEWAY_EVENT, view);
                     }
                     if ended {
@@ -513,10 +551,10 @@ async fn probe_instance(
         Ok(Some(resumed)) => {
             let view = account_view(&resumed.client).await?;
             attach(&app, &mut session, resumed.client).await?;
-            (Some(view), resumed.store_reset, false)
+            (Some(view), resumed.store_reset, None)
         }
-        Ok(None) => (None, false, false),
-        Err(ClientError::DeviceRevoked) => (None, false, true),
+        Ok(None) => (None, false, None),
+        Err(ClientError::DeviceRevoked(erasure)) => (None, false, Some(erasure.into())),
         Err(error) => return Err(error.into()),
     };
     // Read after the resume: a revoked device is no longer known.
@@ -676,7 +714,8 @@ async fn erase_device(app: AppHandle, shell: State<'_, Shell>) -> Result<Vec<Str
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct SessionEndedView {
-    device_revoked: bool,
+    /// The device was revoked, and what became of its data.
+    device_revoked: Option<ErasureView>,
     known_handles: Vec<String>,
 }
 
@@ -700,17 +739,17 @@ async fn end_session(shell: &Shell) -> Result<SessionEndedView> {
         None => None,
     };
     let session = shell.session.lock().await;
-    if let Some(client) = client {
-        // What fails is logged by the core, and an erasure is finished at
-        // the next start: the accounts are listed all the same.
-        let _ = client.settle_end(reason).await;
-    }
+    // Whatever fails there, the accounts are listed all the same.
+    let device_revoked = match client {
+        Some(client) => settle(&client, reason).await,
+        None => None,
+    };
     let known_handles = match session.instance.as_ref() {
         Some(instance) => known_handles(instance)?,
         None => Vec::new(),
     };
     Ok(SessionEndedView {
-        device_revoked: reason == Some(SessionEnd::Revoked),
+        device_revoked,
         known_handles,
     })
 }
@@ -1800,10 +1839,11 @@ mod session_end_tests {
     const USER: Uuid = Uuid::from_u128(1);
     const DEVICE: Uuid = Uuid::from_u128(2);
 
-    /// A keychain whose writes fail on demand.
+    /// A keychain whose writes or deletions fail on demand.
     #[derive(Default)]
     struct Keychain {
         store: MemoryStore,
+        undeletable: AtomicBool,
         read_only: AtomicBool,
     }
 
@@ -1823,6 +1863,9 @@ mod session_end_tests {
         }
 
         fn delete(&self, key: &str) -> std::result::Result<(), ClientError> {
+            if self.undeletable.load(Ordering::SeqCst) {
+                return Err(ClientError::Store("not deleted (test)".to_owned()));
+            }
             self.store.delete(key)
         }
     }
@@ -1962,8 +2005,63 @@ mod session_end_tests {
         }
         answer.send(()).unwrap();
         let ended = ending.await.unwrap().unwrap();
-        assert!(!ended.device_revoked);
+        assert_eq!(ended.device_revoked, None);
         assert_eq!(ended.known_handles, ["alice"]);
+    }
+
+    async fn revoked(window: &Window) -> Option<ErasureView> {
+        let client = window.shell.session.lock().await.client.take().unwrap();
+        settle(&client, Some(SessionEnd::Revoked)).await
+    }
+
+    /// The window says a revoked device's data is erased only when it is.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_erasure_is_told_as_it_ended() {
+        let window = signed_in_window().await;
+        assert_eq!(revoked(&window).await, Some(ErasureView::Erased));
+
+        let window = signed_in_window().await;
+        window.keychain.undeletable.store(true, Ordering::SeqCst);
+        assert_eq!(revoked(&window).await, Some(ErasureView::Noted));
+    }
+
+    /// What the webview receives of it, on each path.
+    #[test]
+    fn an_erasure_has_its_own_name_for_the_webview() {
+        let json = |value: ErasureView| serde_json::to_value(value).unwrap();
+        assert_eq!(json(Erasure::Done.into()), "erased");
+        assert_eq!(json(Erasure::Noted.into()), "noted");
+        assert_eq!(json(ErasureView::Failed), "failed");
+        let event = GatewayView::SessionEnded {
+            reason: "revoked",
+            device_revoked: Some(ErasureView::Noted),
+        };
+        assert_eq!(
+            serde_json::to_string(&event).unwrap(),
+            r#"{"type":"session_ended","reason":"revoked","deviceRevoked":"noted"}"#
+        );
+        for (erasure, code) in [
+            (Erasure::Done, "device_revoked"),
+            (Erasure::Noted, "device_revoked_unfinished"),
+        ] {
+            let error = CommandError::from(ClientError::DeviceRevoked(erasure));
+            assert_eq!(serde_json::to_value(&error).unwrap()["code"], code);
+        }
+    }
+
+    /// Neither erased nor noted: never told as tried again later.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_erasure_that_cannot_be_noted_is_told_as_failed() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let window = signed_in_window().await;
+        let accounts = window._data.path().join("accounts");
+        let permissions = |mode| std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(&accounts, permissions(0o500)).unwrap();
+        let told = revoked(&window).await;
+        std::fs::set_permissions(&accounts, permissions(0o700)).unwrap();
+        assert_eq!(told, Some(ErasureView::Failed));
     }
 
     /// What fails while the session is forgotten never keeps the list of

@@ -61,6 +61,15 @@ where
         .map_err(|_| ClientError::Interrupted)
 }
 
+/// What became of the keys and the local store of a revoked device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Erasure {
+    /// All of it is gone from this computer: each deletion was checked.
+    Done,
+    /// A part of it stays; a note makes the next start try again.
+    Noted,
+}
+
 /// The note left beside an account's directory while its erasure is not
 /// finished (see [`InstanceClient::erase_revoked`]).
 const ERASURE_NOTE: &str = ".erase";
@@ -345,7 +354,7 @@ impl InstanceClient {
     /// deleted last: whatever fails here is finished at the next start,
     /// before anything else ([`InstanceClient::resume`]). Fails only when
     /// the note could not be written and the erasure did not finish.
-    async fn erase_revoked(&self, user_id: Uuid) -> Result<(), ClientError> {
+    async fn erase_revoked(&self, user_id: Uuid) -> Result<Erasure, ClientError> {
         let directory = self.account_directory(user_id);
         let note = erasure_note(&directory.0);
         let scope = self.erasure_scope();
@@ -367,8 +376,8 @@ impl InstanceClient {
             tracing::warn!("the erasure of a revoked device did not finish");
         }
         match noted {
-            Ok(Ok(())) => Ok(()),
-            _ if erased => Ok(()),
+            _ if erased => Ok(Erasure::Done),
+            Ok(Ok(())) => Ok(Erasure::Noted),
             Ok(Err(error)) => {
                 tracing::warn!(%error, "could not note an erasure to finish");
                 forgotten?;
@@ -647,8 +656,8 @@ impl InstanceClient {
                         if error.api_code() == Some(ErrorCode::InvalidProof) {
                             // The device was revoked. Forget it: the next
                             // login enrols this computer as a new device.
-                            self.erase_revoked(grant.user_id).await?;
-                            return Err(ClientError::DeviceRevoked);
+                            let erasure = self.erase_revoked(grant.user_id).await?;
+                            return Err(ClientError::DeviceRevoked(erasure));
                         }
                         return Err(error);
                     }
@@ -923,8 +932,8 @@ impl InstanceClient {
                 if crate::gateway::ended_session_reason(&url, &session_token).await
                     == Some(SessionEnd::Revoked)
                 {
-                    self.erase_revoked(device.user_id).await?;
-                    return Err(ClientError::DeviceRevoked);
+                    let erasure = self.erase_revoked(device.user_id).await?;
+                    return Err(ClientError::DeviceRevoked(erasure));
                 }
                 // Same as signing out: the device key stays, so the next
                 // login reopens this device; the store key goes.
@@ -1454,7 +1463,8 @@ impl Client {
     /// This device was revoked: its store can never be opened again (the
     /// instance erased its part of the key), so it is closed and deleted
     /// with the device's record. The sync engine must be stopped first.
-    pub async fn forget_revoked_device(&self) -> Result<(), ClientError> {
+    /// Fails when a part of it stays and could not even be noted.
+    pub async fn forget_revoked_device(&self) -> Result<Erasure, ClientError> {
         self.local.close();
         self.instance.erase_revoked(self.user_id).await
     }
@@ -1505,7 +1515,11 @@ impl Client {
     /// session otherwise. Nothing when the user signed in again since: the
     /// record is another session's then, or another device's. No sign-in
     /// may run at the same time (the shell holds its session meanwhile).
-    pub async fn settle_end(&self, reason: Option<SessionEnd>) -> Result<(), ClientError> {
+    /// Tells what became of the device's data, when it was to be erased.
+    pub async fn settle_end(
+        &self,
+        reason: Option<SessionEnd>,
+    ) -> Result<Option<Erasure>, ClientError> {
         let settled = self.settle_own_end(reason).await;
         if let Err(error) = &settled {
             tracing::warn!(%error, "the end of a session was not settled on this computer");
@@ -1513,7 +1527,10 @@ impl Client {
         settled
     }
 
-    async fn settle_own_end(&self, reason: Option<SessionEnd>) -> Result<(), ClientError> {
+    async fn settle_own_end(
+        &self,
+        reason: Option<SessionEnd>,
+    ) -> Result<Option<Erasure>, ClientError> {
         self.local.close();
         let later = self
             .instance
@@ -1526,12 +1543,13 @@ impl Client {
                         .is_some_and(|token| token != self.session_token)
             });
         if later {
-            return Ok(());
+            return Ok(None);
         }
         if reason == Some(SessionEnd::Revoked) {
-            self.forget_revoked_device().await
+            self.forget_revoked_device().await.map(Some)
         } else {
-            self.forget_session()
+            self.forget_session()?;
+            Ok(None)
         }
     }
 
@@ -2200,7 +2218,8 @@ mod erasure_tests {
     use zeroize::Zeroizing;
 
     use super::{
-        InstanceClient, erasure_note, pending_erasures, remove_erasure_note, write_erasure_note,
+        Erasure, InstanceClient, erasure_note, pending_erasures, remove_erasure_note,
+        write_erasure_note,
     };
     use crate::error::ClientError;
     use crate::instance::InstanceUrl;
@@ -2269,7 +2288,11 @@ mod erasure_tests {
             let (instance, user, directory) = computer(&data, store.clone());
 
             store.fail_deletions(fault, u32::MAX);
-            instance.erase_revoked(user).await.unwrap();
+            assert_eq!(
+                instance.erase_revoked(user).await.unwrap(),
+                Erasure::Noted,
+                "{fault:?}"
+            );
             assert!(erasure_note(&directory).exists(), "{fault:?}: noted");
             assert!(instance.records.device(user).unwrap().is_some());
             // Still failing at the next start: noted still.

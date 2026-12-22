@@ -33,17 +33,21 @@ export interface InstanceProbe {
   account: Account | null;
   /** With `account`: its local store could not be opened and starts empty. */
   storeReset: boolean;
-  /**
-   * The saved session's device was revoked while this computer was away: its
-   * keys and local store were deleted, the next sign-in adds a new device.
-   */
-  deviceRevoked: boolean;
+  /** The saved session's device was revoked while this computer was away. */
+  deviceRevoked: DeviceErasure | null;
 }
+
+/**
+ * What became of the keys and the local store of a revoked device: erased,
+ * each deletion checked; a part of it stays, tried again at the next start
+ * (`noted`); a part of it stays, and could not even be noted (`failed`).
+ */
+export type DeviceErasure = "erased" | "noted" | "failed";
 
 /** What the shell did once the instance ended the session. */
 export interface SessionEnded {
-  /** The device was revoked: its keys and local store are erased. */
-  deviceRevoked: boolean;
+  /** The device was revoked, and what became of its data. */
+  deviceRevoked: DeviceErasure | null;
   /** Accounts still known on this computer for this instance. */
   knownHandles: string[];
 }
@@ -145,7 +149,8 @@ export type GatewayEvent =
   | { type: "device_removed"; deviceId: string }
   | { type: "security_notice"; notice: SecurityNotice }
   | { type: "disconnected" }
-  | { type: "session_ended"; reason: SessionEndReason }
+  /** `deviceRevoked`: with the reason `revoked`, when this event had the device erased. */
+  | { type: "session_ended"; reason: SessionEndReason; deviceRevoked?: DeviceErasure }
   /** The instance went back to an earlier backup than this device saw: the sync stopped. */
   | { type: "instance_went_back" }
   /** The interface fell behind and events were dropped: read again what is shown. */

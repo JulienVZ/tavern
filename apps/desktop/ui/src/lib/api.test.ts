@@ -50,6 +50,7 @@ describe("error codes produced by the shell", () => {
     "rate_limited",
     "too_many_devices",
     "device_revoked",
+    "device_revoked_unfinished",
     "session_ended",
     "forbidden",
     "invalid_argument",

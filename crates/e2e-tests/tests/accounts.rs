@@ -12,8 +12,8 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use tavern_client_core::{
-    Client, ClientError, GatewayEvent, InstanceClient, InstanceUrl, LoginStep, MemoryStore,
-    NewAccount, NewDevice, SessionEnd,
+    Client, ClientError, Erasure, GatewayEvent, InstanceClient, InstanceUrl, LoginStep,
+    MemoryStore, NewAccount, NewDevice, SessionEnd,
 };
 use tavern_e2e_tests::proxy::Proxy;
 use tavern_e2e_tests::{PASSWORD, Server, next_event, random_handle};
@@ -452,7 +452,10 @@ async fn a_revoked_device_is_signed_out_and_must_enrol_again() {
 
     // Its key is refused even with the right password; the record is dropped...
     let error = desktop.login(&handle, PASSWORD).await.unwrap_err();
-    assert!(matches!(error, ClientError::DeviceRevoked), "{error:?}");
+    assert!(
+        matches!(error, ClientError::DeviceRevoked(Erasure::Done)),
+        "{error:?}"
+    );
     // ...and the next login enrols the computer as a new device.
     let (again, new_device) = login(&desktop, &handle).await;
     assert!(new_device);
@@ -543,7 +546,7 @@ async fn a_device_revoked_while_away_learns_it_was_revoked() {
 
     assert!(matches!(
         desktop.resume().await,
-        Err(ClientError::DeviceRevoked)
+        Err(ClientError::DeviceRevoked(Erasure::Done))
     ));
     // Forgotten: the next login enrols a new device at once.
     assert!(desktop.resume().await.unwrap().is_none());

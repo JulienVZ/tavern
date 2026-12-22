@@ -2,7 +2,7 @@
 <script lang="ts">
   import { api, toCommandError, type CommandError } from "../lib/api";
   import { errorMessage, t } from "../lib/i18n";
-  import { session } from "../lib/session.svelte";
+  import { REVOKED, session } from "../lib/session.svelte";
 
   let url = $state(session.instanceUrl);
   let checking = $state(false);
@@ -27,7 +27,8 @@
       session.rememberedHandle = probe.rememberedHandle;
       session.knownHandles = probe.knownHandles;
       session.serverOutdated = probe.serverOutdated;
-      session.endedMessage = probe.deviceRevoked ? { key: "ended.revoked" } : null;
+      session.endedMessage = 
+        probe.deviceRevoked === null ? null : { key: REVOKED[probe.deviceRevoked] };
       if (probe.account !== null) {
         session.account = probe.account;
         session.showHistoryNotice = false;

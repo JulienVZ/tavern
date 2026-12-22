@@ -24,7 +24,7 @@ pub mod store;
 mod sync;
 
 pub use account::{
-    Client, InstanceClient, LoginStep, NewAccount, PendingTotp, Registered, SignedIn,
+    Client, Erasure, InstanceClient, LoginStep, NewAccount, PendingTotp, Registered, SignedIn,
 };
 pub use error::{ClientError, MessageRefusal, TrustRefusal};
 pub use gateway::{

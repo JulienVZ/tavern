@@ -15,7 +15,7 @@ use std::path::PathBuf;
 use tavern_client_core::local::{DATABASE_FILE, StoreInfo, UNREADABLE_FILE};
 use tavern_client_core::store::DeletionFault;
 use tavern_client_core::{
-    Client, ClientError, InstanceClient, LoginStep, NewAccount, SessionEnd, SignedIn,
+    Client, ClientError, Erasure, InstanceClient, LoginStep, NewAccount, SessionEnd, SignedIn,
 };
 use tavern_e2e_tests::{PASSWORD, Server, random_handle};
 use uuid::Uuid;
@@ -375,7 +375,10 @@ async fn a_device_revoked_while_signed_out_is_forgotten_at_sign_in() {
     on_desktop.revoke_device(laptop_device).await.unwrap();
 
     let error = laptop.login(&account.handle, PASSWORD).await.unwrap_err();
-    assert!(matches!(error, ClientError::DeviceRevoked), "{error:?}");
+    assert!(
+        matches!(error, ClientError::DeviceRevoked(Erasure::Done)),
+        "{error:?}"
+    );
     assert!(laptop.known_accounts().unwrap().accounts.is_empty());
     // Its store can never be opened again: it is deleted.
     assert!(!laptop_store.exists());
@@ -413,7 +416,10 @@ async fn a_device_revoked_while_closed_is_erased_at_the_next_start() {
 
     // The next start.
     let error = laptop.resume().await.unwrap_err();
-    assert!(matches!(error, ClientError::DeviceRevoked), "{error:?}");
+    assert!(
+        matches!(error, ClientError::DeviceRevoked(Erasure::Done)),
+        "{error:?}"
+    );
     assert!(laptop.known_accounts().unwrap().accounts.is_empty());
     assert!(!laptop_store.exists(), "its local store is erased");
     assert!(laptop.resume().await.unwrap().is_none());
@@ -561,7 +567,7 @@ async fn a_record_the_credential_store_keeps_is_not_a_device() {
     store.fail_deletions(DeletionFault::Ignored, u32::MAX);
     let refused = laptop.login(&account.handle, PASSWORD).await;
     assert!(
-        matches!(refused, Err(ClientError::DeviceRevoked)),
+        matches!(refused, Err(ClientError::DeviceRevoked(Erasure::Noted))),
         "{refused:?}"
     );
     let stays = laptop.login(&account.handle, PASSWORD).await;
@@ -571,6 +577,45 @@ async fn a_record_the_credential_store_keeps_is_not_a_device() {
     let again = sign_in(&laptop, &account.handle, PASSWORD).await;
     assert!(again.new_device);
     assert_ne!(again.client.device_id(), revoked);
+}
+
+/// A window told that its device was revoked never says its data is gone
+/// while a part of it stays, whether it learns it at its start or during
+/// its session (at a sign-in: the test above).
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL"]
+async fn an_erasure_only_noted_is_told_as_such() {
+    let server = Server::spawn().await;
+    for fault in [DeletionFault::Refused, DeletionFault::Ignored] {
+        let (laptop, store) = server.new_computer_with_store();
+        let account = register(&server, &laptop, "noted").await;
+        let on_laptop = sign_in(&laptop, &account.handle, PASSWORD).await.client;
+        let on_desktop = sign_in(&server.new_computer(), &account.handle, PASSWORD)
+            .await
+            .client;
+        on_desktop
+            .revoke_device(on_laptop.device_id())
+            .await
+            .unwrap();
+
+        // During the session.
+        store.fail_deletions(fault, u32::MAX);
+        let reason = on_laptop.end_reason().await;
+        assert_eq!(reason, Some(SessionEnd::Revoked));
+        let told = on_laptop.settle_end(reason).await.unwrap();
+        assert_eq!(told, Some(Erasure::Noted), "{fault:?}: session");
+        drop(on_laptop);
+
+        // At the next starts: tried again each time, then done.
+        let start = laptop.resume().await;
+        assert!(
+            matches!(start, Err(ClientError::DeviceRevoked(Erasure::Noted))),
+            "{fault:?}: start"
+        );
+        store.fail_deletions(fault, 0);
+        assert!(laptop.resume().await.unwrap().is_none());
+        assert!(laptop.known_accounts().unwrap().accounts.is_empty());
+    }
 }
 
 /// The end of a session takes a while to be told (the gateway is asked
@@ -602,7 +647,10 @@ async fn the_end_of_an_old_session_never_touches_a_later_sign_in() {
     let reason = old.end_reason().await;
     assert_eq!(reason, Some(SessionEnd::Revoked));
     let refused = laptop.login(&account.handle, PASSWORD).await;
-    assert!(matches!(refused, Err(ClientError::DeviceRevoked)));
+    assert!(matches!(
+        refused,
+        Err(ClientError::DeviceRevoked(Erasure::Done))
+    ));
     let enrolled = sign_in(&laptop, &account.handle, PASSWORD).await;
     assert!(enrolled.new_device);
     let new_store = store_dir(&enrolled.client);

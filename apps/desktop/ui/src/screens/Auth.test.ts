@@ -112,6 +112,15 @@ describe("a sign-in that the keys of the account stop", () => {
     expect(text).toContain("Do not continue");
     expect(text).not.toContain("too old");
   });
+
+  it("never says that a revoked device was erased while a part of it stays", async () => {
+    const text = await signInFailingWith("device_revoked_unfinished");
+
+    expect(text).toContain("could not be fully erased from this computer");
+    expect(text).not.toContain("were erased");
+    // It cannot be used any more: no longer offered as this computer's.
+    expect(session.knownHandles).toEqual(["bob"]);
+  });
 });
 
 describe("a device the instance no longer knows", () => {

@@ -6,7 +6,7 @@
 use serde::Serialize;
 use tavern_client_core::local::LocalStoreError;
 use tavern_client_core::password::PasswordIssue;
-use tavern_client_core::{ClientError, InstanceUrlError, MessageRefusal, TrustRefusal};
+use tavern_client_core::{ClientError, Erasure, InstanceUrlError, MessageRefusal, TrustRefusal};
 use tavern_protocol::handle::HandleError;
 
 /// Failure of a command.
@@ -101,7 +101,8 @@ impl From<ClientError> for CommandError {
             ClientError::InvalidCredentials => Self::code("invalid_credentials"),
             ClientError::InvalidRecoveryKey => Self::code("invalid_recovery_key"),
             ClientError::SessionEnded => Self::code("session_ended"),
-            ClientError::DeviceRevoked => Self::code("device_revoked"),
+            ClientError::DeviceRevoked(Erasure::Done) => Self::code("device_revoked"),
+            ClientError::DeviceRevoked(Erasure::Noted) => Self::code("device_revoked_unfinished"),
             ClientError::UntrustedKeyMaterial | ClientError::DeviceKeyChanged { .. } => {
                 Self::code("untrusted_key_material")
             }

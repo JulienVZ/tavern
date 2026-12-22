@@ -8,6 +8,7 @@ import {
   api,
   toCommandError,
   type CommandError,
+  type DeviceErasure,
   type Account,
   type GatewayEvent,
   type LoginResult,
@@ -150,7 +151,13 @@ export function erased(handle: string, remaining: string[]): void {
   }
 }
 
-/** Reacts to a notification from the gateway. */
+/** What is said of a revoked device: erased only when it is. */
+export const REVOKED: Record<DeviceErasure, MessageKey> = {
+  erased: "ended.revoked",
+  noted: "ended.revoked_unfinished",
+  failed: "ended.revoked_failed",
+};
+
 /**
  * Once signed out after the instance ended the session: the shell asks why
  * and, for a revoked device, erases it. The accounts of this computer are
@@ -161,13 +168,27 @@ function forgetEndedSession(): void {
     .sessionEnded()
     .then((ended) => {
       session.knownHandles = ended.knownHandles;
-      if (ended.deviceRevoked && session.endedMessage?.key === "ended.invalid") {
-        session.endedMessage = { key: "ended.revoked" };
+      if (ended.deviceRevoked !== null && session.endedMessage?.key === "ended.invalid") {
+        session.endedMessage = { key: REVOKED[ended.deviceRevoked] };
       }
     })
     .catch(() => undefined);
 }
 
+/**
+ * The gateway says this device was revoked. Without `erasure`, a request
+ * learnt it first and has the device erased: what it tells is kept, or
+ * awaited (`forgetEndedSession`), and nothing is claimed meanwhile.
+ */
+function deviceRevoked(erasure: DeviceErasure | undefined): void {
+  const told = session.account === null ? session.endedMessage : null;
+  signedOut(erasure === undefined ? "ended.invalid" : REVOKED[erasure]);
+  if (erasure === undefined && told !== null) {
+    session.endedMessage = told;
+  }
+}
+
+/** Reacts to a notification from the gateway. */
 export function handleGatewayEvent(event: GatewayEvent): void {
   switch (event.type) {
     case "connected":
@@ -202,7 +223,11 @@ export function handleGatewayEvent(event: GatewayEvent): void {
       session.instanceWentBack = true;
       break;
     case "session_ended":
-      signedOut(`ended.${event.reason}`);
+      if (event.reason === "revoked") {
+        deviceRevoked(event.deviceRevoked);
+      } else {
+        signedOut(`ended.${event.reason}`);
+      }
       forgetEndedSession();
       break;
     case "reload":

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+import { setLocale, t } from "./i18n";
 import { guarded, handleGatewayEvent, session } from "./session.svelte";
 import { onCommand, resetCommands } from "../test/tauri";
 
@@ -24,7 +25,7 @@ beforeEach(() => {
 
 describe("a session the instance ended", () => {
   it("says the device was revoked, and forgets it, when a request learns it first", async () => {
-    onCommand("session_ended", () => ({ deviceRevoked: true, knownHandles: ["bob"] }));
+    onCommand("session_ended", () => ({ deviceRevoked: "erased", knownHandles: ["bob"] }));
     const result = await guarded(() => Promise.reject({ code: "session_ended" }));
 
     expect(result.ok).toBe(false);
@@ -36,7 +37,7 @@ describe("a session the instance ended", () => {
   });
 
   it("keeps the device, signed out, when it was not revoked", async () => {
-    onCommand("session_ended", () => ({ deviceRevoked: false, knownHandles: ["ann", "bob"] }));
+    onCommand("session_ended", () => ({ deviceRevoked: null, knownHandles: ["ann", "bob"] }));
     await guarded(() => Promise.reject({ code: "session_ended" }));
 
     await vi.waitFor(() => {
@@ -48,13 +49,77 @@ describe("a session the instance ended", () => {
   });
 
   it("forgets a device the gateway says was revoked", async () => {
-    onCommand("session_ended", () => ({ deviceRevoked: false, knownHandles: ["bob"] }));
-    handleGatewayEvent({ type: "session_ended", reason: "revoked" });
+    onCommand("session_ended", () => ({ deviceRevoked: null, knownHandles: ["bob"] }));
+    handleGatewayEvent({ type: "session_ended", reason: "revoked", deviceRevoked: "erased" });
 
     expect(session.endedMessage).toEqual({ key: "ended.revoked" });
     await vi.waitFor(() => {
       expect(session.knownHandles).toEqual(["bob"]);
     });
+  });
+});
+
+describe("a revoked device whose data was not all erased", () => {
+  const told = [
+    ["noted", "ended.revoked_unfinished"],
+    ["failed", "ended.revoked_failed"],
+  ] as const;
+
+  for (const [erasure, key] of told) {
+    it(`is told as such when a request learns it first (${erasure})`, async () => {
+      onCommand("session_ended", () => ({ deviceRevoked: erasure, knownHandles: ["ann", "bob"] }));
+      await guarded(() => Promise.reject({ code: "session_ended" }));
+
+      await vi.waitFor(() => {
+        expect(session.endedMessage).toEqual({ key });
+      });
+    });
+
+    it(`is told as such when the gateway tells it (${erasure})`, () => {
+      onCommand("session_ended", () => ({ deviceRevoked: null, knownHandles: ["ann", "bob"] }));
+      handleGatewayEvent({ type: "session_ended", reason: "revoked", deviceRevoked: erasure });
+
+      expect(session.endedMessage).toEqual({ key });
+    });
+  }
+
+  it("claims nothing until the request that learnt it first has the answer", async () => {
+    let answer: (ended: unknown) => void = () => undefined;
+    const first = new Promise((resolve) => (answer = resolve));
+    let calls = 0;
+    onCommand("session_ended", () => {
+      calls += 1;
+      return calls === 1 ? first : { deviceRevoked: null, knownHandles: ["bob"] };
+    });
+    await guarded(() => Promise.reject({ code: "session_ended" }));
+    // The shell has given its client to the request: the event knows nothing.
+    handleGatewayEvent({ type: "session_ended", reason: "revoked" });
+    expect(session.endedMessage).toEqual({ key: "ended.invalid" });
+
+    answer({ deviceRevoked: "noted", knownHandles: ["bob"] });
+    await vi.waitFor(() => {
+      expect(session.endedMessage).toEqual({ key: "ended.revoked_unfinished" });
+    });
+    // Nor does an event that comes after the answer take it back.
+    handleGatewayEvent({ type: "session_ended", reason: "revoked" });
+    expect(session.endedMessage).toEqual({ key: "ended.revoked_unfinished" });
+  });
+
+  it("is told in the words agreed, in both languages", () => {
+    setLocale("fr");
+    const sentence =
+      "Les données de cet appareil n'ont pas pu être entièrement effacées de cet ordinateur. Tavern réessaiera au prochain lancement.";
+    for (const key of ["ended.revoked_unfinished", "error.device_revoked_unfinished"] as const) {
+      expect(t(key)).toContain(sentence);
+      expect(t(key)).not.toContain("ont été effacées");
+    }
+    expect(t("ended.revoked_failed")).not.toContain("ont été effacées");
+    expect(t("ended.revoked_failed")).not.toContain("réessaiera");
+    setLocale("en");
+    for (const key of ["ended.revoked_unfinished", "error.device_revoked_unfinished"] as const) {
+      expect(t(key)).toContain("could not be fully erased from this computer. Tavern will try again");
+      expect(t(key)).not.toContain("were erased");
+    }
   });
 });
 

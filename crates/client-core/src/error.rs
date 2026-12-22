@@ -54,10 +54,11 @@ pub enum ClientError {
     SessionEnded,
     /// The instance no longer knows this device: it was revoked from
     /// another device, or the instance was restored from a backup older
-    /// than its enrolment (task 10c, m1). Its local record was removed;
-    /// logging in again enrols this computer as a new device.
+    /// than its enrolment (task 10c, m1). What became of its keys and local
+    /// store on this computer comes with it; once they are erased, logging
+    /// in again enrols this computer as a new device.
     #[error("this device was revoked")]
-    DeviceRevoked,
+    DeviceRevoked(crate::account::Erasure),
     /// The instance returned key material that does not verify. Either the
     /// data is corrupted or the instance is misbehaving.
     #[error("the instance returned invalid key material")]

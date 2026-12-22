@@ -17,7 +17,8 @@ Note for each run: the commit, the operating system and its version, and every s
 1. Register with an invitation code; the recovery key is shown once. Sign out, sign in again: the same device and its history come back.
 2. Sign in on a second device: the first device shows the new device, with a way to revoke it. Each conversation explains that the new device has no earlier history.
 3. Revoke `alice-2` while its window is open: it says "This device was revoked", its account is gone from "Accounts on this computer", and signing in again enrols a new device.
-4. Revoke `alice-2` while its window is closed, then start it: its account is gone from the list, the message says its keys and local data were erased, and signing in enrols a new device without history.
+4. Revoke `alice-2` while its window is closed, then start it: its account is gone from the list, the message says its keys and local data were erased, and signing in enrols a new device without history. If it says instead that the data could not be fully erased, start it again: the erasure is finished then.
+   - Once, on 2026-12-17 (at `e8143c7`), the sign-in was refused the same way at each attempt. The cause was not found: the server's logs held a single refused sign-in and no request after it, and it did not happen again. If it comes back, note the time and keep the server's logs before anything recreates the container (`docker compose logs --timestamps server > server.log`, in `deploy`).
 5. "Sign out and erase this device": confirmation first, then the account is gone from the list and the store directory is deleted (store paths below).
 
 ## Friends
