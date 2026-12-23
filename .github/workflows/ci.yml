@@ -273,6 +273,11 @@ jobs:
   docker:
     name: Server image and deployment
     runs-on: ubuntu-24.04
+    env:
+      # This job only: on some of GitHub's machines a process of theirs
+      # (outbound-proxy) listens on 443, and Caddy cannot start. A real
+      # deployment keeps 443, the default of .env.example.
+      CADDY_HTTPS_PORT: "8443"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # The deployment's Docker Hub images (PostgreSQL, LiveKit, Caddy)
@@ -359,12 +364,12 @@ jobs:
           docker compose up -d --wait --wait-timeout 120
           docker compose ps
           for attempt in $(seq 1 20); do
-            if curl --silent --insecure --fail https://localhost/health; then break; fi
+            if curl --silent --insecure --fail https://localhost:$CADDY_HTTPS_PORT/health; then break; fi
             sleep 3
           done
           echo
-          curl --silent --insecure --fail https://localhost/health | jq -e '.status == "ok"'
-          curl --silent --insecure --fail https://localhost/version | jq -e '.mls_external_sender_key | length > 0'
+          curl --silent --insecure --fail https://localhost:$CADDY_HTTPS_PORT/health | jq -e '.status == "ok"'
+          curl --silent --insecure --fail https://localhost:$CADDY_HTTPS_PORT/version | jq -e '.mls_external_sender_key | length > 0'
           # The development override publishes the server on the loopback interface.
           curl --silent --fail http://localhost:8080/version | jq -e '.rest.minor >= 1'
           # The running server says which commit it was built from.
@@ -397,7 +402,7 @@ jobs:
           ./scripts/restore.sh --yes "$archive"
           sleep 5
           curl --silent --insecure --fail --retry 10 --retry-delay 3 --retry-all-errors \
-            https://localhost/health | jq -e '.status == "ok"'
+            https://localhost:$CADDY_HTTPS_PORT/health | jq -e '.status == "ok"'
           # Handled at start-up: generation 1, the session revoked, the
           # notice recorded with the date of the backup.
           echo "SELECT generation, handled_generation, backup_taken_at IS NOT NULL FROM instance_state" \
