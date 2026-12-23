@@ -593,8 +593,13 @@ async fn reach(shell: &Shell, url: &str) -> Result<(InstanceClient, HealthRespon
     let profile_lock = held(&shell.profile_lock)?;
     let instance_url = InstanceUrl::parse(url)?;
     let instance = InstanceClient::new(instance_url.clone(), shell.store.clone(), profile_lock)?;
-    // Before the instance is asked anything: it may not answer.
-    instance.finish_erasures().await;
+    // Before the instance is asked anything: it may not answer. The session
+    // is held, as by a sign-in: never beside one, whose new device it would
+    // erase; and released before the network.
+    {
+        let _session = shell.session.lock().await;
+        instance.finish_erasures().await;
+    }
     let health = fetch_health(&instance_url).await?;
     Ok((instance, health))
 }
@@ -2125,6 +2130,56 @@ mod session_end_tests {
         assert_eq!(serde_json::to_value(&error).unwrap()["code"], "unreachable");
         let session = window.shell.session.lock().await;
         assert_eq!(listed(session.instance.as_ref()), Some(Vec::new()));
+    }
+
+    /// A start of the window while a sign-in runs: what is left of the old
+    /// device is erased before the sign-in or after it, never beside it,
+    /// where it would take the device just enrolled.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_erasure_is_never_finished_beside_a_sign_in() {
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let window = signed_in_window().await;
+        let mut session = window.shell.session.lock().await;
+        let url = session.instance.as_ref().unwrap().instance().clone();
+        let client = session.client.take().unwrap();
+        window.keychain.undeletable.store(true, SeqCst);
+        let erased = erase_stranded(&mut session, client).await;
+        assert_eq!(erased.unwrap().erasure, ErasureView::Noted);
+        window.keychain.undeletable.store(false, SeqCst);
+        let known = || window.keychain.store.read(url.as_str()).unwrap();
+        let record = format!("{}@{USER}", url.as_str());
+        let device = || window.keychain.store.read(&record).unwrap();
+        let before = (known(), device());
+        assert!(before.1.is_some(), "the old device is still there");
+
+        // The session held, as a sign-in holds it to its end.
+        let reaching = reach(&window.shell, url.as_str());
+        tokio::pin!(reaching);
+        let beside = tokio::time::timeout(Duration::from_secs(3), &mut reaching).await;
+        assert!(beside.is_err(), "it waits for the sign-in");
+        assert!((known(), device()) == before, "nothing is erased meanwhile");
+        drop(session);
+        let error = reaching.await.map(|_| ()).unwrap_err();
+        assert_eq!(serde_json::to_value(&error).unwrap()["code"], "unreachable");
+        assert!(device().is_none(), "erased once the sign-in ended");
+    }
+
+    /// The instance may take long to answer: the session is free meanwhile.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_session_is_free_while_the_instance_is_reached() {
+        let window = signed_in_window().await;
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://localhost:{}", silent.local_addr().unwrap().port());
+        let reaching = reach(&window.shell, &url);
+        tokio::pin!(reaching);
+        tokio::select! {
+            _ = &mut reaching => panic!("the instance does not answer"),
+            asked = silent.accept() => {
+                let _open = asked.unwrap();
+                assert!(window.shell.session.try_lock().is_ok());
+            }
+        }
     }
 
     /// The instance did not revoke it: an error, and nothing is erased.
