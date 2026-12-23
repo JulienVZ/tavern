@@ -780,14 +780,16 @@ impl SyncEngine {
 
     /// `conversation` and the rows of a window of it, read in one
     /// transaction (task 12, minor 2): rows before `before` (the latest
-    /// `limit`), or after `after` (the first `limit`). Never both.
+    /// `limit`), or after `after` (the first `limit`). Never both. With the
+    /// number of the conversation's last row, in the window or not: what
+    /// tells that a message arrived past it.
     pub async fn conversation_window(
         &self,
         conversation: Uuid,
         before: Option<u64>,
         after: Option<u64>,
         limit: u32,
-    ) -> Result<Option<(ConversationView, Vec<MessageView>)>, ClientError> {
+    ) -> Result<Option<(ConversationView, Vec<MessageView>, Option<u64>)>, ClientError> {
         let page = match (before, after) {
             (Some(_), Some(_)) => {
                 return Err(ClientError::MessageRefused(MessageRefusal::BeforeAndAfter));
@@ -800,8 +802,9 @@ impl SyncEngine {
             .kept(conversation, Some(Window { page, limit }))
             .await?
             .map(|kept| {
+                let last_seq = kept.last.as_ref().map(|row| row.seq);
                 let (view, rows) = self.view(kept);
-                (view, rows.into_iter().map(message_view).collect())
+                (view, rows.into_iter().map(message_view).collect(), last_seq)
             }))
     }
 

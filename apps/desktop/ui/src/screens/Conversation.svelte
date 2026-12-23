@@ -78,8 +78,14 @@
   let scroller = $state<HTMLElement | null>(null);
   /** The view sits at the end of the conversation: it follows what arrives. */
   let stuck = true;
-  /** Rows arrived below while the view was scrolled up. */
-  let newBelow = $state(false);
+  /** The user asked for the last message: the next reading goes there. */
+  let toLast = false;
+  /** The conversation's last row, in the window or not, as last read. */
+  let newest = $state(-1);
+  /** The last row there was when the view was last at the bottom. */
+  let reached = $state(-1);
+  /** Rows arrived below since: offered until the bottom is reached. */
+  const newBelow = $derived(newest > reached);
   /** The last number this view marked as read. */
   let marked = -1;
 
@@ -188,7 +194,7 @@
   function look(): void {
     stuck = win.atEnd && atBottom();
     if (stuck) {
-      newBelow = false;
+      reached = newest;
       markRead();
     }
   }
@@ -202,7 +208,7 @@
     reading = true;
     do {
       readAgain = false;
-      const from = stuck ? null : rereadFrom(win);
+      const from = stuck || toLast ? null : rereadFrom(win);
       const first = win.rows[0]?.seq;
       const limit =
         from === null ? Math.min(WINDOW_MAX, Math.max(PAGE, win.rows.length)) : WINDOW_MAX;
@@ -222,7 +228,6 @@
         win = EMPTY_WINDOW;
         continue;
       }
-      const lastBefore = win.rows[win.rows.length - 1]?.seq ?? -1;
       if (win.rows[0]?.seq !== first) {
         // Older or newer rows came meanwhile: the window moved.
         readAgain = true;
@@ -234,14 +239,20 @@
         from === null
           ? latest(result.value.messages, limit)
           : reread(win, result.value.messages, limit);
-      const lastNow = win.rows[win.rows.length - 1]?.seq ?? -1;
-      if (!stuck && lastNow > lastBefore) {
-        newBelow = true;
+      if (from === null && toLast) {
+        // Whatever the wheel did while it was read.
+        stuck = true;
+        toLast = false;
+      }
+      newest = result.value.lastSeq ?? -1;
+      if (stuck) {
+        reached = newest;
       }
       await settle(before);
       markRead();
     } while (readAgain);
     reading = false;
+    toLast = false;
   }
 
   let paging = false;
@@ -366,14 +377,13 @@
   }
 
   function toBottom(): void {
-    stuck = true;
-    newBelow = false;
     if (win.atEnd) {
       if (scroller !== null) {
         scroller.scrollTop = scroller.scrollHeight;
       }
-      markRead();
+      look();
     } else {
+      toLast = true;
       void read();
     }
   }

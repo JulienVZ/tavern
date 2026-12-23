@@ -93,6 +93,21 @@ async fn two_friends_write_to_each_other_and_the_server_keeps_only_ciphertext() 
         bob_sync.texts(conversation).await,
         [secret.clone(), answer.clone()]
     );
+    // A window that stops before the end tells that there is more.
+    let all = alice_sync
+        .sync
+        .messages(conversation, None, 100)
+        .await
+        .unwrap();
+    let (_, rows, last_seq) = alice_sync
+        .sync
+        .conversation_window(conversation, None, Some(0), 1)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rows, all[..1]);
+    assert_eq!(last_seq, all.last().map(|row| row.seq));
+    assert!(last_seq > rows.last().map(|row| row.seq));
 
     let database = whole_database(&server).await;
     assert!(

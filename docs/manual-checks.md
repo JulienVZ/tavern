@@ -63,8 +63,12 @@ Note for each run: the commit, the operating system and its version, and every s
     | macOS, release build | (a) | (b) | (c), three cycles | (d), three cycles |
     |---|---|---|---|---|
     | Read by hand on 2026-12-22, at `b76e69d` | 89.7 MB | 130.9 MB | 236.9 MB (first cycle) | 247.4 MB (first cycle) |
+    | Read by hand on 2026-12-23, at `c2e509a`, without a restart between the cycles | | | 192.8, 213.7, 221.6 MB | 189.3, 210.5, 206.3 MB |
+    | The web page alone, same reading | | | 128.2, 146.5, 148.3 MB | 130.0, 144.0, 145.2 MB |
 
-    The same values by process, in MB:
+    Under the alert of 250 MB. The rule of no rise from one cycle to the next is not strictly met: the web page seems to reach a level, which three cycles do not prove. The rule stays; ten cycles are to be measured at task 14 to tell a level from a leak.
+
+    The first reading (`b76e69d`) by process, in MB:
 
     | | `tavern-desktop` | Web page | Graphics and Media | Networking | Total |
     |---|---|---|---|---|---|
@@ -73,11 +77,11 @@ Note for each run: the commit, the operating system and its version, and every s
     | (c) | 37.5 | 170.4 | 22.3 | 6.7 | 236.9 |
     | (d) | 37.4 | 141.3 | 62.0 | 6.7 | 247.4 |
 
-    The three cycles are still to be read, on a build that has the scrolling of step 23: before it, a long scroll skipped messages. WebKit gives memory back late: a high (d) is no leak by itself, a peak that rises at each cycle may be one.
+    At `b76e69d` a long scroll still skipped messages (step 23). WebKit gives memory back late: a high (d) is no leak by itself, a peak that rises at each cycle may be one.
 
 ## A long history
 
-23. In the DM of 5,000 messages of step 22, scroll up past more than 500 messages, then down to the end, with the wheel or the trackpad. The messages follow one another without a jump, both ways, also when a page loads (compare the numbers of the messages just before and just after). Stop in the middle and have the other user send a message, where the DM is not read only: the text being read does not move. On Windows and Linux too: the webviews do not all correct the scrolling by themselves.
+23. In the DM of 5,000 messages of step 22, scroll up past more than 500 messages, then down to the end, with the wheel or the trackpad. The messages follow one another without a jump, both ways, also when a page loads (compare the numbers of the messages just before and just after). Stop in the middle, more than 500 messages up, and have the other user send a message, where the DM is not read only: the text being read does not move, "New messages" shows, and the message stays unread in the list. Press the button: the last message is in sight, the button is gone and the message is read. On Windows and Linux too: the webviews do not all correct the scrolling by themselves.
 
 ## On each operating system
 

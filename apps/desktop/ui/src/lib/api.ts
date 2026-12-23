@@ -241,6 +241,14 @@ export interface ConversationInfo {
   historyFromSeq: number;
 }
 
+/** A conversation and a window of its rows, read together. */
+export interface ConversationWindow {
+  conversation: ConversationInfo;
+  messages: MessageRow[];
+  /** The number of the conversation's last row, in the window or not. */
+  lastSeq: number | null;
+}
+
 /** A conversation of the list. */
 export interface ConversationSummary {
   conversation: ConversationInfo;
@@ -450,10 +458,7 @@ export const api = {
     page: { before: number | null } | { after: number },
     limit: number,
   ) =>
-    invoke<{ conversation: ConversationInfo; messages: MessageRow[] } | null>(
-      "conversation_window",
-      { conversationId, ...page, limit },
-    ),
+    invoke<ConversationWindow | null>("conversation_window", { conversationId, ...page, limit }),
   conversations: () => invoke<ConversationSummary[]>("conversations"),
   markRead: (conversationId: string, seq: number) =>
     invoke<void>("mark_read", { conversationId, seq }),

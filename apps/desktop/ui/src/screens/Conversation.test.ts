@@ -43,7 +43,11 @@ beforeEach(() => {
   };
   shown = info();
   rows = [text(1, "hello", yesterday), text(2, "mine", at, ME)];
-  onCommand("conversation_window", () => ({ conversation: shown, messages: rows }));
+  onCommand("conversation_window", () => ({
+    conversation: shown,
+    messages: rows,
+    lastSeq: rows.at(-1)?.seq ?? null,
+  }));
   onCommand("conversations", () => []);
   onCommand("mark_read", () => undefined);
   onCommand("user_trust", () => ({
@@ -100,6 +104,13 @@ describe("a long DM", () => {
     return range(end - given + 1, end);
   }
 
+  /** What the shell answers, the number of the conversation's last row included. */
+  const windowed = (args: Record<string, unknown> | undefined): unknown => ({
+    conversation: shown,
+    messages: read(args),
+    lastSeq: last,
+  });
+
   const bubbles = (): string[] =>
     [...document.querySelectorAll("li.message .bubble")].map((bubble) => bubble.textContent ?? "");
   const older = (): HTMLElement | null => screen.queryByText("Earlier messages");
@@ -134,7 +145,7 @@ describe("a long DM", () => {
   beforeEach(() => {
     last = LENGTH;
     longer = null;
-    onCommand("conversation_window", (args) => ({ conversation: shown, messages: read(args) }));
+    onCommand("conversation_window", (args) => windowed(args));
     onCommand("messages", read);
   });
 
@@ -289,7 +300,7 @@ describe("a long DM", () => {
           new Promise((resolve) => waiting.push({ what, go: () => resolve(answer()) }));
         onCommand("messages", (args) => held("page", () => read(args))());
         onCommand("conversation_window", (args) =>
-          held("reading", () => ({ conversation: shown, messages: read(args) }))(),
+          held("reading", () => windowed(args))(),
         );
         view.scrollTo(50);
         await pause();
@@ -308,9 +319,103 @@ describe("a long DM", () => {
         expect({ ...eye, at: view.place(eye.text) }).toEqual(eye);
         cleanup();
         vi.restoreAllMocks();
-        onCommand("conversation_window", (args) => ({ conversation: shown, messages: read(args) }));
+        onCommand("conversation_window", (args) => windowed(args));
         onCommand("messages", read);
       }
+    });
+
+    const offered = (): HTMLElement | null => screen.queryByText("New messages");
+
+    /** Up by pages until the window holds `held` rows, then a little lower. */
+    async function climb(view: Layout, held: number, firstRow: string): Promise<void> {
+      while (bubbles().length < held || bubbles()[0] !== firstRow) {
+        await further(view, () => view.scrollTo(50));
+      }
+      view.scrollTo(900);
+      await pause();
+    }
+
+    for (const [where, held, firstRow] of [
+      ["a few pages up", 300, "m901"],
+      ["the window just full, its end still held", WINDOW_MAX, "m701"],
+      ["the window full, its end dropped", WINDOW_MAX, "m501"],
+    ] as const) {
+      it(`offers what arrives while it reads higher up: ${where}`, async () => {
+        shown = info({ unread: 0 });
+        const view = await openLaidOut();
+        await climb(view, held, firstRow);
+        expect(offered(), "nothing new yet").toBeNull();
+
+        const eye = view.eye();
+        shown = info({ unread: 1 });
+        await arrives();
+        await pause();
+        expect(offered(), "offered").toBeTruthy();
+        expect({ ...eye, at: view.place(eye.text) }, "not moved").toEqual(eye);
+        expect(callsTo("mark_read"), "unread until seen").toEqual([]);
+
+        // The wheel still turns when the button is pressed, before the answer.
+        onCommand("conversation_window", async (args) => {
+          await pause();
+          return windowed(args);
+        });
+        offered()?.click();
+        view.scrollTo(view.scroller.scrollTop - 30);
+        await vi.waitFor(() => expect(bubbles().at(-1)).toBe("m1201"));
+        await pause();
+        const place = view.place("m1201");
+        expect(place, "the last message in sight").not.toBeNull();
+        expect(place).toBeGreaterThanOrEqual(0);
+        expect(place).toBeLessThan(600);
+        expect(offered(), "seen").toBeNull();
+        expect(callsTo("mark_read")).toEqual([{ conversationId: DM, seq: 1201 }]);
+      });
+    }
+
+    it("offers what arrived until the last message is reached, by scrolling too", async () => {
+      const view = await openLaidOut();
+      await climb(view, WINDOW_MAX, "m501");
+      await arrives();
+      await pause();
+      // Read again without anything new: still there.
+      conversationChanged(DM);
+      await pause();
+      expect(offered()).toBeTruthy();
+      while (newer() !== null) {
+        expect(offered()).toBeTruthy();
+        await further(view, () => view.toEnd());
+      }
+      view.toEnd();
+      await pause();
+      expect(bubbles().at(-1)).toBe("m1201");
+      expect(offered()).toBeNull();
+    });
+
+    it("offers it again when the latest rows could not be read", async () => {
+      const view = await openLaidOut();
+      await climb(view, WINDOW_MAX, "m501");
+      await arrives();
+      await pause();
+      onCommand("conversation_window", () => {
+        throw { code: "internal" };
+      });
+      offered()?.click();
+      await pause();
+      expect(offered(), "still offered").toBeTruthy();
+      onCommand("conversation_window", windowed);
+      offered()?.click();
+      await vi.waitFor(() => expect(bubbles().at(-1)).toBe("m1201"));
+      await pause();
+      expect(view.atEnd()).toBe(true);
+      expect(offered()).toBeNull();
+    });
+
+    it("offers nothing for what arrives at the bottom", async () => {
+      await openLaidOut();
+      await arrives();
+      await pause();
+      expect(bubbles().at(-1)).toBe("m1201");
+      expect(offered()).toBeNull();
     });
 
     for (const from of ["the bottom", "higher up"]) {
@@ -325,7 +430,7 @@ describe("a long DM", () => {
         onCommand("conversation_window", (args) => {
           const messages = read(args);
           return new Promise((resolve) => {
-            answer = () => resolve({ conversation: shown, messages });
+            answer = () => resolve({ conversation: shown, messages, lastSeq: last });
           });
         });
         last += 1;
@@ -334,7 +439,7 @@ describe("a long DM", () => {
         view.scrollTo(50);
         await vi.waitFor(() => expect(bubbles()[0]).toBe("m1"));
         const stale = answer;
-        onCommand("conversation_window", (args) => ({ conversation: shown, messages: read(args) }));
+        onCommand("conversation_window", (args) => windowed(args));
         stale();
         await pause();
         expect(bubbles()[0]).toBe("m1");

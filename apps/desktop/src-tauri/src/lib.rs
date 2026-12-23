@@ -1106,6 +1106,8 @@ async fn messages(
 struct ConversationWindow {
     conversation: ConversationItem,
     messages: Vec<MessageItem>,
+    /// The number of the conversation's last row, in the window or not.
+    last_seq: Option<u64>,
 }
 
 /// A conversation and the rows before `before` or after `after`, read in
@@ -1122,9 +1124,10 @@ async fn conversation_window(
     let window = sync
         .conversation_window(conversation_id, before, after, limit.min(ROWS_AT_MOST))
         .await?;
-    Ok(window.map(|(view, rows)| ConversationWindow {
+    Ok(window.map(|(view, rows, last_seq)| ConversationWindow {
         conversation: view.into(),
         messages: rows.into_iter().map(MessageItem::from).collect(),
+        last_seq,
     }))
 }
 
