@@ -32,7 +32,7 @@ Read by the `tavern-server` binary. The compose file sets them from the variable
 | `TAVERN_LISTEN_ADDR` | no | `0.0.0.0:8080` | Address and port of the HTTP server. |
 | `TAVERN_DB_MAX_CONNECTIONS` | no | `10` | Size of the database connection pool. |
 | `TAVERN_RUN_MIGRATIONS` | no | `true` | Apply database migrations at start-up. Set to `false` to apply them yourself. |
-| `TAVERN_LOG_LEVEL` | no | `info` | `error`, `warn`, `info`, `debug`, `trace`, or a `tracing` directive such as `tavern_server=debug,info`. |
+| `TAVERN_LOG_LEVEL` | no | `info` | `error`, `warn`, `info`, `debug`, `trace`, or a `tracing` directive such as `tavern_server=debug,info`. Below `info`, only the server's own modules log: its libraries, which can write whole frames, stay at `info` whatever is set here. |
 | `TAVERN_LOG_FORMAT` | no | `text` | `text` or `json`. |
 | `TAVERN_BUILD_COMMIT` | no | empty | **Build time only** (Docker build argument, set by `scripts/build.sh` and by the CI): the commit the server is built from, reported by `GET /version`. Has no effect on a running server. |
 | `TAVERN_SOURCE_URL` | no | empty | URL of this instance's source code, shown by `GET /version`. Set it if you run modified code (AGPL). |
@@ -96,7 +96,7 @@ INFO tavern_server::telemetry: request method=POST route=/v1/admin/users/{user_i
 ```
 
 - `route` is the route template, never the URL: identifiers in the path and query strings are not logged. A request that matches no route is logged as `route=unmatched`.
-- No client address, handle, token, header or body is logged, at any level.
+- No client address, handle, token, header, frame or body is logged, at any level: `debug` and `trace` add details from the server's own modules only, never from the libraries it uses (since 2026-12-25; before, `trace` wrote every gateway frame, session tokens included: an instance that ran at `trace` should delete those logs and have its users sign out and in again).
 - Calls to `/health` are logged at `debug` only: the container health check makes one every ten seconds.
 
 ## Server commands

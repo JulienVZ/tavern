@@ -260,7 +260,7 @@ L'expérience d'un admin d'instance est une fonctionnalité à part entière.
 - Migrations de base appliquées automatiquement au démarrage du serveur (avec option pour les désactiver).
 - `deploy/scripts/create-admin.sh` pour créer le premier compte admin / le premier code d'invitation.
 - Endpoint `/health` et `/version` (ce dernier indique le commit du build).
-- Logs de requêtes au niveau info (sauf `/health`, au niveau debug) : méthode, gabarit de route, code, durée. Jamais d'adresse IP, de handle, de jeton, d'URL brute ni de corps.
+- Logs de requêtes au niveau info (sauf `/health`, au niveau debug) : méthode, gabarit de route, code, durée. Jamais d'adresse IP, de handle, de jeton, d'URL brute ni de corps. Sous `info`, seuls les modules du serveur journalisent, quel que soit `TAVERN_LOG_LEVEL` : liste autorisée dans `telemetry.rs`, dépendances plafonnées à `info` (à `trace`, tungstenite écrivait chaque trame, dont le jeton du `Hello` ; décision du 2026-12-25).
 - Scripts de sauvegarde/restauration (dump Postgres + dossier des blobs + secrets d'instance, dont le setup OPAQUE et la clé external sender).
 - Ports LiveKit par défaut : signalisation derrière Caddy (443), un seul port UDP en mux pour le média, 7881/TCP en repli. **TURN désactivé par défaut en v1** ; TURN/TLS sur 5349 avec le volume de certificats de Caddy partagé est une option documentée dans `docs/self-hosting.md`. `network_mode: host` avec plage UDP documenté comme option avancée sous Linux.
 - Le client demande l'URL de l'instance au premier lancement (comme Element ou Mattermost). Architecture prête pour plusieurs instances dans un même client (pas obligatoire en v1).

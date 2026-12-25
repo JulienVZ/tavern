@@ -15,9 +15,7 @@
 
 mod common;
 
-use std::io;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use axum::Router;
@@ -26,39 +24,12 @@ use axum::routing::get;
 use sqlx::postgres::PgPoolOptions;
 use tavern_protocol::rest::{ErrorBody, ErrorCode};
 use tavern_server::{AppState, Settings, panics, with_layers};
-use tracing_subscriber::fmt::MakeWriter;
-
-/// Collects what the subscriber writes.
-#[derive(Clone, Default)]
-struct Captured(Arc<Mutex<Vec<u8>>>);
-
-impl io::Write for Captured {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-impl<'a> MakeWriter<'a> for Captured {
-    type Writer = Self;
-
-    fn make_writer(&'a self) -> Self {
-        self.clone()
-    }
-}
 
 // Single-threaded runtime: the server's tasks run on the test's thread,
 // where the capturing subscriber is installed.
 #[tokio::test]
 async fn a_handler_that_panics_answers_500_and_the_server_goes_on() {
-    let captured = Captured::default();
+    let captured = common::Captured::default();
     let subscriber = tracing_subscriber::fmt()
         .with_writer(captured.clone())
         .with_ansi(false)
@@ -111,7 +82,7 @@ async fn a_handler_that_panics_answers_500_and_the_server_goes_on() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::NO_CONTENT);
 
-    let log = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+    let log = captured.text();
     assert_eq!(
         log.matches("panic; its message is not logged").count(),
         3,

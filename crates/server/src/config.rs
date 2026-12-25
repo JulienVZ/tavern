@@ -78,6 +78,7 @@ pub struct Config {
     /// Whether migrations run at start-up.
     pub run_migrations: bool,
     /// `tracing` filter directive, e.g. `info` or `tavern_server=debug,info`.
+    /// The dependencies never log below `info` ([`crate::telemetry::layer`]).
     pub log_level: String,
     /// Log output format.
     pub log_format: LogFormat,

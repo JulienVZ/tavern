@@ -18,7 +18,9 @@ pub mod dm;
 pub mod ws;
 
 use std::collections::HashMap;
+use std::io;
 use std::net::SocketAddr;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use openmls_memory_storage::MemoryStorage;
@@ -39,6 +41,7 @@ use tavern_protocol::rest::*;
 use tavern_server::secrets::InstanceSecrets;
 use tavern_server::{AppState, Settings, app, db, routes};
 use tokio::net::TcpListener;
+use tracing_subscriber::fmt::MakeWriter;
 use uuid::Uuid;
 
 pub const DATABASE_URL_VAR: &str = "TAVERN_TEST_DATABASE_URL";
@@ -112,6 +115,39 @@ pub fn database_url() -> String {
     url
 }
 pub const PASSWORD: &str = "correct horse battery staple";
+
+/// Collects what a subscriber writes.
+#[derive(Clone, Default)]
+pub struct Captured(Arc<Mutex<Vec<u8>>>);
+
+impl Captured {
+    pub fn text(&self) -> String {
+        let bytes = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+}
+
+impl io::Write for Captured {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> MakeWriter<'a> for Captured {
+    type Writer = Self;
+
+    fn make_writer(&'a self) -> Self {
+        self.clone()
+    }
+}
 
 /// A running server and an HTTP client pointed at it.
 pub struct TestApp {

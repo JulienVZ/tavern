@@ -11,26 +11,59 @@ use std::time::Instant;
 use axum::extract::{MatchedPath, Request};
 use axum::middleware::Next;
 use axum::response::Response;
-use tracing_subscriber::EnvFilter;
-use tracing_subscriber::filter::ParseError;
+use tracing::Subscriber;
+use tracing_subscriber::filter::{FilterExt, LevelFilter, ParseError, Targets};
+use tracing_subscriber::fmt::MakeWriter;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::registry::LookupSpan;
+use tracing_subscriber::util::SubscriberInitExt;
+use tracing_subscriber::{EnvFilter, Layer};
 
 use crate::config::LogFormat;
 
+/// The only modules that log below `info`, whatever the setting: this
+/// crate's, which write no frame, header, body, token or key. The
+/// dependencies do: at `trace`, `tungstenite` writes every frame received,
+/// the session token of a `Hello` among them. A list of those allowed, not
+/// of those refused: a new dependency is capped without anyone thinking of
+/// it. Tavern's other crates, which handle keys, log nothing.
+const DETAILED: &str = env!("CARGO_CRATE_NAME");
+
 /// Installs the global `tracing` subscriber.
 ///
-/// `level` is a filter directive such as `info` or `tavern_server=debug,info`.
+/// `level` is a filter directive such as `info` or `tavern_server=debug,info`;
+/// see [`layer`] for its limit.
 pub fn init(level: &str, format: LogFormat) -> Result<(), ParseError> {
-    let filter = EnvFilter::builder().parse(level)?;
     // Colours only when a person is watching: container logs stay plain text.
-    let builder = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_ansi(std::io::stdout().is_terminal());
-
-    match format {
-        LogFormat::Text => builder.init(),
-        LogFormat::Json => builder.json().init(),
-    }
+    let ansi = std::io::stdout().is_terminal();
+    let layer = layer(level, format, ansi, std::io::stdout)?;
+    tracing_subscriber::registry().with(layer).init();
     Ok(())
+}
+
+/// What the server logs at `level`, written to `writer`: below `info`, its own
+/// modules only ([`DETAILED`]), even when `level` names another.
+pub fn layer<S, W>(
+    level: &str,
+    format: LogFormat,
+    ansi: bool,
+    writer: W,
+) -> Result<Box<dyn Layer<S> + Send + Sync>, ParseError>
+where
+    S: Subscriber + for<'span> LookupSpan<'span>,
+    W: for<'writer> MakeWriter<'writer> + Send + Sync + 'static,
+{
+    let cap = Targets::new()
+        .with_default(LevelFilter::INFO)
+        .with_target(DETAILED, LevelFilter::TRACE);
+    let filter = EnvFilter::builder().parse(level)?.and(cap);
+    let lines = tracing_subscriber::fmt::layer()
+        .with_ansi(ansi)
+        .with_writer(writer);
+    Ok(match format {
+        LogFormat::Text => lines.with_filter(filter).boxed(),
+        LogFormat::Json => lines.json().with_filter(filter).boxed(),
+    })
 }
 
 /// Route name logged for a request that matched no route.
