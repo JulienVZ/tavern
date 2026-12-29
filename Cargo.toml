@@ -49,11 +49,11 @@ unicode-normalization = "0.1.26"
 zeroize = { version = "1.9", features = ["derive"] }
 # MLS (docs/adr/0019). Pinned: a minor OpenMLS upgrade can change the storage
 # format and needs the compatibility test of ADR 0019, section 13.
-openmls = "=0.9.2"
-openmls_traits = "=0.6.0"
-openmls_rust_crypto = "=0.6.0"
+openmls = "=0.10.0"
+openmls_traits = "=0.7.0"
+openmls_rust_crypto = "=0.7.0"
 # Tests only (CI checks that no production code uses it).
-openmls_memory_storage = "=0.6.0"
+openmls_memory_storage = "=0.7.0"
 
 axum = { version = "0.8.9", default-features = false, features = ["http1", "http2", "json", "matched-path", "tokio", "ws"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
